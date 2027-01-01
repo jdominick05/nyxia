@@ -794,6 +794,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             let xbox_texture_transitions = cl.state.snapshot_xbox_texture_transitions();
             let texture_state_transitions = cl.state.snapshot_texture_state_transitions();
             let has_scratch = cl.state.has_scratch_buffers();
+            let submitted_reset_gen = cl.state.begin_deferred_submission();
+            let recording_epoch = cl.state.take_recording_epoch_guard();
+            let retained_handles = cl.state.snapshot_retained_handles();
             // SAFETY: `cl` is a live validated `ID3D12GraphicsCommandList` COM object.
             let cl_for_epoch_and_scratch = unsafe {
                 crate::com::ComPtr::from_raw_addref(
@@ -824,7 +827,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 host: Arc::clone(&obj.state.host),
                 va_uploads: std::sync::Mutex::new(va_uploads),
                 replay_epoch: std::sync::Mutex::new(Some(replay_epoch)),
+                recording_epoch: std::sync::Mutex::new(recording_epoch),
                 submit_sync_epoch: std::sync::Mutex::new(list_sync_epoch),
+                _retained_handles: retained_handles,
                 shadow_arena: batch_shadow_arena.clone(),
                 is_shadow_mode,
                 referenced_shadow_heaps: Arc::clone(&shared_shadow_heaps),
@@ -835,6 +840,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 pending_query_resolves: std::sync::Mutex::new(pending_query_resolves),
                 cl_for_epoch_and_scratch,
                 has_scratch,
+                submitted_reset_gen,
+                last_submitted_ticket: std::sync::Mutex::new(None),
+                deferred_released: std::sync::atomic::AtomicBool::new(false),
                 frame_inspect: std::sync::Mutex::new(frame_inspect),
                 remaining_segments: std::sync::atomic::AtomicUsize::new(seg_count),
             });
@@ -1695,6 +1703,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             query_resolves: pending_query_resolves,
                             bop_writes: pending_bop_writes,
                             has_shared_readbacks,
+                            deferred_retire: None,
                             after: obj.state.writes.waited(),
                         });
                         tl.last_worker_ticket = ticket;

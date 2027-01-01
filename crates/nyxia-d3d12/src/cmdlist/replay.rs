@@ -39,6 +39,19 @@ impl ReplayEpochPinGuard {
         }
     }
 
+    /// Wrap an already-pinned recording epoch without acquiring a new pin.
+    pub(crate) fn from_pinned(
+        timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            timeline,
+            epoch,
+            rt_slots: Vec::new(),
+            rt_collector: None,
+        }
+    }
+
     /// Whether the submission needs a ticket so the replay's timestamps can be read.
     pub(crate) fn has_rt_timestamps(&self) -> bool {
         !self.rt_slots.is_empty()

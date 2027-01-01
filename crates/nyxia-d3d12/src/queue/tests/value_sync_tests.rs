@@ -71,6 +71,7 @@ struct OrderRecordingHost {
     inner: MockHost,
     list_events: Mutex<HashMap<CommandListId, Vec<String>>>,
     submitted_events: Mutex<Vec<String>>,
+    destroyed_buffers: Mutex<Vec<BufferId>>,
     global_barrier_count: AtomicU64,
 }
 
@@ -80,12 +81,17 @@ impl OrderRecordingHost {
             inner: MockHost::new(),
             list_events: Mutex::new(HashMap::new()),
             submitted_events: Mutex::new(Vec::new()),
+            destroyed_buffers: Mutex::new(Vec::new()),
             global_barrier_count: AtomicU64::new(0),
         }
     }
 
     fn events(&self) -> Vec<String> {
         self.submitted_events.lock().unwrap().clone()
+    }
+
+    fn destroyed_buffers(&self) -> Vec<BufferId> {
+        self.destroyed_buffers.lock().unwrap().clone()
     }
 
     fn record_op(&self, list: CommandListId, label: String) {
@@ -112,6 +118,7 @@ impl HostGpu for OrderRecordingHost {
         self.inner.create_buffer(desc)
     }
     fn destroy_buffer(&self, id: BufferId) {
+        self.destroyed_buffers.lock().unwrap().push(id);
         self.inner.destroy_buffer(id)
     }
     fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
@@ -1153,4 +1160,160 @@ fn materialized_bop_retires_scheduled_word_so_cpu_reset_is_observed() {
     scheduler.drain_ready();
     assert_eq!(scheduler.queued_len_for_test(), 0);
     assert!(raw_host.events().iter().any(|e| e == "fill:0xe1"));
+}
+
+#[test]
+fn reset_while_deferred_preserves_scratch_and_recording_epoch() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+    let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+        &host,
+        None,
+        Arc::clone(&device_timeline),
+        Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+            Arc::clone(&device_timeline),
+        )),
+    ));
+
+    let cell = AtomicU64::new(0);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+
+    let prod_q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let cons_q = new_command_queue_for_device(
+        Arc::clone(&host),
+        Arc::clone(&upload_tracker),
+        Arc::new(DescriptorRegistry::new()),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        DeviceOrigin::Xbox,
+        None,
+        None,
+        Some(va_query.clone()),
+    );
+    cons_q
+        .state
+        .set_guest_memory_access(Some(va_query.clone()), Some(Arc::clone(&pinner)));
+    // SAFETY: Freshly created unique `ComPtr`.
+    unsafe {
+        (*cons_q.as_ptr())
+            .state
+            .set_value_sync_scheduler(Arc::clone(&scheduler));
+    }
+
+    let scratch_buf = make_buf(&host);
+    let marker_buf = make_buf(&host);
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let uma = UmaAutoImporter::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Some(va_query),
+        Some(Arc::clone(&pinner)),
+        true,
+    );
+    let cl_cons = crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        buffer_addrs,
+        Arc::new(DualDepthUavRegistry::default()),
+        Some(Arc::new(uma)),
+        None,
+        Arc::new(crate::host_handle::DeferredHostHandleReaper::new()),
+        Some(Arc::clone(&device_timeline)),
+        None,
+        Arc::new(crate::rt_control::RtControlState::with_config(
+            crate::rt_control::RtControlConfig::default(),
+        )),
+        None,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .expect("cl_cons");
+
+    let rec_epoch = cl_cons.state.pin_recording_epoch_for_test();
+    assert!(device_timeline.is_epoch_active_pinned(rec_epoch));
+    cl_cons.state.push_scratch_buffer_for_test(scratch_buf);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_cons.as_void_ptr(), addr, 7, 42),
+            S_OK
+        );
+    }
+    cl_cons.state.record_fill_marker_for_test(marker_buf, 0xC3);
+    close_cl(&cl_cons);
+    exec_cl(&cons_q, &cl_cons);
+
+    // Deferred segment is queued waiting on `addr >= 42`.
+    assert_eq!(scheduler.queued_len_for_test(), 1);
+    assert!(!raw_host.events().iter().any(|e| e == "fill:0xc3"));
+
+    // Reset immediately while the deferred submission is still queued.
+    let reset_hr = unsafe {
+        let vtbl = (*cl_cons.as_void_ptr().cast::<*const usize>()).cast::<usize>();
+        let reset_fn: unsafe extern "win64" fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+        ) -> i32 = std::mem::transmute(*vtbl.add(10));
+        reset_fn(
+            cl_cons.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(reset_hr, S_OK);
+
+    // While deferred, scratch_buf must NOT be destroyed and rec_epoch must STILL be active pinned!
+    assert!(
+        !raw_host.destroyed_buffers().contains(&scratch_buf),
+        "scratch buffer destroyed while deferred submission was still queued"
+    );
+    assert!(
+        device_timeline.is_epoch_active_pinned(rec_epoch),
+        "recording epoch released while deferred submission was still queued"
+    );
+
+    // Now unblock via producer BOP write.
+    let cl_prod = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(make_va_query_for_range(addr, 8)),
+        Some(pinner),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_72(cl_prod.as_void_ptr(), addr, 42, 0),
+            S_OK
+        );
+    }
+    close_cl(&cl_prod);
+    exec_cl(&prod_q, &cl_prod);
+
+    // Deferred segment drains onto `cons_q`; recording_epoch transitions from active to submitted.
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    assert!(raw_host.events().iter().any(|e| e == "fill:0xc3"));
+    assert!(
+        !device_timeline.is_epoch_active_pinned(rec_epoch),
+        "recording epoch should have transitioned to submitted after drain"
+    );
+
+    // Dropping `cons_q` waits for its timeline fence and reaps the retired scratch buffer.
+    drop(cons_q);
+    assert!(
+        raw_host.destroyed_buffers().contains(&scratch_buf),
+        "scratch buffer should be destroyed after queue reaper completes"
+    );
 }

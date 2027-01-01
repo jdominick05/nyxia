@@ -434,6 +434,11 @@ fn new_command_list_with_vtbl_and_allocator(
         scratch_buffers: Vec::new(),
         inline_upload_blocks: Vec::new(),
         scratch_retire_tickets: Vec::new(),
+        reset_gen: 0,
+        deferred_in_flight: 0,
+        deferred_reset_scratch: Vec::new(),
+        deferred_reset_inline: Vec::new(),
+        deferred_reset_tickets: Vec::new(),
         pending_b4g4r4a4_readbacks: Vec::new(),
         pending_xbox_texture_transitions: Vec::new(),
         pending_texture_state_transitions: Vec::new(),
@@ -670,10 +675,13 @@ pub(super) unsafe fn cmd_reset_inner(
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let is_deferred = rec.deferred_in_flight > 0;
         let has_scratch = !rec.scratch_buffers.is_empty();
         let has_inline = !rec.inline_upload_blocks.is_empty();
         let has_rt_ts = !rec.recorded_rt_timestamps.is_empty();
-        let tickets = if has_inline {
+        let tickets = if is_deferred {
+            Vec::new()
+        } else if has_inline {
             // Inline upload blocks own host-imported or CPU-backed buffers that cannot be pushed
             // onto `ScratchBufferReaper`'s `Vec<BufferId>`, so confirm completion on all recorded
             // queue timeline tickets before tearing them down.
@@ -684,8 +692,8 @@ pub(super) unsafe fn cmd_reset_inner(
             Vec::new()
         };
         (
-            has_scratch || has_inline || has_rt_ts,
-            rec.submitted_since_reset && rec.scratch_retire_tickets.is_empty(),
+            !is_deferred && (has_scratch || has_inline || has_rt_ts),
+            !is_deferred && rec.submitted_since_reset && rec.scratch_retire_tickets.is_empty(),
             tickets,
         )
     };
@@ -743,7 +751,9 @@ pub(super) unsafe fn cmd_reset_inner(
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let has_unwaited_inline = !rec.inline_upload_blocks.is_empty()
+        let is_deferred = rec.deferred_in_flight > 0;
+        let has_unwaited_inline = !is_deferred
+            && !rec.inline_upload_blocks.is_empty()
             && ((rec.submitted_since_reset
                 && rec.scratch_retire_tickets.is_empty()
                 && !waited_idle)
@@ -794,10 +804,35 @@ pub(super) unsafe fn cmd_reset_inner(
         };
         rec.replay_log.reset_and_begin(seg_kind);
         rec.pass_colors_scratch.clear();
-        let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
-        let drained_inline: Vec<InlineUploadBlock> = std::mem::take(&mut rec.inline_upload_blocks);
-        let retire_tickets = std::mem::take(&mut rec.scratch_retire_tickets);
-        let submitted_without_tickets = rec.submitted_since_reset && retire_tickets.is_empty();
+        let (drained, drained_inline, retire_tickets) = if is_deferred {
+            let rec = &mut *rec;
+            rec.deferred_reset_scratch
+                .extend(rec.scratch_buffers.drain(..));
+            rec.deferred_reset_inline
+                .append(&mut rec.inline_upload_blocks);
+            let old_tickets: Vec<_> = rec.scratch_retire_tickets.drain(..).collect();
+            for (reaper, ticket) in old_tickets {
+                if let Some((_, existing)) = rec
+                    .deferred_reset_tickets
+                    .iter_mut()
+                    .find(|(r, _)| Arc::ptr_eq(r, &reaper))
+                {
+                    *existing = (*existing).max(ticket);
+                } else {
+                    rec.deferred_reset_tickets.push((reaper, ticket));
+                }
+            }
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
+            let drained_inline: Vec<InlineUploadBlock> =
+                std::mem::take(&mut rec.inline_upload_blocks);
+            let retire_tickets = std::mem::take(&mut rec.scratch_retire_tickets);
+            (drained, drained_inline, retire_tickets)
+        };
+        rec.reset_gen = rec.reset_gen.wrapping_add(1);
+        let submitted_without_tickets =
+            !is_deferred && rec.submitted_since_reset && retire_tickets.is_empty();
         let unsubmitted_rt_ts = std::mem::take(&mut rec.recorded_rt_timestamps);
         rec.pending_b4g4r4a4_readbacks.clear();
         rec.pending_xbox_texture_transitions.clear();

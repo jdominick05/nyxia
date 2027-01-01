@@ -33,7 +33,7 @@ use gantry_host_api::{CommandListId, FenceId, GpuError, HostGpu};
 
 use crate::cmdlist::{
     ID3D12GraphicsCommandList, PendingB4g4r4a4Readback, PendingBottomOfPipeWrite, PendingValueWait,
-    ReplayEpochPinGuard, ShadowArenaOwner, VaTableUpload,
+    ReplayEpochPinGuard, RetainedCommandListHandles, ShadowArenaOwner, VaTableUpload,
 };
 use crate::com::ComPtr;
 use crate::dxgi::FrameSink;
@@ -48,8 +48,8 @@ use crate::types::D3D12_COMMAND_QUEUE_DESC;
 
 use super::MAX_POOLED_SYNC_CMDLISTS;
 use super::completion::{
-    CompletionWorkItem, QueueCompletionWorker, QueueTimeline, QueuedBopWrite, QueuedGuestUmaCopy,
-    QueuedQueryResolve, ScratchBufferReaper,
+    CompletionWorkItem, DeferredBufferRetire, QueueCompletionWorker, QueueTimeline, QueuedBopWrite,
+    QueuedGuestUmaCopy, QueuedQueryResolve, ScratchBufferReaper,
 };
 use super::cpu_writes::QueueWrites;
 use super::diag::{
@@ -342,7 +342,9 @@ pub(super) struct DeferredFrameInspect {
 pub(super) struct SharedListSubmissionMeta {
     pub(super) va_uploads: Mutex<Vec<VaTableUpload>>,
     pub(super) replay_epoch: Mutex<Option<ReplayEpochPinGuard>>,
+    pub(super) recording_epoch: Mutex<Option<ReplayEpochPinGuard>>,
     pub(super) submit_sync_epoch: Mutex<Option<ReplayEpochPinGuard>>,
+    pub(super) _retained_handles: RetainedCommandListHandles,
     pub(super) shadow_arena: Option<Arc<ShadowArenaOwner>>,
     pub(super) is_shadow_mode: bool,
     pub(super) referenced_shadow_heaps: Arc<Vec<Arc<HeapEntry>>>,
@@ -355,6 +357,9 @@ pub(super) struct SharedListSubmissionMeta {
     pub(super) host: Arc<dyn HostGpu>,
     pub(super) cl_for_epoch_and_scratch: Option<SendComPtr<ID3D12GraphicsCommandList>>,
     pub(super) has_scratch: bool,
+    pub(super) submitted_reset_gen: u64,
+    pub(super) last_submitted_ticket: Mutex<Option<(Arc<ScratchBufferReaper>, u64)>>,
+    pub(super) deferred_released: std::sync::atomic::AtomicBool,
     pub(super) frame_inspect: Mutex<Option<DeferredFrameInspect>>,
     pub(super) remaining_segments: AtomicUsize,
 }
@@ -370,27 +375,14 @@ impl SharedListSubmissionMeta {
         }
     }
 
-    fn finish_segment_on_submit_ok(
-        &self,
-        host: &Arc<dyn HostGpu>,
-        reaper: &Arc<ScratchBufferReaper>,
-        ticket: u64,
-    ) -> (
-        Vec<PendingB4g4r4a4Readback>,
-        Vec<QueuedGuestUmaCopy>,
-        Vec<QueuedQueryResolve>,
-    ) {
-        self.commit_va_uploads_if_pending();
-        let prev = self.remaining_segments.fetch_sub(1, Ordering::AcqRel);
-        if prev != 1 {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-        if let Some(cl) = self.cl_for_epoch_and_scratch.as_ref() {
-            cl.state
-                .transition_recording_epoch_to_submitted(reaper, ticket);
-            if self.has_scratch {
-                cl.state.record_scratch_retire(Arc::clone(reaper), ticket);
-            }
+    fn transition_epochs(&self, reaper: &Arc<ScratchBufferReaper>, ticket: u64) {
+        if let Some(epoch) = self
+            .recording_epoch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            epoch.transition_to_submitted(reaper, ticket);
         }
         if let Some(epoch) = self
             .replay_epoch
@@ -408,6 +400,57 @@ impl SharedListSubmissionMeta {
         {
             sync_epoch.transition_to_submitted(reaper, ticket);
         }
+    }
+
+    fn finish_segment_on_submit_ok(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        reaper: &Arc<ScratchBufferReaper>,
+        ticket: u64,
+    ) -> (
+        Vec<PendingB4g4r4a4Readback>,
+        Vec<QueuedGuestUmaCopy>,
+        Vec<QueuedQueryResolve>,
+        Option<DeferredBufferRetire>,
+    ) {
+        self.commit_va_uploads_if_pending();
+        {
+            let mut last = self
+                .last_submitted_ticket
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *last = Some((Arc::clone(reaper), ticket));
+        }
+        let prev = self.remaining_segments.fetch_sub(1, Ordering::AcqRel);
+        if prev != 1 {
+            return (Vec::new(), Vec::new(), Vec::new(), None);
+        }
+        self.transition_epochs(reaper, ticket);
+        let deferred_retire = if let Some(cl) = self.cl_for_epoch_and_scratch.as_ref() {
+            self.deferred_released.store(true, Ordering::Release);
+            cl.state
+                .finish_deferred_submission_submitted(
+                    reaper,
+                    ticket,
+                    self.has_scratch,
+                    self.submitted_reset_gen,
+                )
+                .map(|bufs| {
+                    let extra_tickets = bufs
+                        .tickets
+                        .into_iter()
+                        .filter(|(r, t)| !(Arc::ptr_eq(r, reaper) && *t <= ticket))
+                        .collect();
+                    DeferredBufferRetire {
+                        buffer_addrs: cl.state.buffer_addrs(),
+                        inline_blocks: bufs.inline_blocks,
+                        scratch_buffers: bufs.scratch_buffers,
+                        extra_tickets,
+                    }
+                })
+        } else {
+            None
+        };
         for (backing, sub_opt, after) in &self.xbox_texture_transitions {
             backing.update_tracked_state_range(*sub_opt, *after);
         }
@@ -444,7 +487,7 @@ impl SharedListSubmissionMeta {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
         );
-        (rbs, umas, qrs)
+        (rbs, umas, qrs, deferred_retire)
     }
     fn drop_unharvested_boundary(&self) {
         if let Some(inspect) = self
@@ -461,6 +504,34 @@ impl SharedListSubmissionMeta {
 
 impl Drop for SharedListSubmissionMeta {
     fn drop(&mut self) {
+        if !self.deferred_released.swap(true, Ordering::AcqRel)
+            && let Some(cl) = self.cl_for_epoch_and_scratch.as_ref()
+        {
+            let last_ticket = self
+                .last_submitted_ticket
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some((reaper, ticket)) = last_ticket {
+                self.transition_epochs(&reaper, ticket);
+                if let Some(bufs) = cl.state.finish_deferred_submission_submitted(
+                    &reaper,
+                    ticket,
+                    self.has_scratch,
+                    self.submitted_reset_gen,
+                ) {
+                    let ret = DeferredBufferRetire {
+                        buffer_addrs: cl.state.buffer_addrs(),
+                        inline_blocks: bufs.inline_blocks,
+                        scratch_buffers: bufs.scratch_buffers,
+                        extra_tickets: bufs.tickets,
+                    };
+                    ret.wait_and_retire_sync(&self.host);
+                }
+            } else {
+                cl.state.finish_deferred_submission_aborted();
+            }
+        }
         self.drop_unharvested_boundary();
     }
 }
@@ -1087,7 +1158,14 @@ fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncSchedul
         return;
     }
     let is_last = seg.shared.remaining_segments.load(Ordering::Acquire) == 1;
+    let may_need_deferred_retire = is_last
+        && seg
+            .shared
+            .cl_for_epoch_and_scratch
+            .as_ref()
+            .is_some_and(|cl| cl.state.has_deferred_reset_buffers_for_worker());
     let may_need_worker = !seg.bop_writes.is_empty()
+        || may_need_deferred_retire
         || (is_last
             && (!seg
                 .shared
@@ -1157,7 +1235,7 @@ fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncSchedul
                 crate::cmdlist::shadow_arena::record_heap_submit_ticket(heap, &tl.reaper, ticket);
             }
             drop(_reconcile_read_guard);
-            let (pending_rbs, pending_uma_copies, pending_query_resolves) = seg
+            let (pending_rbs, pending_uma_copies, pending_query_resolves, deferred_retire) = seg
                 .shared
                 .finish_segment_on_submit_ok(&ctx.host, &tl.reaper, ticket);
             let has_shared_readbacks = !pending_rbs.is_empty();
@@ -1184,21 +1262,32 @@ fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncSchedul
             let needs_worker = !queued_bops.is_empty()
                 || !pending_uma_copies.is_empty()
                 || !pending_query_resolves.is_empty()
-                || has_shared_readbacks;
-            if needs_worker && let Some(worker) = tl.worker.as_ref() {
-                worker.enqueue(CompletionWorkItem {
-                    fence_value: ticket,
-                    uma_copies: pending_uma_copies,
-                    query_resolves: pending_query_resolves,
-                    bop_writes: queued_bops,
-                    has_shared_readbacks,
-                    after: ctx.writes.waited(),
-                });
-                tl.last_worker_ticket = ticket;
+                || has_shared_readbacks
+                || deferred_retire.is_some();
+            let mut deferred_retire_fallback: Option<DeferredBufferRetire> = None;
+            if needs_worker {
+                if let Some(worker) = tl.worker.as_ref() {
+                    worker.enqueue(CompletionWorkItem {
+                        fence_value: ticket,
+                        uma_copies: pending_uma_copies,
+                        query_resolves: pending_query_resolves,
+                        bop_writes: queued_bops,
+                        has_shared_readbacks,
+                        deferred_retire,
+                        after: ctx.writes.waited(),
+                    });
+                    tl.last_worker_ticket = ticket;
+                } else {
+                    deferred_retire_fallback = deferred_retire;
+                }
             }
             let reaper = Arc::clone(&tl.reaper);
             drop(tl_guard);
             drop(_submit_gate);
+            if let Some(mut ret) = deferred_retire_fallback {
+                ret.extra_tickets.push((Arc::clone(&reaper), ticket));
+                ret.wait_and_retire_sync(&ctx.host);
+            }
             reaper.reap_completed();
             ctx.harvest_rt_timestamps();
             ctx.upload_tracker.reap_deferred(&*ctx.host);

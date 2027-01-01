@@ -297,12 +297,62 @@ pub(crate) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
     }
 }
 
+/// Buffers detached by `ID3D12GraphicsCommandList::Reset()` while a deferred submission was
+/// queued; retired strictly after the covering queue timeline ticket(s) complete.
+pub(crate) struct DeferredBufferRetire {
+    pub(crate) buffer_addrs: Arc<crate::cmdlist::BufferAddressRegistry>,
+    pub(crate) inline_blocks: Vec<crate::cmdlist::InlineUploadBlock>,
+    pub(crate) scratch_buffers: Vec<BufferId>,
+    /// Additional `(reaper, ticket)` pairs (beyond the worker's own `fence_value`) that must
+    /// complete before `inline_blocks` / `scratch_buffers` may be destroyed.
+    pub(crate) extra_tickets: Vec<(Arc<ScratchBufferReaper>, u64)>,
+}
+
+impl DeferredBufferRetire {
+    pub(crate) fn leak_on_abort(self) {
+        for block in &self.inline_blocks {
+            self.buffer_addrs.remove_by_id(block.buf_id);
+        }
+        for block in self.inline_blocks {
+            block.leak_on_quiesce_failure();
+        }
+    }
+
+    pub(crate) fn wait_and_retire_sync(self, host: &Arc<dyn HostGpu>) {
+        for block in &self.inline_blocks {
+            self.buffer_addrs.remove_by_id(block.buf_id);
+        }
+        let mut all_ok = true;
+        for (r, t) in &self.extra_tickets {
+            if r.wait_and_reap_ticket(*t).is_err() {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            for block in self.inline_blocks {
+                block.destroy_after_quiesce(&**host);
+            }
+            for buf_id in self.scratch_buffers {
+                host.destroy_buffer(buf_id);
+            }
+        } else {
+            for block in self.inline_blocks {
+                block.leak_on_quiesce_failure();
+            }
+        }
+    }
+}
+
 pub(super) struct CompletionWorkItem {
     pub(super) fence_value: u64,
     pub(super) uma_copies: Vec<QueuedGuestUmaCopy>,
     pub(super) query_resolves: Vec<QueuedQueryResolve>,
     pub(super) bop_writes: Vec<QueuedBopWrite>,
     pub(super) has_shared_readbacks: bool,
+    /// Deferred `Reset()` buffers to retire after `fence_value` (and any `extra_tickets`)
+    /// complete on the GPU.
+    pub(super) deferred_retire: Option<DeferredBufferRetire>,
     /// Writes of other queues that this work waited for; they go first.
     pub(super) after: Vec<WritesAhead>,
 }
@@ -1091,11 +1141,20 @@ impl QueueCompletionWorker {
                         // Abort remaining queued work without writing guest memory or destroying
                         // buffers on an unconfirmed fence (e.g. DeviceLost or shutdown with a
                         // stuck fence).
+                        if let Some(ret) = item.deferred_retire {
+                            ret.leak_on_abort();
+                        }
                         worker_reaper.mark_failed_with_reason(aborted_gpu_fault);
-                        let (lock, _) = &*worker_shared;
-                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.queue.clear();
-                        drop(guard);
+                        let drained_items: Vec<CompletionWorkItem> = {
+                            let (lock, _) = &*worker_shared;
+                            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.queue.drain(..).collect()
+                        };
+                        for queued in drained_items {
+                            if let Some(ret) = queued.deferred_retire {
+                                ret.leak_on_abort();
+                            }
+                        }
                         crate::cmdlist::drop_b4g4r4a4_readbacks_for_fence(&worker_host, fence);
                         break;
                     }
@@ -1116,6 +1175,33 @@ impl QueueCompletionWorker {
                     }
                     if !item.bop_writes.is_empty() {
                         execute_bop_writes(&item.bop_writes);
+                    }
+                    if let Some(mut ret) = item.deferred_retire {
+                        for block in &ret.inline_blocks {
+                            ret.buffer_addrs.remove_by_id(block.buf_id);
+                        }
+                        let mut all_ok = true;
+                        for (r, t) in &ret.extra_tickets {
+                            if r.wait_and_reap_ticket(*t).is_err() {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if all_ok {
+                            for block in ret.inline_blocks {
+                                block.destroy_after_quiesce(&*worker_host);
+                            }
+                            if !ret.scratch_buffers.is_empty() {
+                                worker_reaper.retire(
+                                    item.fence_value,
+                                    std::mem::take(&mut ret.scratch_buffers),
+                                );
+                            }
+                        } else {
+                            for block in ret.inline_blocks {
+                                block.leak_on_quiesce_failure();
+                            }
+                        }
                     }
                     if writes_cpu {
                         worker_reaper.cpu_work.fetch_sub(1, Ordering::AcqRel);

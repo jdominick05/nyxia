@@ -103,7 +103,7 @@ use lifecycle::{
     cmd_clear_state, cmd_close, cmd_get_type, cmd_reset, cmd_reset_inner, default_kind_for_type,
 };
 use readback::flush_b4g4r4a4_readbacks_for_staging;
-use recording::{InlineUploadBlock, Recording, Segment, trace_cmdlist_resubmit};
+use recording::{Recording, Segment, trace_cmdlist_resubmit};
 use replay::replay_ops_timed;
 #[cfg(test)]
 use replay::replay_ops_with_boundary_and_va;
@@ -135,7 +135,9 @@ pub(crate) use readback::{
 pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::recheck_loop3_late_writes;
 pub(crate) use recording::{Bindings, PendingCompute, PendingTable, SkipTextures};
-pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, PendingValueWait};
+pub(crate) use recording::{
+    InlineUploadBlock, PendingBottomOfPipeWrite, PendingGuestUmaCopy, PendingValueWait,
+};
 pub(crate) use replay::ReplayEpochPinGuard;
 #[cfg(test)]
 pub(crate) use replay::replay_ops_with_boundary;
@@ -346,6 +348,40 @@ impl DeviceChild for CommandListState {
     }
 }
 
+/// Clones of the `Arc` handles retained by a command list at deferred-enqueue time so a
+/// subsequent `Reset()` cannot drop pipelines, descriptor heaps, or root signatures while
+/// deferred segments still hold raw host handles to them.
+#[derive(Default)]
+pub(crate) struct RetainedCommandListHandles {
+    pub(crate) _cbv_srv_uav_heaps: Vec<Arc<HeapEntry>>,
+    pub(crate) _compute_pipelines: Vec<Arc<crate::host_handle::OwnedComputePipeline>>,
+    pub(crate) _graphics_pipelines: Vec<Arc<crate::pipeline::GraphicsPipelineTemplate>>,
+    pub(crate) _mesh_pipelines: Vec<Arc<crate::pipeline::MeshPipelineTemplate>>,
+    pub(crate) _descriptor_heaps: Vec<Arc<crate::host_handle::OwnedDescriptorHeap>>,
+    /// Declared after pipeline/heap retention so pipelines drop before root signatures.
+    pub(crate) _root_signatures: Vec<Arc<crate::host_handle::OwnedRootSignature>>,
+}
+
+/// Buffers and queue tickets detached by `Reset()` while deferred submissions were still queued,
+/// handed to the last deferred submission to retire once GPU execution completes.
+pub(crate) struct DeferredResetBuffers {
+    pub(crate) scratch_buffers: Vec<BufferId>,
+    pub(crate) inline_blocks: Vec<InlineUploadBlock>,
+    pub(crate) tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
+}
+
+fn upsert_retire_ticket(
+    tickets: &mut Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
+    reaper: Arc<crate::queue::ScratchBufferReaper>,
+    ticket: u64,
+) {
+    if let Some((_, existing)) = tickets.iter_mut().find(|(r, _)| Arc::ptr_eq(r, &reaper)) {
+        *existing = (*existing).max(ticket);
+    } else {
+        tickets.push((reaper, ticket));
+    }
+}
+
 impl CommandListState {
     /// Re-zero the inline-header scratchpad so `[this + 0x18]` and `[this + 0x30]` stay `0`
     /// across command-list reuse.
@@ -406,6 +442,189 @@ impl CommandListState {
     ) {
         let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         guard.transition_recording_epoch_to_submitted(reaper, ticket);
+    }
+
+    /// Move `rec.recording_epoch` into a standalone [`ReplayEpochPinGuard`] without releasing it.
+    ///
+    /// Used when enqueueing a deferred submission so a subsequent `Reset()` cannot release the
+    /// epoch before the deferred segments execute on the host queue.
+    pub(crate) fn take_recording_epoch_guard(&self) -> Option<ReplayEpochPinGuard> {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let epoch = guard.recording_epoch.take()?;
+        let timeline = guard.device_timeline.clone()?;
+        Some(ReplayEpochPinGuard::from_pinned(Some(timeline), epoch))
+    }
+
+    /// Clone all retained pipeline, heap, and root-signature `Arc` handles so a subsequent
+    /// `Reset()` cannot drop them while deferred segments remain queued.
+    pub(crate) fn snapshot_retained_handles(&self) -> RetainedCommandListHandles {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        RetainedCommandListHandles {
+            _cbv_srv_uav_heaps: guard.retained_cbv_srv_uav_heaps.clone(),
+            _compute_pipelines: guard.retained_compute_pipelines.clone(),
+            _graphics_pipelines: guard.retained_graphics_pipelines.clone(),
+            _mesh_pipelines: guard.retained_mesh_pipelines.clone(),
+            _descriptor_heaps: guard.retained_descriptor_heaps.clone(),
+            _root_signatures: guard.retained_root_signatures.clone(),
+        }
+    }
+
+    pub(crate) fn buffer_addrs(&self) -> Arc<BufferAddressRegistry> {
+        Arc::clone(&self.buffer_addrs)
+    }
+
+    /// Register an in-flight deferred submission and return the current `reset_gen`.
+    pub(crate) fn begin_deferred_submission(&self) -> u64 {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.deferred_in_flight = guard.deferred_in_flight.saturating_add(1);
+        guard.reset_gen
+    }
+
+    /// Whether a deferred `Reset()` left inline upload blocks or extra queue tickets that need a
+    /// completion worker to retire cleanly without blocking the submitting thread.
+    pub(crate) fn has_deferred_reset_buffers_for_worker(&self) -> bool {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        !guard.deferred_reset_inline.is_empty() || !guard.deferred_reset_tickets.is_empty()
+    }
+
+    /// Complete a deferred submission that submitted on `(reaper, ticket)`.
+    ///
+    /// Records `(reaper, ticket)` against either the active recording (if `Reset()` has not run
+    /// since enqueue) or the detached `deferred_reset_tickets`. When `deferred_in_flight` drops to
+    /// 0, retires simple single-ticket scratch buffers directly via `reaper.retire` and returns
+    /// any remaining `DeferredResetBuffers` (inline upload blocks or multi-queue tickets) for
+    /// completion-worker retirement.
+    pub(crate) fn finish_deferred_submission_submitted(
+        &self,
+        reaper: &Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+        has_scratch: bool,
+        submitted_reset_gen: u64,
+    ) -> Option<DeferredResetBuffers> {
+        let (scratch, inline, tickets) = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            if has_scratch {
+                if guard.reset_gen == submitted_reset_gen {
+                    if !guard.scratch_buffers.is_empty() || !guard.inline_upload_blocks.is_empty() {
+                        upsert_retire_ticket(
+                            &mut guard.scratch_retire_tickets,
+                            Arc::clone(reaper),
+                            ticket,
+                        );
+                    }
+                } else if !guard.deferred_reset_scratch.is_empty()
+                    || !guard.deferred_reset_inline.is_empty()
+                {
+                    upsert_retire_ticket(
+                        &mut guard.deferred_reset_tickets,
+                        Arc::clone(reaper),
+                        ticket,
+                    );
+                }
+            }
+            guard.deferred_in_flight = guard.deferred_in_flight.saturating_sub(1);
+            if guard.deferred_in_flight == 0 {
+                (
+                    std::mem::take(&mut guard.deferred_reset_scratch),
+                    std::mem::take(&mut guard.deferred_reset_inline),
+                    std::mem::take(&mut guard.deferred_reset_tickets),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        };
+        if scratch.is_empty() && inline.is_empty() {
+            return None;
+        }
+        if inline.is_empty()
+            && tickets.len() == 1
+            && Arc::ptr_eq(&tickets[0].0, reaper)
+            && tickets[0].1 <= ticket
+        {
+            reaper.retire(ticket, scratch);
+            return None;
+        }
+        if inline.is_empty() && tickets.is_empty() {
+            for buf_id in scratch {
+                self.host.destroy_buffer(buf_id);
+            }
+            return None;
+        }
+        Some(DeferredResetBuffers {
+            scratch_buffers: scratch,
+            inline_blocks: inline,
+            tickets,
+        })
+    }
+
+    /// Complete a deferred submission that was dropped/aborted without submitting any segment.
+    ///
+    /// When `deferred_in_flight` drops to 0, destroys or retires any buffers detached by an
+    /// intervening `Reset()` strictly outside the `recording` lock.
+    pub(crate) fn finish_deferred_submission_aborted(&self) {
+        let (scratch, inline, mut tickets) = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            guard.deferred_in_flight = guard.deferred_in_flight.saturating_sub(1);
+            if guard.deferred_in_flight == 0 {
+                (
+                    std::mem::take(&mut guard.deferred_reset_scratch),
+                    std::mem::take(&mut guard.deferred_reset_inline),
+                    std::mem::take(&mut guard.deferred_reset_tickets),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        };
+        if scratch.is_empty() && inline.is_empty() {
+            return;
+        }
+        if !inline.is_empty() {
+            for block in &inline {
+                self.buffer_addrs.remove_by_id(block.buf_id);
+            }
+            let mut all_ok = true;
+            for (r, t) in &tickets {
+                if r.wait_and_reap_ticket(*t).is_err() {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                for block in inline {
+                    block.destroy_after_quiesce(&*self.host);
+                }
+                if !scratch.is_empty() {
+                    if let Some((last_reaper, last_ticket)) = tickets.pop() {
+                        last_reaper.retire(last_ticket, scratch);
+                    } else {
+                        for buf_id in scratch {
+                            self.host.destroy_buffer(buf_id);
+                        }
+                    }
+                }
+            } else {
+                for block in inline {
+                    block.leak_on_quiesce_failure();
+                }
+            }
+        } else if !scratch.is_empty() {
+            if let Some((last_reaper, last_ticket)) = tickets.pop() {
+                let mut earlier_ok = true;
+                for (r, t) in tickets {
+                    if r.wait_and_reap_ticket(t).is_err() {
+                        earlier_ok = false;
+                        break;
+                    }
+                }
+                if earlier_ok {
+                    last_reaper.retire(last_ticket, scratch);
+                }
+            } else {
+                for buf_id in scratch {
+                    self.host.destroy_buffer(buf_id);
+                }
+            }
+        }
     }
 
     /// Return whether this command list split one or more `Compute` segments after reaching
@@ -629,6 +848,13 @@ impl CommandListState {
             .unwrap_or_else(|p| p.into_inner())
             .scratch_buffers
             .push(buf_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_recording_epoch_for_test(&self) -> u64 {
+        let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        rec.ensure_recording_epoch();
+        rec.recording_epoch.expect("device timeline wired")
     }
 
     #[cfg(test)]
@@ -1347,7 +1573,17 @@ impl Drop for CommandListState {
         if this != 0 {
             unregister_cmdlist(this as *mut c_void);
         }
-        let (segs, pending, inline_blocks, was_submitted, mut retire_tickets, unsubmitted_rt_ts) = {
+        let (
+            segs,
+            pending,
+            inline_blocks,
+            was_submitted,
+            mut retire_tickets,
+            unsubmitted_rt_ts,
+            deferred_scratch,
+            deferred_inline,
+            mut deferred_tickets,
+        ) = {
             let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             let segs: Vec<Segment> = guard.segments.drain(..).collect();
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
@@ -1355,6 +1591,9 @@ impl Drop for CommandListState {
                 std::mem::take(&mut guard.inline_upload_blocks);
             let retire_tickets = std::mem::take(&mut guard.scratch_retire_tickets);
             let unsubmitted_rt_ts = std::mem::take(&mut guard.recorded_rt_timestamps);
+            let deferred_scratch = std::mem::take(&mut guard.deferred_reset_scratch);
+            let deferred_inline = std::mem::take(&mut guard.deferred_reset_inline);
+            let deferred_tickets = std::mem::take(&mut guard.deferred_reset_tickets);
             guard.pending_b4g4r4a4_readbacks.clear();
             guard.pending_xbox_texture_transitions.clear();
             guard.pending_texture_state_transitions.clear();
@@ -1378,8 +1617,58 @@ impl Drop for CommandListState {
                 guard.submitted_since_reset,
                 retire_tickets,
                 unsubmitted_rt_ts,
+                deferred_scratch,
+                deferred_inline,
+                deferred_tickets,
             )
         };
+        if !deferred_inline.is_empty() {
+            for block in &deferred_inline {
+                self.buffer_addrs.remove_by_id(block.buf_id);
+            }
+            let mut all_ok = true;
+            for (r, t) in &deferred_tickets {
+                if r.wait_and_reap_ticket(*t).is_err() {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                for block in deferred_inline {
+                    block.destroy_after_quiesce(&*self.host);
+                }
+                if !deferred_scratch.is_empty() {
+                    if let Some((last_reaper, last_ticket)) = deferred_tickets.pop() {
+                        last_reaper.retire(last_ticket, deferred_scratch);
+                    } else {
+                        for buf_id in deferred_scratch {
+                            self.host.destroy_buffer(buf_id);
+                        }
+                    }
+                }
+            } else {
+                for block in deferred_inline {
+                    block.leak_on_quiesce_failure();
+                }
+            }
+        } else if !deferred_scratch.is_empty() {
+            if let Some((last_reaper, last_ticket)) = deferred_tickets.pop() {
+                let mut earlier_ok = true;
+                for (r, t) in deferred_tickets {
+                    if r.wait_and_reap_ticket(t).is_err() {
+                        earlier_ok = false;
+                        break;
+                    }
+                }
+                if earlier_ok {
+                    last_reaper.retire(last_ticket, deferred_scratch);
+                }
+            } else {
+                for buf_id in deferred_scratch {
+                    self.host.destroy_buffer(buf_id);
+                }
+            }
+        }
         if !unsubmitted_rt_ts.is_empty()
             && let Some(collector) = self.rt_timestamps.as_ref()
         {

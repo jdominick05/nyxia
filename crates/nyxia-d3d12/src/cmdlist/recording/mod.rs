@@ -1206,8 +1206,8 @@ pub(super) enum InlineUploadBacking {
 ///
 /// Retained across `ClearState`, `Close`, and `ExecuteCommandLists` (including resubmission) and
 /// retired only on `Reset` or `Drop` after GPU completion is confirmed.
-pub(super) struct InlineUploadBlock {
-    pub(super) buf_id: BufferId,
+pub(crate) struct InlineUploadBlock {
+    pub(crate) buf_id: BufferId,
     pub(super) usable_base: usize,
     pub(super) usable_size: u64,
     pub(super) cursor: u64,
@@ -1295,7 +1295,7 @@ impl InlineUploadBlock {
 
     /// Destroy the host buffer and release all CPU/import resources after GPU quiescence (or when
     /// the command list was never submitted).
-    pub(super) fn destroy_after_quiesce(self, host: &dyn HostGpu) {
+    pub(crate) fn destroy_after_quiesce(self, host: &dyn HostGpu) {
         match self.backing {
             InlineUploadBacking::Imported {
                 import_range,
@@ -1317,7 +1317,7 @@ impl InlineUploadBlock {
 
     /// Fail closed when GPU completion cannot be confirmed (e.g. device loss): skip destroying
     /// potentially in-flight host buffers and keep any imported/synced CPU backing pinned.
-    pub(super) fn leak_on_quiesce_failure(self) {
+    pub(crate) fn leak_on_quiesce_failure(self) {
         match self.backing {
             InlineUploadBacking::Imported {
                 import_range,
@@ -1369,6 +1369,20 @@ pub(super) struct Recording {
     /// Per-queue `(reaper, latest_ticket)` pairs for submissions that executed this recording
     /// while `scratch_buffers` or `inline_upload_blocks` was non-empty.
     pub(super) scratch_retire_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
+    /// Monotonic counter incremented on every `Reset` so deferred submissions finishing after a
+    /// `Reset` route their ticket into `deferred_reset_tickets` instead of the new recording's
+    /// `scratch_retire_tickets`.
+    pub(super) reset_gen: u64,
+    /// Number of deferred `ValueSyncScheduler` submissions still holding unsubmitted segments
+    /// from this command list. While non-zero, `Reset` detaches `scratch_buffers`,
+    /// `inline_upload_blocks`, and `scratch_retire_tickets` instead of destroying them.
+    pub(super) deferred_in_flight: usize,
+    /// Scratch buffers detached by `Reset` while deferred submissions were still queued.
+    pub(super) deferred_reset_scratch: Vec<BufferId>,
+    /// Inline upload blocks detached by `Reset` while deferred submissions were still queued.
+    pub(super) deferred_reset_inline: Vec<InlineUploadBlock>,
+    /// Queue timeline tickets covering `deferred_reset_scratch` and `deferred_reset_inline`.
+    pub(super) deferred_reset_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
     /// Deferred `B8G8R8A8_UNORM` -> `DXGI_FORMAT_B4G4R4A4_UNORM` texture-to-buffer repacks.
     ///
     /// Retained until `Reset` or `Drop` (matching `scratch_buffers`) so closed command-list
