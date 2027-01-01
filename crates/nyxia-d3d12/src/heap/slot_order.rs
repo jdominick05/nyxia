@@ -35,8 +35,8 @@ impl Default for SlotOrder {
 /// Some slots of a heap, held for writing.
 #[must_use = "the slots are held only as long as this lives"]
 pub(crate) struct SomeSlots<'a> {
-    // Dropped in this order.
-    _blocks: Vec<MutexGuard<'a, ()>>,
+    // Dropped in this order: stripe guards before the shared `all` lock.
+    _blocks: [Option<MutexGuard<'a, ()>>; LOCKS],
     _shared: RwLockReadGuard<'a, ()>,
 }
 
@@ -58,13 +58,19 @@ impl SlotOrder {
         });
         let shared = self.all.read().unwrap_or_else(PoisonError::into_inner);
         // Always from the first to the last, so that two callers cannot wait for each other.
-        let blocks = self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| wanted >> at & 1 != 0)
-            .map(|(_, block)| block.lock().unwrap_or_else(PoisonError::into_inner))
-            .collect();
+        let mut blocks: [Option<MutexGuard<'_, ()>>; LOCKS] = [const { None }; LOCKS];
+        let mut count = 0;
+        let mut remaining = wanted;
+        while remaining != 0 {
+            let at = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            blocks[count] = Some(
+                self.blocks[at]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            count += 1;
+        }
         SomeSlots {
             _blocks: blocks,
             _shared: shared,
@@ -130,5 +136,38 @@ mod tests {
             }
         });
         assert_eq!(counter.lock().unwrap().1, 1500);
+    }
+
+    #[test]
+    fn stack_guards_cover_all_64_stripes_without_deadlock() {
+        let order = SlotOrder::default();
+        let all_stripes: Vec<u32> = (0..LOCKS as u32).map(|b| b * SLOTS_PER_BLOCK).collect();
+        let held = order.some(all_stripes.iter().copied().rev());
+        for &slot in &all_stripes {
+            let block = (slot / SLOTS_PER_BLOCK) as usize;
+            assert!(order.blocks[block].try_lock().is_err());
+        }
+        assert!(order.all.try_write().is_err());
+        drop(held);
+        assert!(order.all.try_write().is_ok());
+
+        // Concurrent overlapping multi-stripe acquisitions in opposite input order never deadlock.
+        let counter = Mutex::new(0u32);
+        std::thread::scope(|scope| {
+            for rev in [false, true] {
+                let (order, counter, all_stripes) = (&order, &counter, &all_stripes);
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        let _held = if rev {
+                            order.some(all_stripes.iter().copied().rev())
+                        } else {
+                            order.some(all_stripes.iter().copied())
+                        };
+                        *counter.lock().unwrap() += 1;
+                    }
+                });
+            }
+        });
+        assert_eq!(*counter.lock().unwrap(), 200);
     }
 }

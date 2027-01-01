@@ -320,6 +320,381 @@ fn takes_that_cost_more_than_reading_all_are_given_up_for_a_while() {
 }
 
 #[test]
+fn heavy_commit_time_does_not_trip_budget_backoff_on_either_side() {
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{DescriptorCopy, DescriptorRange};
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+    use gantry_host_api::resource::{
+        BufferDesc, GpuAddress, MappedRange, TextureDesc, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+    use gantry_host_api::{
+        BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuResult,
+        GraphicsPipelineId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+    };
+    use std::time::Duration;
+
+    struct SlowCommitHost {
+        inner: MockHost,
+        write_delay: Duration,
+    }
+    impl HostGpu for SlowCommitHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(&self, b: BufferId, off: u64, sz: u64) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(b, off, sz)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first_slot: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            std::thread::sleep(self.write_delay);
+            self.inner.write_descriptors(heap, first_slot, descriptors)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(&self, l: CommandListId, d: &RenderPassDesc<'_>) -> GpuResult<()> {
+            self.inner.begin_render_pass(l, d)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(&self, l: CommandListId, p: GraphicsPipelineId) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(l, p)
+        }
+        fn bind_compute_pipeline(&self, l: CommandListId, p: ComputePipelineId) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(l, p)
+        }
+        fn set_root_constants(&self, l: CommandListId, rc: RootConstants<'_>) -> GpuResult<()> {
+            self.inner.set_root_constants(l, rc)
+        }
+        fn set_root_descriptor(&self, l: CommandListId, rd: RootDescriptor) -> GpuResult<()> {
+            self.inner.set_root_descriptor(l, rd)
+        }
+        fn set_descriptor_table(&self, l: CommandListId, t: DescriptorTable<'_>) -> GpuResult<()> {
+            self.inner.set_descriptor_table(l, t)
+        }
+        fn set_vertex_buffers(
+            &self,
+            l: CommandListId,
+            f: u32,
+            v: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(l, f, v)
+        }
+        fn set_index_buffer(&self, l: CommandListId, v: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(l, v)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn wait_fence(&self, f: FenceId, v: u64, t: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(f, v, t)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    struct Pin;
+    impl GuestMemoryPin for Pin {}
+    struct FullScanSlowPinner(Duration);
+    impl GuestMemoryPinner for FullScanSlowPinner {
+        fn pin_readable(&self, _addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            // Only slow down the full-heap scan, simulating a larger heap read.
+            if size > DESCRIPTOR_HANDLE_INCREMENT {
+                std::thread::sleep(self.0);
+            }
+            Some(Box::new(Pin))
+        }
+    }
+
+    let make_slow_heap = |write_delay: Duration, full_scan_delay: Duration| {
+        let mut heap = Heap::new(WriteTrackingMode::On);
+        let slow_host: Arc<dyn HostGpu> = Arc::new(SlowCommitHost {
+            inner: MockHost::new(),
+            write_delay,
+        });
+        let host_heap = slow_host
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::Sampler,
+                count: SLOTS,
+                shader_visible: true,
+            })
+            .expect("host heap");
+        let address = heap.memory.as_ptr() as usize;
+        let byte_len = SLOTS as usize * DESCRIPTOR_HANDLE_INCREMENT;
+        let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                num_descriptors: SLOTS,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(OwnedDescriptorHeap::new_detached(
+                Arc::clone(&slow_host),
+                host_heap,
+            ))),
+            slots: RwLock::new(vec![CpuDescriptorSlot::Empty; SLOTS as usize]),
+            texture_view_slots: Default::default(),
+            buffer_bda_slots: Default::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: vec![0; SLOTS as usize].into(),
+            cpu_backing: HeapCpuBacking::Placed(PlacementBacking { address, byte_len }),
+            com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
+        });
+        heap.registry = DescriptorRegistry::new();
+        heap.registry.set_memory_hooks(
+            Some(Arc::new(move |_| {
+                Some(crate::exports::GuestVirtualAllocation {
+                    allocation_base: address,
+                    allocation_size: byte_len,
+                    region_base: address,
+                    region_size: byte_len,
+                    committed: true,
+                    protection: 0x04,
+                    is_physical: false,
+                })
+            })),
+            Some(Arc::new(FullScanSlowPinner(full_scan_delay))),
+        );
+        heap.registry
+            .try_insert(Arc::clone(&entry))
+            .expect("insert");
+        heap.registry
+            .set_write_tracking(Arc::new(heap.told.clone()), WriteTrackingMode::On);
+        heap.registry.set_write_tracking_warmup(1);
+        heap.host = slow_host;
+        heap.entry = entry;
+        heap
+    };
+
+    // Case 1: Tracked side excludes slow `write_descriptors` (80ms) so it stays well below the
+    // full-scan baseline (30ms) and does NOT trip backoff.
+    let heap = make_slow_heap(Duration::from_millis(80), Duration::from_millis(30));
+    heap.sync(); // Warmup full read (scan >= 30ms)
+    heap.sync(); // Start tracking
+    heap.store(5);
+    heap.told.written(5);
+    heap.sync(); // Tracked take + scan (< 5ms) + slow commit (80ms)
+    assert!(heap.mirrored(5));
+    assert_eq!(
+        heap.registry.write_tracking_totals().1,
+        0,
+        "slow commit during tracked sync must not trip Budget backoff"
+    );
+
+    // Case 2: Full-scan side excludes slow `write_descriptors` (80ms), so a 30ms fault cost
+    // (10,000 pages * 3us) still exceeds the fast scan-only baseline and trips backoff.
+    let heap = make_slow_heap(Duration::from_millis(80), Duration::ZERO);
+    heap.store(2);
+    heap.sync(); // Warmup full read with slow commit (80ms) but fast scan-only time
+    heap.sync(); // Start tracking
+    heap.told.0.lock().unwrap().2 = 10_000;
+    heap.sync();
+    assert_eq!(
+        heap.registry.write_tracking_totals().1,
+        1,
+        "slow commit during full read must not inflate full-scan baseline"
+    );
+}
+
+#[test]
 fn written_runs_are_read_under_one_pin() {
     struct Pin;
     impl GuestMemoryPin for Pin {}

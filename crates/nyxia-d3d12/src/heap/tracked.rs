@@ -8,7 +8,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::HostGpu;
 use nyxia_os::write_track::{Cover, TrackedWrites, WriteTracker};
@@ -242,14 +242,23 @@ impl DescriptorRegistry {
         });
     }
 
-    /// Note how long a full read of a heap takes, as a sync without tracking would do it.
+    /// Note how long a full scan-only read of a heap takes (excluding resolve, commit, and host
+    /// writes), as a sync without tracking would do it.
     fn read_whole(&self, host: &dyn HostGpu, entry: &HeapEntry, budget: &mut Budget) -> HeapVisit {
         let count = entry.desc.num_descriptors;
         let mut left = Vec::new();
-        let began = Instant::now();
-        let all =
-            self.sync_heap_range_observed(host, entry, 0, count, "heap_scan", &mut left, None);
-        budget.full_read(began.elapsed());
+        let mut scan_took = Duration::ZERO;
+        let all = self.sync_heap_range_observed(
+            host,
+            entry,
+            0,
+            count,
+            "heap_scan",
+            &mut left,
+            None,
+            Some(&mut scan_took),
+        );
+        budget.full_read(scan_took);
         visit(all, left)
     }
 
@@ -291,8 +300,16 @@ impl DescriptorRegistry {
             tracking.stats.started.fetch_add(1, Ordering::Relaxed);
             // Noting began before this read, so a write made during it is reported later.
             let mut left = Vec::new();
-            let all =
-                self.sync_heap_range_observed(host, entry, 0, count, "heap_scan", &mut left, None);
+            let all = self.sync_heap_range_observed(
+                host,
+                entry,
+                0,
+                count,
+                "heap_scan",
+                &mut left,
+                None,
+                None,
+            );
             if !all {
                 entry.tracking.note_stale(0..count);
             }
@@ -301,7 +318,7 @@ impl DescriptorRegistry {
             return Some(visit(all, left));
         }
 
-        let began = Instant::now();
+        let take_began = Instant::now();
         let writes = state.writes.as_ref()?;
         let Some(taken) = writes.take() else {
             state.writes = None;
@@ -314,6 +331,7 @@ impl DescriptorRegistry {
         let stale = std::mem::take(&mut *lock(&entry.tracking.stale));
         let written: Vec<Range<u32>> =
             merged(slots_of(&taken.ranges).chain(stale).collect(), count);
+        let take_took = take_began.elapsed();
         tracking.stats.written_slots.fetch_add(
             written
                 .iter()
@@ -328,9 +346,18 @@ impl DescriptorRegistry {
         crate::frame_cost::add_descriptor_written_pages(taken.written_pages as u64);
 
         let mut left = Vec::new();
+        let mut scan_took = Duration::ZERO;
         let up_to_date = match tracking.mode {
             WriteTrackingMode::On => {
-                let all = self.sync_heap_runs(host, entry, &written, "dirty_page", &mut left, None);
+                let all = self.sync_heap_runs(
+                    host,
+                    entry,
+                    &written,
+                    "dirty_page",
+                    &mut left,
+                    None,
+                    Some(&mut scan_took),
+                );
                 if !all {
                     for run in &written {
                         entry.tracking.note_stale(run.clone());
@@ -348,6 +375,7 @@ impl DescriptorRegistry {
                     "heap_scan",
                     &mut left,
                     Some(&mut differing),
+                    None,
                 );
                 // What was written while the heap was read is noted by now: a write raises its
                 // fault before it lands.
@@ -362,10 +390,11 @@ impl DescriptorRegistry {
                 all
             }
         };
+        let tracked_took = take_took.saturating_add(scan_took);
         tracking.report(Some(&**writes));
         state.describe_cover(count);
         if tracking.mode == WriteTrackingMode::On
-            && let Some(wait) = state.budget.tracked(began.elapsed(), taken.written_pages)
+            && let Some(wait) = state.budget.tracked(tracked_took, taken.written_pages)
         {
             // Dropping the tracked range gives every page its protection back.
             state.writes = None;

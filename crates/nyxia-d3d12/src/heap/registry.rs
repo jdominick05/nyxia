@@ -1531,12 +1531,15 @@ impl DescriptorRegistry {
             source,
             &mut Vec::new(),
             None,
+            None,
         )
     }
 
     /// [`Self::sync_heap_range`], adding to `left` the slots it left out because another sync
     /// changed them meanwhile (the host may hold something older than the guest wrote there),
-    /// and telling `differing_slots` the slots that the scan found to differ from the last sync.
+    /// telling `differing_slots` the slots that the scan found to differ from the last sync, and
+    /// optionally recording the scan-only duration (excluding resolve, commit, and host writes).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sync_heap_range_observed(
         &self,
         host: &dyn HostGpu,
@@ -1546,6 +1549,7 @@ impl DescriptorRegistry {
         source: &'static str,
         left: &mut Vec<u32>,
         differing_slots: Option<&mut Vec<u32>>,
+        scan_elapsed: Option<&mut Duration>,
     ) -> bool {
         if count == 0 {
             return true;
@@ -1560,12 +1564,21 @@ impl DescriptorRegistry {
             return false;
         }
         let run = start_slot..end_slot;
-        self.sync_heap_runs(host, entry, &[run], source, left, differing_slots)
+        self.sync_heap_runs(
+            host,
+            entry,
+            &[run],
+            source,
+            left,
+            differing_slots,
+            scan_elapsed,
+        )
     }
 
     /// [`Self::sync_heap_range_observed`] for several runs of slots, sorted and without overlap:
     /// one query and pin of the memory from the first to the last, and one commit of what all of
     /// them found.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sync_heap_runs(
         &self,
         host: &dyn HostGpu,
@@ -1574,6 +1587,7 @@ impl DescriptorRegistry {
         source: &'static str,
         _left: &mut Vec<u32>,
         differing_slots: Option<&mut Vec<u32>>,
+        scan_elapsed: Option<&mut Duration>,
     ) -> bool {
         let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
             return true;
@@ -1591,6 +1605,7 @@ impl DescriptorRegistry {
         let count: u64 = runs.iter().map(|run| u64::from(run.end - run.start)).sum();
         let is_owned = matches!(entry.cpu_backing, HeapCpuBacking::Owned(_));
         let mut found = Found::default();
+        let scan_began = scan_elapsed.is_some().then(Instant::now);
         let (uses_last_synced, read_all) = match &entry.cpu_backing {
             HeapCpuBacking::Owned(storage) => {
                 let last_synced = entry.last_synced.as_slice();
@@ -1672,6 +1687,9 @@ impl DescriptorRegistry {
                 (!last_synced.is_empty(), slots_read == count)
             }
         };
+        if let (Some(out), Some(began)) = (scan_elapsed, scan_began) {
+            *out = began.elapsed();
+        }
         let Found {
             changed,
             mut cleared,

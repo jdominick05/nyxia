@@ -29,72 +29,156 @@ pub(super) struct Committed {
     pub(super) undisturbed: bool,
 }
 
+/// Reusable scratch buffers carried across pieces in [`Target::commit_all`].
+#[derive(Default)]
+struct HostWriteScratch {
+    run: Vec<Descriptor>,
+    split_stack: Vec<(usize, usize)>,
+    refused: Vec<u32>,
+}
+
 /// The host side of one commit.
 struct HostWrites<'a> {
     host: &'a dyn HostGpu,
     heap: DescriptorHeapId,
     timing: bool,
     cost: &'a mut DescriptorMirrorCost,
+    run: &'a mut Vec<Descriptor>,
+    split_stack: &'a mut Vec<(usize, usize)>,
 }
 
 impl HostWrites<'_> {
-    fn write(&mut self, first: u32, descriptors: &[Descriptor]) -> bool {
-        let started = self.timing.then(Instant::now);
-        let accepted = self
-            .host
-            .write_descriptors(self.heap, first, descriptors)
-            .is_ok();
+    fn write_slice(
+        host: &dyn HostGpu,
+        heap: DescriptorHeapId,
+        timing: bool,
+        cost: &mut DescriptorMirrorCost,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> bool {
+        let started = timing.then(Instant::now);
+        let accepted = host.write_descriptors(heap, first, descriptors).is_ok();
         if accepted {
             let count = descriptors.len() as u32;
-            self.host
-                .descriptors_written(DescriptorRange::new(self.heap, first, count));
+            host.descriptors_written(DescriptorRange::new(heap, first, count));
         }
-        self.cost.host += started.map_or(Duration::ZERO, |at| at.elapsed());
-        self.cost.host_writes += 1;
+        cost.host += started.map_or(Duration::ZERO, |at| at.elapsed());
+        cost.host_writes += 1;
         accepted
     }
 
+    /// Write a contiguous run `items[start..end]` that already failed as a whole by iteratively
+    /// halving (`mid = len / 2`). Processing left halves before right halves preserves exact
+    /// left-to-right write order, in-order compaction into `items[kept..]`, and ascending
+    /// refused-slot order. Accepted sub-runs keep batched `descriptors_written` notifications;
+    /// only failing singletons are recorded in `refused`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_contiguous_split<T: Copy>(
+        &mut self,
+        items: &mut [T],
+        start: usize,
+        end: usize,
+        kept: &mut usize,
+        slot: &impl Fn(&T) -> u32,
+        descriptor: &impl Fn(&T) -> Descriptor,
+        mut refused: Option<&mut Vec<u32>>,
+    ) {
+        self.split_stack.clear();
+        let mid = start + (end - start) / 2;
+        if end > mid {
+            self.split_stack.push((mid, end));
+        }
+        if mid > start {
+            self.split_stack.push((start, mid));
+        }
+        while let Some((lo, hi)) = self.split_stack.pop() {
+            let len = hi - lo;
+            let first = slot(&items[lo]);
+            self.run.clear();
+            for item in &items[lo..hi] {
+                self.run.push(descriptor(item));
+            }
+            if Self::write_slice(
+                self.host,
+                self.heap,
+                self.timing,
+                self.cost,
+                first,
+                self.run,
+            ) {
+                items.copy_within(lo..hi, *kept);
+                *kept += len;
+            } else if len == 1 {
+                if let Some(ref mut out) = refused {
+                    out.push(first);
+                }
+            } else {
+                let m = lo + len / 2;
+                self.split_stack.push((m, hi));
+                self.split_stack.push((lo, m));
+            }
+        }
+    }
+
     /// Write `items` in runs of neighbouring slots and keep, in order, the ones the host
-    /// accepted. A refused run is written again slot by slot, so that one stale token (a
-    /// destroyed texture, say) does not abort its neighbours. Returns the refused slots.
+    /// accepted. A refused run is binary-split so valid sub-runs stay batched and a stale token
+    /// (a destroyed texture, say) does not abort its neighbours. Returns `true` when every slot
+    /// was accepted; failing singletons are written to `refused` when provided.
     fn write_runs<T: Copy>(
         &mut self,
         items: &mut Vec<T>,
         slot: impl Fn(&T) -> u32,
         descriptor: impl Fn(&T) -> Descriptor,
-    ) -> Vec<u32> {
-        let mut refused = Vec::new();
-        let mut run = Vec::new();
+        mut refused: Option<&mut Vec<u32>>,
+    ) -> bool {
+        if let Some(ref mut out) = refused {
+            out.clear();
+        }
+        let mut all_accepted = true;
         let (mut next, mut kept) = (0, 0);
         while next < items.len() {
             let start = next;
             let first = slot(&items[start]);
-            run.clear();
-            run.push(descriptor(&items[start]));
+            self.run.clear();
+            self.run.push(descriptor(&items[start]));
             next += 1;
             while next < items.len()
                 && first.checked_add((next - start) as u32) == Some(slot(&items[next]))
             {
-                run.push(descriptor(&items[next]));
+                self.run.push(descriptor(&items[next]));
                 next += 1;
             }
-            if self.write(first, &run) {
+            if Self::write_slice(
+                self.host,
+                self.heap,
+                self.timing,
+                self.cost,
+                first,
+                self.run,
+            ) {
                 items.copy_within(start..next, kept);
                 kept += next - start;
                 continue;
             }
-            for index in start..next {
-                let item = items[index];
-                if self.write(slot(&item), &[descriptor(&item)]) {
-                    items[kept] = item;
-                    kept += 1;
-                } else {
-                    refused.push(slot(&item));
+            all_accepted = false;
+            if next - start == 1 {
+                if let Some(ref mut out) = refused {
+                    out.push(first);
                 }
+                continue;
             }
+            self.write_contiguous_split(
+                items,
+                start,
+                next,
+                &mut kept,
+                &slot,
+                &descriptor,
+                refused.as_deref_mut(),
+            );
         }
         items.truncate(kept);
-        refused
+        all_accepted
     }
 }
 
@@ -169,22 +253,22 @@ fn slot_already_clear(
 /// tables they bind while a submission scans the whole heap.
 fn choose(
     entry: &HeapEntry,
-    slots: &[CpuDescriptorSlot],
     null: Descriptor,
     uses_last_synced: bool,
     resolved: &mut Vec<ResolvedMirrorEntry>,
     cleared: &mut Vec<ClearedTokenCandidate>,
 ) -> bool {
-    let uavs = entry
-        .uav_subresources
-        .read()
-        .unwrap_or_else(|p| p.into_inner());
-    let buffers = entry
-        .buffer_view_meta
-        .read()
-        .unwrap_or_else(|p| p.into_inner());
     if !uses_last_synced {
-        retain_untracked_changes(slots, &uavs, &buffers, null, resolved, cleared);
+        let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
+        let uavs = entry
+            .uav_subresources
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let buffers = entry
+            .buffer_view_meta
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        retain_untracked_changes(&slots, &uavs, &buffers, null, resolved, cleared);
         return true;
     }
     let mut undisturbed = true;
@@ -194,13 +278,25 @@ fn choose(
         undisturbed &= now == item.prev_w1 || now == item.packed_w1;
         now == item.prev_w1
     });
+    if cleared.is_empty() {
+        return undisturbed;
+    }
+    let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
+    let uavs = entry
+        .uav_subresources
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    let buffers = entry
+        .buffer_view_meta
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
     cleared.retain(|item| {
         let now = word(item.slot);
         if now != item.prev_w1 {
             undisturbed &= now == item.judged_w1;
             return false;
         }
-        if !slot_already_clear(slots, &uavs, &buffers, null, item.slot) {
+        if !slot_already_clear(&slots, &uavs, &buffers, null, item.slot) {
             return true;
         }
         if item.prev_w1 != item.judged_w1 {
@@ -228,6 +324,9 @@ fn record(
     // Lock order: `slots` -> `texture_view_slots` -> `buffer_bda_slots` -> `uav_subresources` ->
     // `buffer_view_meta` -> `last_synced.set`.
     let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
+    // Under exclusive `slots.write()`, no other thread can mark a slot empty, so if every slot
+    // is already marked written we can skip per-slot bitmap checks for the whole piece.
+    let written_tracker = entry.written_slots().filter(|t| !t.all_written());
     let mut tex_changes: Vec<(u32, Option<TextureViewId>, Option<TextureViewId>)> = Vec::new();
     let mut bda_changes: Vec<(u32, Option<u64>, Option<u64>)> = Vec::new();
     let mut uav_inserts = false;
@@ -242,7 +341,9 @@ fn record(
         let (old_view, new_view) = (slot_texture_view_id(old), slot_texture_view_id(new));
         let (old_bda, new_bda) = (slot_buffer_bda(old), slot_buffer_bda(new));
         *current = new;
-        entry.mark_slot_written(slot);
+        if let Some(tracker) = written_tracker {
+            tracker.mark_written_slot(slot);
+        }
         if old_view != new_view {
             tex_changes.push((slot, old_view, new_view));
         }
@@ -394,7 +495,7 @@ fn empty_refused(
     entry: &HeapEntry,
     null: Descriptor,
     uses_last_synced: bool,
-    mut refused: Vec<u32>,
+    refused: &mut Vec<u32>,
 ) -> u64 {
     if refused.is_empty() {
         return 0;
@@ -411,7 +512,7 @@ fn empty_refused(
     if refused.is_empty() {
         return 0;
     }
-    writes.write_runs(&mut refused, |&slot| slot, |_| null);
+    writes.write_runs(refused, |&slot| slot, |_| null, None);
     let emptied: Vec<ClearedTokenCandidate> = refused
         .iter()
         .map(|&slot| {
@@ -468,8 +569,9 @@ impl Target<'_> {
         mut cleared: Vec<ClearedTokenCandidate>,
         cost: &mut DescriptorMirrorCost,
     ) -> Committed {
+        let mut scratch = HostWriteScratch::default();
         if resolved.len() + cleared.len() <= PIECE_SLOTS {
-            return self.commit_piece(&mut resolved, &mut cleared, cost);
+            return self.commit_piece(&mut resolved, &mut cleared, &mut scratch, cost);
         }
         let mut all = Committed::NOTHING;
         let mut piece_resolved = Vec::with_capacity(resolved.len().min(PIECE_SLOTS));
@@ -478,13 +580,23 @@ impl Target<'_> {
             piece_resolved.clear();
             piece_resolved.extend_from_slice(chunk);
             piece_cleared.clear();
-            all.add(&self.commit_piece(&mut piece_resolved, &mut piece_cleared, cost));
+            all.add(&self.commit_piece(
+                &mut piece_resolved,
+                &mut piece_cleared,
+                &mut scratch,
+                cost,
+            ));
         }
         for chunk in cleared.chunks(PIECE_SLOTS) {
             piece_resolved.clear();
             piece_cleared.clear();
             piece_cleared.extend_from_slice(chunk);
-            all.add(&self.commit_piece(&mut piece_resolved, &mut piece_cleared, cost));
+            all.add(&self.commit_piece(
+                &mut piece_resolved,
+                &mut piece_cleared,
+                &mut scratch,
+                cost,
+            ));
         }
         all
     }
@@ -493,6 +605,7 @@ impl Target<'_> {
         self,
         resolved: &mut Vec<ResolvedMirrorEntry>,
         cleared: &mut Vec<ClearedTokenCandidate>,
+        scratch: &mut HostWriteScratch,
         cost: &mut DescriptorMirrorCost,
     ) -> Committed {
         let clock = || self.timing.then(Instant::now);
@@ -503,7 +616,7 @@ impl Target<'_> {
         let _ordered = self.entry.order.some(resolved_slots.chain(cleared_slots));
         cost.lock += spent(locking);
         let committing = clock();
-        let done = commit(
+        let done = commit_with_scratch(
             self.host,
             self.host_heap,
             self.entry,
@@ -512,6 +625,7 @@ impl Target<'_> {
             resolved,
             cleared,
             self.timing,
+            scratch,
             cost,
         );
         cost.commit += spent(committing);
@@ -521,6 +635,7 @@ impl Target<'_> {
 
 /// Write `resolved` descriptors and a `null` one for each of `cleared` to the host, and record
 /// what it accepted. The caller holds all their slots in the heap's `order`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit(
     host: &dyn HostGpu,
@@ -533,27 +648,57 @@ pub(super) fn commit(
     timing: bool,
     cost: &mut DescriptorMirrorCost,
 ) -> Committed {
-    let mut undisturbed = choose(
+    commit_with_scratch(
+        host,
+        host_heap,
         entry,
-        &entry.slots.read().unwrap_or_else(|p| p.into_inner()),
         null,
         uses_last_synced,
         resolved,
         cleared,
-    );
+        timing,
+        &mut HostWriteScratch::default(),
+        cost,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_with_scratch(
+    host: &dyn HostGpu,
+    host_heap: DescriptorHeapId,
+    entry: &HeapEntry,
+    null: Descriptor,
+    uses_last_synced: bool,
+    resolved: &mut Vec<ResolvedMirrorEntry>,
+    cleared: &mut Vec<ClearedTokenCandidate>,
+    timing: bool,
+    scratch: &mut HostWriteScratch,
+    cost: &mut DescriptorMirrorCost,
+) -> Committed {
+    let mut undisturbed = choose(entry, null, uses_last_synced, resolved, cleared);
     let mut writes = HostWrites {
         host,
         heap: host_heap,
         timing,
         cost,
+        run: &mut scratch.run,
+        split_stack: &mut scratch.split_stack,
     };
-    let refused = writes.write_runs(resolved, |item| item.slot, |item| item.desc);
-    undisturbed &= refused.is_empty();
-    undisturbed &= writes
-        .write_runs(cleared, |item| item.slot, |_| null)
-        .is_empty();
+    undisturbed &= writes.write_runs(
+        resolved,
+        |item| item.slot,
+        |item| item.desc,
+        Some(&mut scratch.refused),
+    );
+    undisturbed &= writes.write_runs(cleared, |item| item.slot, |_| null, None);
     record(entry, null, uses_last_synced, resolved, cleared);
-    let emptied = empty_refused(&mut writes, entry, null, uses_last_synced, refused);
+    let emptied = empty_refused(
+        &mut writes,
+        entry,
+        null,
+        uses_last_synced,
+        &mut scratch.refused,
+    );
     Committed {
         mirrored: resolved.len() as u64,
         cleared: cleared.len() as u64 + emptied,
@@ -586,20 +731,120 @@ mod tests {
         let bad = Descriptor::Buffer(BufferView::raw(address + 2, 16));
         let mut items = vec![(0u32, good), (1, bad), (2, good), (4, good)];
         let mut cost = DescriptorMirrorCost::default();
+        let mut scratch = HostWriteScratch::default();
         let mut writes = HostWrites {
             host: &host,
             heap,
             timing: false,
             cost: &mut cost,
+            run: &mut scratch.run,
+            split_stack: &mut scratch.split_stack,
         };
-        assert_eq!(
-            writes.write_runs(&mut items, |item| item.0, |item| item.1),
-            [1]
-        );
+        assert!(!writes.write_runs(
+            &mut items,
+            |item| item.0,
+            |item| item.1,
+            Some(&mut scratch.refused),
+        ));
+        assert_eq!(scratch.refused, [1]);
         let kept: Vec<u32> = items.iter().map(|item| item.0).collect();
         assert_eq!(kept, [0, 2, 4]);
-        // The refused run of three, each of its slots alone, and the run of one.
-        assert_eq!(cost.host_writes, 5);
+        // Binary split: [0,1,2] fails, [0] ok, [1,2] fails, [1] fails, [2] ok, then [4] ok.
+        assert_eq!(cost.host_writes, 6);
+    }
+
+    #[test]
+    fn binary_split_refused_run_of_32_minimizes_writes_and_keeps_batches() {
+        let host = MockHost::new();
+        let heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                32,
+            ))
+            .expect("heap");
+        let buffer = host
+            .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
+            .expect("buffer");
+        let address = host.buffer_address(buffer).expect("address");
+        let good = Descriptor::Buffer(BufferView::raw(address, 16));
+        let bad = Descriptor::Buffer(BufferView::raw(address + 2, 16));
+
+        for bad_slot in [0u32, 13, 31] {
+            let mut items: Vec<(u32, Descriptor)> = (0u32..32)
+                .map(|s| (s, if s == bad_slot { bad } else { good }))
+                .collect();
+            let mut cost = DescriptorMirrorCost::default();
+            let mut scratch = HostWriteScratch::default();
+            let mut writes = HostWrites {
+                host: &host,
+                heap,
+                timing: false,
+                cost: &mut cost,
+                run: &mut scratch.run,
+                split_stack: &mut scratch.split_stack,
+            };
+            assert!(!writes.write_runs(
+                &mut items,
+                |item| item.0,
+                |item| item.1,
+                Some(&mut scratch.refused),
+            ));
+            assert_eq!(scratch.refused, [bad_slot]);
+            let expected: Vec<u32> = (0u32..32).filter(|&s| s != bad_slot).collect();
+            let kept: Vec<u32> = items.iter().map(|item| item.0).collect();
+            assert_eq!(kept, expected);
+            // Depth 0 (32) + 5 binary-split levels (2 calls each) = 11 (vs 33 per-slot).
+            assert_eq!(cost.host_writes, 11, "bad_slot={bad_slot}");
+        }
+
+        // Two bad slots in the same 32-slot run still recover the exact accepted & refused sets.
+        let mut items: Vec<(u32, Descriptor)> = (0u32..32)
+            .map(|s| (s, if s == 5 || s == 20 { bad } else { good }))
+            .collect();
+        let mut cost = DescriptorMirrorCost::default();
+        let mut scratch = HostWriteScratch::default();
+        let mut writes = HostWrites {
+            host: &host,
+            heap,
+            timing: false,
+            cost: &mut cost,
+            run: &mut scratch.run,
+            split_stack: &mut scratch.split_stack,
+        };
+        assert!(!writes.write_runs(
+            &mut items,
+            |item| item.0,
+            |item| item.1,
+            Some(&mut scratch.refused),
+        ));
+        assert_eq!(scratch.refused, [5, 20]);
+        let expected: Vec<u32> = (0u32..32).filter(|&s| s != 5 && s != 20).collect();
+        assert_eq!(
+            items.iter().map(|item| item.0).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(cost.host_writes < 33);
+
+        // Single-slot refused run makes exactly 1 host call.
+        let mut single = vec![(7u32, bad)];
+        let mut cost = DescriptorMirrorCost::default();
+        let mut writes = HostWrites {
+            host: &host,
+            heap,
+            timing: false,
+            cost: &mut cost,
+            run: &mut scratch.run,
+            split_stack: &mut scratch.split_stack,
+        };
+        assert!(!writes.write_runs(
+            &mut single,
+            |item| item.0,
+            |item| item.1,
+            Some(&mut scratch.refused),
+        ));
+        assert_eq!(scratch.refused, [7]);
+        assert!(single.is_empty());
+        assert_eq!(cost.host_writes, 1);
     }
 
     fn make_test_heap(
@@ -763,8 +1008,13 @@ mod tests {
         assert_eq!(entry.last_reconciled_shadow_gen(), 0);
         assert!(entry.has_shadow_patched_slots());
         assert_eq!(
-            entry.buffer_bda_slots.read().unwrap().get(&bda),
-            Some(&std::iter::once(0u32).collect())
+            entry
+                .buffer_bda_slots
+                .read()
+                .unwrap()
+                .get(&bda)
+                .map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![0u32])
         );
         assert_eq!(entry.get_buffer_view_meta(0), Some(buf_meta));
         assert!(entry.texture_view_slots.read().unwrap().is_empty());
@@ -791,13 +1041,23 @@ mod tests {
         assert_eq!(entry.last_reconciled_shadow_gen(), 77);
         assert!(!entry.has_shadow_patched_slots());
         assert_eq!(
-            entry.texture_view_slots.read().unwrap().get(&tex_view),
-            Some(&std::iter::once(1u32).collect())
+            entry
+                .texture_view_slots
+                .read()
+                .unwrap()
+                .get(&tex_view)
+                .map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![1u32])
         );
         assert_eq!(entry.get_uav_subresource(1), Some(uav_sub));
         assert_eq!(
-            entry.buffer_bda_slots.read().unwrap().get(&bda),
-            Some(&std::iter::once(0u32).collect())
+            entry
+                .buffer_bda_slots
+                .read()
+                .unwrap()
+                .get(&bda)
+                .map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![0u32])
         );
         assert_eq!(entry.get_buffer_view_meta(0), Some(buf_meta));
 
@@ -831,14 +1091,24 @@ mod tests {
         assert_eq!(entry.get_buffer_view_meta(0), None);
         assert!(!entry.buffer_bda_slots.read().unwrap().contains_key(&bda));
         assert_eq!(
-            entry.buffer_bda_slots.read().unwrap().get(&(bda + 128)),
-            Some(&std::iter::once(1u32).collect())
+            entry
+                .buffer_bda_slots
+                .read()
+                .unwrap()
+                .get(&(bda + 128))
+                .map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![1u32])
         );
         assert_eq!(entry.get_buffer_view_meta(1), Some(buf_meta_2));
         assert_eq!(entry.get_uav_subresource(1), None);
         assert_eq!(
-            entry.texture_view_slots.read().unwrap().get(&tex_view),
-            Some(&std::iter::once(0u32).collect())
+            entry
+                .texture_view_slots
+                .read()
+                .unwrap()
+                .get(&tex_view)
+                .map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![0u32])
         );
         assert_eq!(entry.last_reconciled_shadow_gen(), 0);
         assert_eq!(entry.last_synced.get(0), Some(33));
@@ -925,7 +1195,7 @@ mod tests {
                 .read()
                 .unwrap()
                 .get(&bda)
-                .map(std::collections::HashSet::len),
+                .map(super::super::storage::SlotSet::len),
             Some(PIECE_SLOTS + 32)
         );
         for slot in (PIECE_SLOTS + 32) as u32..total {
