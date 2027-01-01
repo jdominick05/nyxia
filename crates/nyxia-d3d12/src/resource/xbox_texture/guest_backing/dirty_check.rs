@@ -1,6 +1,7 @@
 //! Whether a texture has anything to upload, found without detiling or copying, so that a
 //! descriptor that refers to an unchanged texture costs a comparison and nothing else.
 
+use super::guest_bytes::GuestBytes;
 use super::{TiledSubresourceBaseline, XboxTextureGuestBacking};
 
 impl XboxTextureGuestBacking {
@@ -10,12 +11,9 @@ impl XboxTextureGuestBacking {
         if self.destroyed.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        if let Some((readable_len, _pin)) = self.pin_readable_guest_len() {
-            // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)`
-            // is committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `_pin`.
-            let guest_bytes =
-                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-            if self.differs_from_baseline(guest_bytes) {
+        if let Some(pinned) = self.pin_readable_guest_bytes() {
+            let guest_bytes = pinned.as_guest_bytes();
+            if self.differs_from_baseline(&guest_bytes) {
                 return true;
             }
         }
@@ -28,20 +26,22 @@ impl XboxTextureGuestBacking {
     }
 
     /// The cases of `scan_dirty_subresources`, stopping at the first difference.
-    fn differs_from_baseline(&self, guest_bytes: &[u8]) -> bool {
+    fn differs_from_baseline(&self, guest_bytes: &GuestBytes<'_>) -> bool {
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
-        let readable_len = guest_bytes.len();
         let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
         let subresources = &self.layout.subresources;
         if !self.layout.is_tiled() {
+            let Some(bytes) = guest_bytes.as_contiguous() else {
+                return true;
+            };
             return match st.last_flushed.as_ref() {
                 Some(prev) if prev.len() == self.layout.total_size => {
                     subresources.iter().any(|sub| {
                         let range = sub.offset..sub.offset + sub.size;
-                        guest_bytes[range.clone()] != prev[range]
+                        bytes[range.clone()] != prev[range]
                     })
                 }
-                _ => (0..subresources.len()).any(|i| self.subresource_has_nonzero(guest_bytes, i)),
+                _ => (0..subresources.len()).any(|i| self.subresource_has_nonzero(bytes, i)),
             };
         }
         if let Some(raw) = st.raw_tiled_baseline.as_ref()
@@ -53,14 +53,18 @@ impl XboxTextureGuestBacking {
                 .iter()
                 .enumerate()
                 .any(|(i, state)| match state {
-                    // A range that cannot be compared is left to the upload, which detiles it.
+                    // A range that cannot be compared contiguously is left to the upload, which
+                    // detiles it.
                     TiledSubresourceBaseline::Captured(prev) => self
-                        .tiled_covering_byte_range(i, readable_len)
+                        .tiled_covering_byte_range(i, guest_bytes.total_len())
                         .is_none_or(|range| {
-                            range != *prev || guest_bytes[range.clone()] != raw.bytes[range]
+                            range != *prev
+                                || guest_bytes
+                                    .single_slice_for(&range)
+                                    .is_none_or(|cur| cur != &raw.bytes[range])
                         }),
                     TiledSubresourceBaseline::UnuploadedZero => {
-                        self.subresource_has_nonzero(guest_bytes, i)
+                        self.subresource_has_nonzero_guest(guest_bytes, i)
                     }
                     TiledSubresourceBaseline::Invalidated => true,
                 });
@@ -77,19 +81,19 @@ impl XboxTextureGuestBacking {
         let mut hashes = super::arriving::Hashes::default();
         let (mut skipped, mut skipped_bytes) = (0u64, 0u64);
         for (i, sub) in subresources.iter().enumerate() {
-            if self.given_back(&st, i, readable_len) {
+            if self.given_back(&st, i, guest_bytes) {
                 continue;
             }
             if !capture_raw
                 && let Some(Some(uploaded)) = st.uploaded_hashes.get(i)
-                && let Some(range) = self.tiled_covering_byte_range(i, readable_len)
-                && hashes.of(guest_bytes, range) == uploaded.0
+                && let Some(whole) = self.tiled_covering_byte_range(i, self.layout.total_size)
+                && hashes.of_guest(guest_bytes, whole) == *uploaded
             {
                 skipped += 1;
                 skipped_bytes += sub.logical_size as u64;
                 continue;
             }
-            if self.subresource_has_nonzero(guest_bytes, i) {
+            if self.subresource_has_nonzero_guest(guest_bytes, i) {
                 // The upload hashes again and counts it.
                 return true;
             }

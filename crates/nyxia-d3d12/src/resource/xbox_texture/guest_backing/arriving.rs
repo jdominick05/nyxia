@@ -15,7 +15,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use super::super::super::upload_watch::{ArrivingLevelCounters, Watch, WatchList};
+use super::guest_bytes::GuestBytes;
 use super::{XboxTextureGuestBacking, XboxTextureUploadState};
+
+/// Domain-separation context for hashing sparse committed run layouts so shifting, splitting, or
+/// merging uncommitted holes never collides with contiguous raw hashes or other run layouts.
+const SPARSE_RUNS_HASH_CONTEXT: &str = "nyxia-sparse-tiled-runs-v1";
 
 static SENT_IN_PART: AtomicU64 = AtomicU64::new(0);
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
@@ -47,14 +52,67 @@ impl Once {
     }
 }
 
-/// What was sent of a level: the hash of the guest bytes and how many they were.
+/// What was sent of a level: the hash of the guest bytes (and sparse run layout when
+/// non-contiguous) and how many committed bytes covered the level.
 pub(super) type SentContent = Option<(blake3::Hash, usize)>;
+
+/// Hash sorted, non-empty, disjoint `(offset_from_base, bytes)` runs intersecting `cover`.
+///
+/// When a single run starts at `cover.start`, hashes the raw bytes directly to match the
+/// contiguous fast path; otherwise uses a domain-separated BLAKE3 hasher incorporating run count
+/// and relative `(start, len)` bounds so holes and layout shifts never collide.
+pub(super) fn hash_runs_iter<'a>(
+    cover: &Range<usize>,
+    mut iter: impl Iterator<Item = (usize, &'a [u8])>,
+) -> (blake3::Hash, usize) {
+    let Some((first_off, first_bytes)) = iter.next() else {
+        let mut hasher = blake3::Hasher::new_derive_key(SPARSE_RUNS_HASH_CONTEXT);
+        hasher.update(&0u64.to_le_bytes());
+        return (hasher.finalize(), 0);
+    };
+    let Some((second_off, second_bytes)) = iter.next() else {
+        if first_off == cover.start {
+            return (blake3::hash(first_bytes), first_bytes.len());
+        }
+        let mut hasher = blake3::Hasher::new_derive_key(SPARSE_RUNS_HASH_CONTEXT);
+        hasher.update(&1u64.to_le_bytes());
+        hasher.update(&(first_off.saturating_sub(cover.start) as u64).to_le_bytes());
+        hasher.update(&(first_bytes.len() as u64).to_le_bytes());
+        hasher.update(first_bytes);
+        return (hasher.finalize(), first_bytes.len());
+    };
+    let mut rest = Vec::new();
+    rest.push((first_off, first_bytes));
+    rest.push((second_off, second_bytes));
+    rest.extend(iter);
+    let mut hasher = blake3::Hasher::new_derive_key(SPARSE_RUNS_HASH_CONTEXT);
+    hasher.update(&(rest.len() as u64).to_le_bytes());
+    let mut total = 0usize;
+    for (off, bytes) in rest {
+        hasher.update(&(off.saturating_sub(cover.start) as u64).to_le_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+        total += bytes.len();
+    }
+    (hasher.finalize(), total)
+}
+
+/// Hash owned copied sub-runs using the exact same encoding as [`hash_runs_iter`].
+pub(super) fn hash_copied_runs(
+    cover: &Range<usize>,
+    runs: &[(usize, Vec<u8>)],
+) -> (blake3::Hash, usize) {
+    hash_runs_iter(
+        cover,
+        runs.iter().map(|(off, bytes)| (*off, bytes.as_slice())),
+    )
+}
 
 /// Hashes ranges of guest memory, one after the other: a range asked for again at once, as the
 /// levels of a mip tail are, is not read again.
 #[derive(Default)]
 pub(super) struct Hashes {
-    last: Option<(Range<usize>, blake3::Hash)>,
+    last: Option<(Range<usize>, blake3::Hash, usize)>,
     /// Guest bytes read.
     pub(super) bytes: u64,
     /// Read for a turn, which the list counts. All others are counted here.
@@ -78,16 +136,31 @@ impl Hashes {
         }
     }
 
-    pub(super) fn of(&mut self, guest: &[u8], range: Range<usize>) -> blake3::Hash {
-        if let Some((known, hash)) = &self.last
-            && *known == range
+    /// Hash all committed guest runs intersecting `cover`, returning `(hash, committed_len)`.
+    pub(super) fn of_guest(
+        &mut self,
+        guest: &GuestBytes<'_>,
+        cover: Range<usize>,
+    ) -> (blake3::Hash, usize) {
+        if let Some((known, hash, len)) = &self.last
+            && *known == cover
         {
-            return *hash;
+            return (*hash, *len);
         }
-        let hash = blake3::hash(&guest[range.clone()]);
-        self.bytes += range.len() as u64;
-        self.last = Some((range, hash));
-        hash
+        let (hash, len) = if let Some(s) = guest.as_contiguous() {
+            let hi = cover.end.min(s.len());
+            let lo = cover.start.min(hi);
+            let slice = &s[lo..hi];
+            let iter = (!slice.is_empty()).then_some((lo, slice)).into_iter();
+            hash_runs_iter(&cover, iter)
+        } else {
+            let mut sub_runs = Vec::new();
+            guest.for_each_run_in(&cover, |off, bytes| sub_runs.push((off, bytes)));
+            hash_runs_iter(&cover, sub_runs.into_iter())
+        };
+        self.bytes += len as u64;
+        self.last = Some((cover, hash, len));
+        (hash, len)
     }
 }
 
@@ -260,59 +333,73 @@ impl XboxTextureGuestBacking {
         !destroyed && was_empty != empty
     }
 
-    /// Whether less of `level` is there than was sent of it: its memory was given back, and what
-    /// was sent stands.
+    /// Total committed bytes intersecting `level`'s whole covering byte range.
+    fn committed_len_in_level(&self, guest: &GuestBytes<'_>, level: usize) -> Option<usize> {
+        let whole = self.tiled_covering_byte_range(level, self.layout.total_size)?;
+        Some(guest.committed_bytes_in(&whole))
+    }
+
+    /// Whether less of `level` is committed now than was sent of it: some of its memory was
+    /// given back, and what was sent stands.
     pub(super) fn given_back(
         &self,
         st: &XboxTextureUploadState,
         level: usize,
-        readable: usize,
+        guest: &GuestBytes<'_>,
     ) -> bool {
         st.uploaded_hashes
             .get(level)
             .copied()
             .flatten()
             .is_some_and(|(_, len)| {
-                self.tiled_covering_byte_range(level, readable)
-                    .is_none_or(|range| range.len() < len)
+                self.committed_len_in_level(guest, level)
+                    .is_none_or(|cur_len| cur_len < len)
             })
     }
 
-    /// Whether `level` was never sent, or more of its memory is there than was sent. Nothing is
-    /// read: what changed within the sent part is for a turn to find. For the list of waiting
-    /// levels, which every submission walks.
+    /// Whether `level` was never sent, or more of its memory is committed now than was sent.
+    /// Nothing is read: what changed within the sent part is for a turn to find. For the list of
+    /// waiting levels, which every submission walks.
     pub(super) fn waits_for_bytes(
         &self,
         st: &XboxTextureUploadState,
         level: usize,
-        readable: usize,
+        guest: &GuestBytes<'_>,
     ) -> bool {
         st.uploaded_hashes
             .get(level)
             .copied()
             .flatten()
             .is_none_or(|(_, len)| {
-                self.tiled_covering_byte_range(level, readable)
-                    .is_none_or(|range| range.len() > len)
+                self.committed_len_in_level(guest, level)
+                    .is_none_or(|cur_len| cur_len > len)
             })
     }
 
     /// Whether guest memory holds something of `level` that was not sent. `false` when less of
-    /// it is there than was sent.
+    /// it is committed now than was sent.
     pub(super) fn holds_unsent(
         &self,
         st: &XboxTextureUploadState,
         level: usize,
-        guest_bytes: &[u8],
+        guest_bytes: &GuestBytes<'_>,
         hashes: &mut Hashes,
     ) -> bool {
         let Some((hash, len)) = st.uploaded_hashes.get(level).copied().flatten() else {
             return true;
         };
-        self.tiled_covering_byte_range(level, guest_bytes.len())
-            .is_none_or(|range| {
-                range.len() > len || range.len() == len && hashes.of(guest_bytes, range) != hash
-            })
+        let Some(whole) = self.tiled_covering_byte_range(level, self.layout.total_size) else {
+            return true;
+        };
+        let cur_len = guest_bytes.committed_bytes_in(&whole);
+        if cur_len > len {
+            return true;
+        }
+        if cur_len < len {
+            return false;
+        }
+        let (cur_hash, _) = hashes.of_guest(guest_bytes, whole);
+        cur_hash != hash
     }
 
     /// This texture's turn: whether an upload would find something new, and how many guest bytes
@@ -324,13 +411,10 @@ impl XboxTextureGuestBacking {
         {
             return None;
         }
-        let Some((readable_len, _pin)) = self.pin_readable_guest_len() else {
+        let Some(pinned) = self.pin_readable_guest_bytes() else {
             return Some((0, false));
         };
-        // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-        // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `_pin`.
-        let guest_bytes =
-            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+        let guest_bytes = pinned.as_guest_bytes();
         let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
         let mut hashes = Hashes::for_a_turn();
         for level in 0..self.layout.subresources.len() {
@@ -339,9 +423,9 @@ impl XboxTextureGuestBacking {
             if sent.is_none() && st.pending_unpopulated.contains(&level) {
                 continue;
             }
-            if !self.given_back(&st, level, readable_len)
-                && self.holds_unsent(&st, level, guest_bytes, &mut hashes)
-                && self.subresource_has_nonzero(guest_bytes, level)
+            if !self.given_back(&st, level, &guest_bytes)
+                && self.holds_unsent(&st, level, &guest_bytes, &mut hashes)
+                && self.subresource_has_nonzero_guest(&guest_bytes, level)
             {
                 return Some((hashes.bytes, true));
             }

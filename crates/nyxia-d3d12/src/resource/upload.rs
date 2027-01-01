@@ -692,6 +692,202 @@ pub(crate) fn committed_readable_prefix_len(
     len.min(max_isize) as usize
 }
 
+/// Upper bound on virtual-region steps walked by [`committed_readable_runs`] and
+/// [`collect_committed_readable_runs_in`] so pathological alternating allocations cannot spin.
+const MAX_COMMITTED_RUN_STEPS: usize = 65_536;
+
+/// Committed, CPU-readable byte runs within `[addr .. addr + max_size)`.
+///
+/// Uses [`Self::Contiguous`] with zero heap allocation whenever the range is unreadable (`0`),
+/// fully committed, or has a single committed prefix with no committed readable pages after the
+/// first hole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CommittedReadableRuns {
+    Contiguous(usize),
+    /// Sorted, non-empty, disjoint, non-adjacent byte-offset ranges relative to `addr`.
+    Sparse(Vec<Range<usize>>),
+}
+
+/// Return `true` if any byte in `[addr .. addr + max_size)` is committed and CPU-readable,
+/// walking past uncommitted or non-readable holes without allocating.
+pub(crate) fn has_any_committed_readable_guest_byte(
+    query: &VirtualAllocationQueryCallback,
+    addr: u64,
+    max_size: u64,
+) -> bool {
+    if addr == 0 || max_size == 0 {
+        return false;
+    }
+    let Some(raw_end) = addr.checked_add(max_size) else {
+        return false;
+    };
+    let end = raw_end.min(addr.saturating_add(isize::MAX as u64));
+    let mut cursor = addr;
+    for _ in 0..MAX_COMMITTED_RUN_STEPS {
+        if cursor >= end {
+            break;
+        }
+        let Ok(cursor_usize) = usize::try_from(cursor) else {
+            break;
+        };
+        let Some(info) = query(cursor_usize) else {
+            break;
+        };
+        if info.region_size == 0 {
+            break;
+        }
+        let region_base = info.region_base as u64;
+        let Some(region_end) = region_base.checked_add(info.region_size as u64) else {
+            break;
+        };
+        if cursor < region_base || region_end <= cursor {
+            break;
+        }
+        if info.committed && is_readable_page_protection(info.protection) && region_end > cursor {
+            return true;
+        }
+        cursor = region_end;
+    }
+    false
+}
+
+/// Collect all committed, CPU-readable runs inside `[base_addr + subrange.start .. base_addr +
+/// subrange.end)` as sorted, coalesced ranges relative to `base_addr`, appending to `out`.
+pub(crate) fn collect_committed_readable_runs_in(
+    query: &VirtualAllocationQueryCallback,
+    base_addr: u64,
+    subrange: &Range<usize>,
+    out: &mut Vec<Range<usize>>,
+) {
+    if base_addr == 0 || subrange.is_empty() {
+        return;
+    }
+    let Some(start) = base_addr.checked_add(subrange.start as u64) else {
+        return;
+    };
+    let Some(raw_end) = base_addr.checked_add(subrange.end as u64) else {
+        return;
+    };
+    let end = raw_end.min(base_addr.saturating_add(isize::MAX as u64));
+    let mut cursor = start;
+    for _ in 0..MAX_COMMITTED_RUN_STEPS {
+        if cursor >= end {
+            break;
+        }
+        let Ok(cursor_usize) = usize::try_from(cursor) else {
+            break;
+        };
+        let Some(info) = query(cursor_usize) else {
+            break;
+        };
+        if info.region_size == 0 {
+            break;
+        }
+        let region_base = info.region_base as u64;
+        let Some(region_end) = region_base.checked_add(info.region_size as u64) else {
+            break;
+        };
+        if cursor < region_base || region_end <= cursor {
+            break;
+        }
+        if info.committed && is_readable_page_protection(info.protection) {
+            let rel_start = (cursor - base_addr) as usize;
+            let rel_end = (region_end.min(end) - base_addr) as usize;
+            if rel_start < rel_end {
+                if let Some(last) = out.last_mut()
+                    && last.end == rel_start
+                {
+                    last.end = rel_end;
+                } else {
+                    out.push(rel_start..rel_end);
+                }
+            }
+        }
+        cursor = region_end;
+    }
+}
+
+/// Collect all committed, CPU-readable byte runs within `[addr .. addr + max_size)`.
+///
+/// Enforces the same overflow, `isize::MAX`, zero-region, non-progressing region, and
+/// readable-protection guards as [`committed_readable_prefix_len`], while continuing past
+/// uncommitted or non-readable holes so tiled UMA textures can read committed pages and lower
+/// mips that follow a gap.
+///
+/// Performs zero heap allocations when the range is fully committed, completely unreadable, or
+/// consists of a single prefix with no committed readable pages past the first hole.
+pub(crate) fn committed_readable_runs(
+    query: &VirtualAllocationQueryCallback,
+    addr: u64,
+    max_size: u64,
+) -> CommittedReadableRuns {
+    if addr == 0 || max_size == 0 {
+        return CommittedReadableRuns::Contiguous(0);
+    }
+    let Some(raw_end) = addr.checked_add(max_size) else {
+        return CommittedReadableRuns::Contiguous(0);
+    };
+    let end = raw_end.min(addr.saturating_add(isize::MAX as u64));
+    let mut cursor = addr;
+    let mut prefix_len = 0usize;
+    let mut saw_hole = false;
+    let mut sparse: Option<Vec<Range<usize>>> = None;
+
+    for _ in 0..MAX_COMMITTED_RUN_STEPS {
+        if cursor >= end {
+            break;
+        }
+        let Ok(cursor_usize) = usize::try_from(cursor) else {
+            break;
+        };
+        let Some(info) = query(cursor_usize) else {
+            break;
+        };
+        if info.region_size == 0 {
+            break;
+        }
+        let region_base = info.region_base as u64;
+        let Some(region_end) = region_base.checked_add(info.region_size as u64) else {
+            break;
+        };
+        if cursor < region_base || region_end <= cursor {
+            break;
+        }
+        if info.committed && is_readable_page_protection(info.protection) {
+            let rel_start = (cursor - addr) as usize;
+            let rel_end = (region_end.min(end) - addr) as usize;
+            if rel_start < rel_end {
+                if !saw_hole {
+                    prefix_len = rel_end;
+                } else {
+                    let runs = sparse.get_or_insert_with(|| {
+                        let mut v = Vec::new();
+                        if prefix_len > 0 {
+                            v.push(0..prefix_len);
+                        }
+                        v
+                    });
+                    if let Some(last) = runs.last_mut()
+                        && last.end == rel_start
+                    {
+                        last.end = rel_end;
+                    } else {
+                        runs.push(rel_start..rel_end);
+                    }
+                }
+            }
+        } else {
+            saw_hole = true;
+        }
+        cursor = region_end;
+    }
+
+    match sparse {
+        Some(runs) => CommittedReadableRuns::Sparse(runs),
+        None => CommittedReadableRuns::Contiguous(prefix_len),
+    }
+}
+
 /// Verify that `[addr .. addr + size)` is completely covered by committed, CPU-writable guest
 /// virtual regions reported by `query`.
 pub(crate) fn is_committed_writable_guest_range(
