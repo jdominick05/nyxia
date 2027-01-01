@@ -162,6 +162,8 @@ fn a_thousand_frames_with_views_at_ever_new_addresses_leave_nothing_behind() {
             std::ptr::null_mut(),
         )
         .unwrap();
+        // Simulate a bindless list so submission performs the full shader-visible heap sync.
+        list.state.set_uses_directly_indexed_heap_for_test(true);
         // SAFETY: the list, queue and heap are live; an Xbox list has its own slot layout.
         unsafe {
             let vtbl = &*(list.vtbl as *const crate::cmdlist::ID3D12GraphicsCommandListVtbl
