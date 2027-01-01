@@ -679,13 +679,14 @@ fn heavy_commit_time_does_not_trip_budget_backoff_on_either_side() {
         "slow commit during tracked sync must not trip Budget backoff"
     );
 
-    // Case 2: Full-scan side excludes slow `write_descriptors` (80ms), so a 30ms fault cost
-    // (10,000 pages * 3us) still exceeds the fast scan-only baseline and trips backoff.
-    let heap = make_slow_heap(Duration::from_millis(80), Duration::ZERO);
+    // Case 2: Full-scan side excludes slow `write_descriptors` (150ms), so a 60ms fault cost
+    // (20,000 pages * 3us) still exceeds the fast scan-only baseline (even under CI jitter) and
+    // stays well below the commit delay, tripping backoff.
+    let heap = make_slow_heap(Duration::from_millis(150), Duration::ZERO);
     heap.store(2);
-    heap.sync(); // Warmup full read with slow commit (80ms) but fast scan-only time
+    heap.sync(); // Warmup full read with slow commit (150ms) but fast scan-only time
     heap.sync(); // Start tracking
-    heap.told.0.lock().unwrap().2 = 10_000;
+    heap.told.0.lock().unwrap().2 = 20_000;
     heap.sync();
     assert_eq!(
         heap.registry.write_tracking_totals().1,

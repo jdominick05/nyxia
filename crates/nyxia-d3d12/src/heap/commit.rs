@@ -197,17 +197,31 @@ impl HostWrites<'_> {
             return false;
         }
         {
-            let batch_runs: Vec<(u32, &[Descriptor])> = self
-                .run_spans
-                .iter()
-                .map(|&(first, desc_start, desc_end)| {
-                    (first, &self.run_descs[desc_start..desc_end])
-                })
-                .collect();
+            const STACK_BATCH_RUNS: usize = 32;
+            let mut stack_runs: [(u32, &[Descriptor]); STACK_BATCH_RUNS] =
+                [(0, &[]); STACK_BATCH_RUNS];
+            let heap_runs: Vec<(u32, &[Descriptor])>;
+            let batch_runs: &[(u32, &[Descriptor])] = if self.run_spans.len() <= STACK_BATCH_RUNS {
+                for (dst, &(first, desc_start, desc_end)) in
+                    stack_runs.iter_mut().zip(self.run_spans.iter())
+                {
+                    *dst = (first, &self.run_descs[desc_start..desc_end]);
+                }
+                &stack_runs[..self.run_spans.len()]
+            } else {
+                heap_runs = self
+                    .run_spans
+                    .iter()
+                    .map(|&(first, desc_start, desc_end)| {
+                        (first, &self.run_descs[desc_start..desc_end])
+                    })
+                    .collect();
+                &heap_runs
+            };
             let started = self.timing.then(Instant::now);
             let accepted = self
                 .host
-                .write_descriptor_runs(self.heap, &batch_runs)
+                .write_descriptor_runs(self.heap, batch_runs)
                 .is_ok();
             if accepted {
                 for &(first, desc_start, desc_end) in &*self.run_spans {
