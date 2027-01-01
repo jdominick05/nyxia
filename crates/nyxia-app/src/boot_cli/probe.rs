@@ -401,6 +401,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         shader_cache_saver,
         usage_saver,
         renderdoc_target_guard,
+        _dstorage_notify_guard,
         rebar_allocator,
     ): (
         Option<Arc<D3D12RuntimeContext>>,
@@ -410,6 +411,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         Option<ShaderCacheSaver>,
         Option<UsageJournalSaver>,
         Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
+        Option<crate::runtime::DStorageWriteNotifierGuard>,
         Option<Arc<crate::runtime::RebarGpuHeapAllocator>>,
     ) = if matches!(stage, BootStage::Init | BootStage::Entry) {
         nyxia_d3d12::init_renderdoc_capture_hook();
@@ -422,6 +424,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
             if let Some(alloc) = rebar_alloc.as_ref() {
                 crate::runtime::install_rebar_context_wiring(&runtime_ctx, alloc);
             }
+            let dstorage_notify_guard = Some(crate::runtime::install_dstorage_write_notifier(
+                &runtime_ctx,
+            ));
             gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
             gpu_runtime = GpuRuntimeKind::Vulkan13;
             (
@@ -432,6 +437,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 None,
                 None,
                 None,
+                dstorage_notify_guard,
                 rebar_alloc,
             )
         } else {
@@ -449,6 +455,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         init.shader_cache_saver,
                         init.usage_saver,
                         init.renderdoc_target_guard,
+                        init.dstorage_notify_guard,
                         init.rebar_allocator,
                     )
                 }
@@ -457,7 +464,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None, None, None, None, None)
+                    (None, None, None, None, None, None, None, None, None)
                 }
             }
         }
@@ -477,6 +484,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         init.shader_cache_saver,
                         init.usage_saver,
                         init.renderdoc_target_guard,
+                        init.dstorage_notify_guard,
                         init.rebar_allocator,
                     )
                 }
@@ -485,12 +493,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None, None, None, None, None)
+                    (None, None, None, None, None, None, None, None, None)
                 }
             }
         }
     } else {
-        (None, None, None, None, None, None, None, None)
+        (None, None, None, None, None, None, None, None, None)
     };
     rebar_telemetry_guard.allocator = rebar_allocator;
     let shader_cache_slot: Arc<std::sync::Mutex<Option<ShaderCacheSummary>>> =
@@ -1839,6 +1847,7 @@ struct InitializedD3d12Runtime {
     shader_cache_saver: Option<ShaderCacheSaver>,
     usage_saver: Option<UsageJournalSaver>,
     renderdoc_target_guard: Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
+    dstorage_notify_guard: Option<crate::runtime::DStorageWriteNotifierGuard>,
     rebar_allocator: Option<Arc<crate::runtime::RebarGpuHeapAllocator>>,
 }
 
@@ -1982,6 +1991,7 @@ fn init_d3d12_runtime(
     if let Some(alloc) = rebar_allocator.as_ref() {
         crate::runtime::install_rebar_context_wiring(&context, alloc);
     }
+    let dstorage_notify_guard = Some(crate::runtime::install_dstorage_write_notifier(&context));
     Ok(InitializedD3d12Runtime {
         context,
         session_host,
@@ -1992,6 +2002,7 @@ fn init_d3d12_runtime(
         shader_cache_saver,
         usage_saver,
         renderdoc_target_guard,
+        dstorage_notify_guard,
         rebar_allocator,
     })
 }

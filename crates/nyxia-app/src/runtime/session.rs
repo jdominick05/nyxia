@@ -1216,6 +1216,7 @@ where
     if let Some(rebar_alloc) = rebar_stats_guard.allocator.as_ref() {
         super::context::install_rebar_context_wiring(&d3d_ctx, rebar_alloc);
     }
+    let _dstorage_notify_guard = super::context::install_dstorage_write_notifier(&d3d_ctx);
 
     let _kernel_guard = KernelContext::enter(&kernel);
     let _d3d_guard = d3d_ctx.enter();

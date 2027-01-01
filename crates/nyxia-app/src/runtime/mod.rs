@@ -23,8 +23,9 @@ pub use session::run_homebrew_demo_cli;
 pub(crate) use cache::CacheSaverSlots;
 #[allow(unused_imports)]
 pub(crate) use context::{
-    build_d3d12_runtime_context, install_rebar_context_wiring, kernel_allocation_origin_query,
-    kernel_guest_memory_pinner, kernel_guest_resource_allocator, kernel_virtual_allocation_query,
+    DStorageWriteNotifierGuard, build_d3d12_runtime_context, install_dstorage_write_notifier,
+    install_rebar_context_wiring, kernel_allocation_origin_query, kernel_guest_memory_pinner,
+    kernel_guest_resource_allocator, kernel_virtual_allocation_query,
 };
 pub(crate) use launch::LaunchSessionTelemetry;
 #[allow(unused_imports)]

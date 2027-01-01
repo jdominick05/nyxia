@@ -12,6 +12,7 @@ mod upload;
 mod upload_buckets;
 mod upload_pool;
 mod upload_watch;
+mod va_index;
 pub(crate) use upload_pool::UploadPreparePool;
 mod vtable;
 mod xbox_texture;
@@ -766,7 +767,7 @@ impl ResourceInner {
             let all_subs: Vec<usize> = (0..backing.layout.subresources.len()).collect();
             backing.upload_subresources(&self.host, &all_subs)?
         } else if is_tiled {
-            if is_actively_mapped || is_ever_mapped {
+            if is_actively_mapped || is_ever_mapped || backing.is_dstorage_dirty() {
                 backing.upload_dirty_subresources(&self.host)?
             } else if backing.has_pending_unpopulated() {
                 backing.upload_pending_subresources(&self.host)?
@@ -834,7 +835,7 @@ impl ResourceInner {
                 Some(Arc::clone(self)),
             )
         } else if is_tiled {
-            if is_actively_mapped || is_ever_mapped {
+            if is_actively_mapped || is_ever_mapped || backing.is_dstorage_dirty() {
                 backing.prepare_dirty_upload(&self.host, false, Some(Arc::clone(self)))
             } else if backing.has_pending_unpopulated() {
                 backing.prepare_pending_upload(&self.host, false, Some(Arc::clone(self)))

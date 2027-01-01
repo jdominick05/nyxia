@@ -276,6 +276,32 @@ pub(crate) fn install_rebar_context_wiring(
     }));
 }
 
+pub(crate) struct DStorageWriteNotifierGuard {
+    generation: u64,
+}
+
+impl Drop for DStorageWriteNotifierGuard {
+    fn drop(&mut self) {
+        nyxia_hle::dstorage::clear_dstorage_guest_write_notifier_if_generation(self.generation);
+    }
+}
+
+/// Wire DirectStorage guest-memory write completions into `d3d_ctx`'s live devices so overlapping
+/// textures and `GuestVaSync` buffers re-verify immediately on the next submission.
+pub(crate) fn install_dstorage_write_notifier(
+    d3d_ctx: &Arc<D3D12RuntimeContext>,
+) -> DStorageWriteNotifierGuard {
+    let weak_ctx = Arc::downgrade(d3d_ctx);
+    let generation = nyxia_hle::dstorage::set_dstorage_guest_write_notifier(Some(Arc::new(
+        move |guest_va: u64, byte_len: usize| {
+            if let Some(ctx) = weak_ctx.upgrade() {
+                ctx.notify_guest_write_range(guest_va, byte_len);
+            }
+        },
+    )));
+    DStorageWriteNotifierGuard { generation }
+}
+
 /// Build a D3D12 runtime context with the guest virtual-allocation query, the HLE-backed
 /// committed-resource guest allocator, the guest virtual-memory pinner, the Xbox
 /// virtual-memory page mapper, the live backing-VA alias resolver, and the allocation-origin

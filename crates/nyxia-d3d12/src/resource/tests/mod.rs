@@ -1,6 +1,7 @@
 //! Unit tests for `resource`.
 
 mod batch_lifetime_tests;
+mod dstorage_notify_tests;
 mod reference_upload_tests;
 mod staging_submit_tests;
 mod subresource_and_depth_tests;

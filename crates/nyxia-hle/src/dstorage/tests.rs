@@ -3,6 +3,7 @@ use super::*;
 mod page_lists;
 mod unpack_aside;
 mod worker_tls;
+mod write_notify;
 
 fn dummy_mem_req(
     opts: DStorageRequestOptionsXbox,

@@ -784,6 +784,20 @@ impl UploadBuckets {
     /// Remove a single inline backing immediately. Uses the backing's O(1) slot binding when it
     /// belongs to `wake`, falling back to a scan only if the backing's binding belongs to a
     /// different tracker.
+    pub(super) fn inline_host_for(
+        &self,
+        backing: &Arc<XboxTextureGuestBacking>,
+    ) -> Option<Arc<dyn HostGpu>> {
+        let binding = backing.tracker_binding()?;
+        let slot = self.slots.get(binding.slot().index as usize)?;
+        if slot.generation != binding.slot().generation || slot.state.is_none() {
+            return None;
+        }
+        self.inline_host_overrides
+            .get(&binding.slot().index)
+            .and_then(Weak::upgrade)
+    }
+
     pub(super) fn unregister_inline(
         &mut self,
         wake: &Arc<TrackerWakeState>,

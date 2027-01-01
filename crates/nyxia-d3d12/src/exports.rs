@@ -366,6 +366,7 @@ pub type GuestAllocationOriginQueryCallback =
 struct DeviceRebarRetireTarget {
     buffer_addrs: Weak<crate::cmdlist::BufferAddressRegistry>,
     deferred_buffer_reaper: Weak<crate::resource::DeferredBufferReaper>,
+    upload_tracker: Weak<crate::resource::UploadTracker>,
     host: Weak<dyn HostGpu>,
 }
 
@@ -797,8 +798,40 @@ impl D3D12RuntimeContext {
         targets.push(DeviceRebarRetireTarget {
             buffer_addrs: Arc::downgrade(&state.buffer_addrs),
             deferred_buffer_reaper: Arc::downgrade(&state.deferred_buffer_reaper),
+            upload_tracker: Arc::downgrade(&state.upload_tracker),
             host: Arc::downgrade(&state.host),
         });
+    }
+
+    /// Queue a host/DirectStorage guest-memory write completion `[guest_va, guest_va + byte_len)`
+    /// across all live devices created from this context.
+    ///
+    /// Never locks D3D12 submission, bucket, or recording mutexes; drained on the next
+    /// `UploadTracker::flush_all_mapped` before `ShadowArenaOwner` reconciliation.
+    pub fn notify_guest_write_range(&self, guest_va: u64, byte_len: usize) {
+        if guest_va == 0 || byte_len == 0 || guest_va.checked_add(byte_len as u64).is_none() {
+            return;
+        }
+        let trackers: Vec<Arc<crate::resource::UploadTracker>> = {
+            let mut targets = self
+                .live_rebar_targets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut upgraded = Vec::with_capacity(targets.len());
+            targets.retain(|t| {
+                let alive = t.buffer_addrs.strong_count() > 0
+                    && t.deferred_buffer_reaper.strong_count() > 0
+                    && t.host.strong_count() > 0;
+                if alive && let Some(tracker) = t.upload_tracker.upgrade() {
+                    upgraded.push(tracker);
+                }
+                alive
+            });
+            upgraded
+        };
+        for tracker in trackers {
+            tracker.notify_guest_write(guest_va, byte_len);
+        }
     }
 
     /// Evict `buf_id` from all live devices created from this context and, when exactly one live
