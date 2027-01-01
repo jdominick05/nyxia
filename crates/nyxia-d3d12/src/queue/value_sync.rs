@@ -305,6 +305,7 @@ pub(in crate::queue) struct QueueSubmitContext {
     pub(super) has_timeline: Arc<AtomicBool>,
     pub(super) writes: Arc<QueueWrites>,
     pub(super) sync_cmd_pool: Arc<Mutex<Vec<CommandListId>>>,
+    pub(super) cmdlist_pool: Arc<super::CommandListPool>,
     pub(super) upload_tracker: Arc<UploadTracker>,
     pub(super) rt_timestamps: Arc<Mutex<Option<Arc<RtTimestampCollector>>>>,
     pub(super) frame_sink: Arc<Mutex<Option<Arc<FrameSink>>>>,
@@ -612,7 +613,13 @@ pub(super) struct DeferredSegment {
 impl Drop for DeferredSegment {
     fn drop(&mut self) {
         if let Some(cmd_id) = self.cmd_id.take() {
-            self.queue_ctx.host.destroy_command_list(cmd_id);
+            if self.queue_ctx.quiet_exit() {
+                self.queue_ctx.host.destroy_command_list(cmd_id);
+            } else {
+                self.queue_ctx
+                    .cmdlist_pool
+                    .retire_if_tracked(cmd_id, super::CmdlistTicket::Ready);
+            }
         }
     }
 }
@@ -1249,12 +1256,22 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
 
     let cleanup_cmds = |barrier_cmds: &[CommandListId],
                         entries: &[(DeferredSegment, CommandListId)],
-                        barriers_reusable: bool| {
+                        barriers_reusable: bool,
+                        seg_ticket: Option<super::CmdlistTicket>| {
         for &bcmd in barrier_cmds {
             ctx.release_sync_cmdlist(bcmd, barriers_reusable);
         }
-        for &(_, seg_cmd) in entries {
-            ctx.host.destroy_command_list(seg_cmd);
+        match seg_ticket {
+            Some(ticket) => {
+                for &(_, seg_cmd) in entries {
+                    ctx.cmdlist_pool.retire_if_tracked(seg_cmd, ticket.clone());
+                }
+            }
+            None => {
+                for &(_, seg_cmd) in entries {
+                    ctx.host.destroy_command_list(seg_cmd);
+                }
+            }
         }
     };
 
@@ -1308,7 +1325,12 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
             }
             Err(error) => {
                 drop(tl_guard);
-                cleanup_cmds(&barrier_cmds, &entries, true);
+                cleanup_cmds(
+                    &barrier_cmds,
+                    &entries,
+                    true,
+                    Some(super::CmdlistTicket::Ready),
+                );
                 report_queue_diag_failure(
                     QueueDiagOperation::ExecuteCommandLists,
                     QueueDiagStage::Submit,
@@ -1325,12 +1347,17 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
     }
     let Some(tl) = tl_guard.as_mut() else {
         drop(tl_guard);
-        cleanup_cmds(&barrier_cmds, &entries, true);
+        cleanup_cmds(
+            &barrier_cmds,
+            &entries,
+            true,
+            Some(super::CmdlistTicket::Ready),
+        );
         return;
     };
     if tl.reaper.is_failed() {
         drop(tl_guard);
-        cleanup_cmds(&barrier_cmds, &entries, true);
+        cleanup_cmds(&barrier_cmds, &entries, true, None);
         report_queue_diag_failure(
             QueueDiagOperation::ExecuteCommandLists,
             QueueDiagStage::ReaperFailed,
@@ -1397,7 +1424,12 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
             Ok(w) => tl.worker = Some(w),
             Err(error) => {
                 drop(tl_guard);
-                cleanup_cmds(&barrier_cmds, &entries, true);
+                cleanup_cmds(
+                    &barrier_cmds,
+                    &entries,
+                    true,
+                    Some(super::CmdlistTicket::Ready),
+                );
                 report_queue_diag_failure(
                     QueueDiagOperation::ExecuteCommandLists,
                     QueueDiagStage::Submit,
@@ -1421,7 +1453,10 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
         ctx.host
             .submit(&SubmitDesc::new(&ids).signalling(fence, ticket))
     };
-    cleanup_cmds(&barrier_cmds, &entries, submit_res.is_ok());
+    let seg_ticket = submit_res
+        .is_ok()
+        .then(|| super::CmdlistTicket::Single(Arc::clone(&tl.reaper), ticket));
+    cleanup_cmds(&barrier_cmds, &entries, submit_res.is_ok(), seg_ticket);
     let id_count = ids.len();
     match submit_res {
         Ok(()) => {

@@ -23,7 +23,9 @@ pub(crate) use self::memory::{Check, GuestCharge, PhysicalChange, detached_ledge
 pub use self::memory::{
     GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot,
 };
-pub use self::memory::{GuestPinReleaser, WeakGuestPinReleaser};
+pub use self::memory::{
+    GuestPinReleaser, GuestSparseAliasClearer, WeakGuestPinReleaser, WeakGuestSparseAliasClearer,
+};
 pub(crate) use self::sync::observe_guest_wait;
 pub use self::sync::{GuestWaitObserver, set_guest_wait_observer};
 #[cfg(test)]

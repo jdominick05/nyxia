@@ -2852,6 +2852,7 @@ fn cold_linear_demotes_combined_budget_round_robin_and_repromotes_on_late_write(
     let mut saw_30 = false;
     let mut saw_49 = false;
     for submit in 2..=8 {
+        tracker.advance_test_frame();
         let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
         assert!(skipped <= MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
         let st = state.lock().unwrap();
@@ -2877,6 +2878,7 @@ fn cold_linear_demotes_combined_budget_round_robin_and_repromotes_on_late_write(
 
     // Next submit: re-promoted inline[30] and inline[49] are hot again and flush immediately even
     // when mutated every submit alongside the remaining 98 cold textures.
+    tracker.advance_test_frame();
     state.lock().unwrap().captured_copies.clear();
     inline_guests[30][0] = 0x99;
     inline_guests[49][0] = 0x88;
@@ -2891,6 +2893,7 @@ fn cold_linear_demotes_combined_budget_round_robin_and_repromotes_on_late_write(
     let mut saw_placed_45 = false;
     let max_rr_turns = 100usize.div_ceil(MAX_COLD_LINEAR_SCANS_PER_SUBMIT) + 1;
     for _ in 0..max_rr_turns {
+        tracker.advance_test_frame();
         state.lock().unwrap().captured_copies.clear();
         let _ = tracker.flush_all_mapped_skipped_clean().unwrap();
         if state
@@ -3012,6 +3015,7 @@ fn map_keeps_linear_texture_hot_and_unmapped_ever_mapped_demotes_after_streak() 
     assert!(mapped_backing.ever_mapped.load(Ordering::Acquire));
 
     for _ in 0..(LINEAR_COLD_STREAK_THRESHOLD + 2) {
+        tracker.advance_test_frame();
         let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
         assert_eq!(skipped, (MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 1) as u64);
     }
@@ -3025,6 +3029,7 @@ fn map_keeps_linear_texture_hot_and_unmapped_ever_mapped_demotes_after_streak() 
         .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
     assert_eq!(mapped_backing.clean_submit_streak(), 0);
     for _ in 0..DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD {
+        tracker.advance_test_frame();
         let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
         assert_eq!(skipped, (MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 1) as u64);
     }
@@ -3034,6 +3039,7 @@ fn map_keeps_linear_texture_hot_and_unmapped_ever_mapped_demotes_after_streak() 
     );
 
     // Once unmapped and past the dynamic threshold, the ever_mapped texture demotes into cold.
+    tracker.advance_test_frame();
     let cold_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
     assert_eq!(cold_skipped, MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
 
@@ -3042,6 +3048,7 @@ fn map_keeps_linear_texture_hot_and_unmapped_ever_mapped_demotes_after_streak() 
     let mut saw_mapped = false;
     let max_turns = (cold_count + 1).div_ceil(MAX_COLD_LINEAR_SCANS_PER_SUBMIT) + 1;
     for _ in 0..max_turns {
+        tracker.advance_test_frame();
         state.lock().unwrap().captured_copies.clear();
         let _ = tracker.flush_all_mapped_skipped_clean().unwrap();
         if state
@@ -3697,6 +3704,7 @@ fn pending_tiled_demotes_to_cold_budget_repromotes_and_respects_force_full() {
     let mut saw_last = false;
     let max_turns = count.div_ceil(MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT) + 1;
     for _ in 0..max_turns {
+        tracker.advance_test_frame();
         tracker.flush_all_mapped().unwrap();
         if !last_backing.has_pending_unpopulated() {
             saw_last = true;
@@ -3801,6 +3809,7 @@ fn ever_mapped_tiled_texture_demotes_when_unmapped_keeps_snapshot_and_repromotes
     let mut saw_last = false;
     let max_turns = count.div_ceil(MAX_COLD_LINEAR_SCANS_PER_SUBMIT) + 1;
     for _ in 0..max_turns {
+        tracker.advance_test_frame();
         state.lock().unwrap().captured_copies.clear();
         tracker.flush_all_mapped().unwrap();
         if state
@@ -3835,6 +3844,7 @@ fn ever_mapped_tiled_texture_demotes_when_unmapped_keeps_snapshot_and_repromotes
     let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
     assert_eq!(resources[0].state.inner.map(0, &mut ptr), S_OK);
     for _ in 0..(LINEAR_COLD_STREAK_THRESHOLD + 2) {
+        tracker.advance_test_frame();
         assert_eq!(
             tracker.flush_all_mapped_skipped_clean().unwrap(),
             (MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 1) as u64
@@ -4001,6 +4011,7 @@ fn dynamic_triple_buffered_ring_stays_hot_and_static_demotes_at_four() {
             .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
     }
     for step in 0..DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD {
+        tracker.advance_test_frame();
         let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
         assert_eq!(
             skipped,
@@ -4009,6 +4020,7 @@ fn dynamic_triple_buffered_ring_stays_hot_and_static_demotes_at_four() {
         );
     }
     // Past threshold: all 4 demote into the cold queue.
+    tracker.advance_test_frame();
     let cold_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
     assert_eq!(cold_skipped, MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
 

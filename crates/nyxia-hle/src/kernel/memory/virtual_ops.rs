@@ -879,11 +879,17 @@ impl KernelContext {
                     return false;
                 };
                 let external_retire = alloc.take_external_gpu_heap();
-                guard
+                let cleared = guard
                     .page_mapping_aliases
                     .clear_range(alloc_base as u64, alloc_end as u64);
                 self.purge_sync_primitives_in_range(alloc_base, alloc_end);
                 drop(guard);
+                if cleared {
+                    self.notify_guest_sparse_aliases_cleared(&[(
+                        alloc_base as u64,
+                        alloc_end as u64,
+                    )]);
+                }
                 if let Some((gpu_alloc, gpu_allocator)) = external_retire {
                     gpu_allocator.retire(gpu_alloc);
                 }
@@ -924,11 +930,14 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             };
-            guard
+            let cleared = guard
                 .page_mapping_aliases
                 .clear_range(alloc_base as u64, alloc_end as u64);
             self.purge_sync_primitives_in_range(alloc_base, alloc_end);
             drop(guard);
+            if cleared {
+                self.notify_guest_sparse_aliases_cleared(&[(alloc_base as u64, alloc_end as u64)]);
+            }
             if let Some(region) = host_region_to_free
                 && self.memory.free(region).is_err()
             {
@@ -1024,9 +1033,16 @@ impl KernelContext {
                         .charge
                         .set_origin(VirtualAllocationOrigin::XMemVirtualAlloc);
                 }
-                guard
+                let cleared = guard
                     .page_mapping_aliases
                     .clear_range(addr as u64, (addr + total_size) as u64);
+                drop(guard);
+                if cleared {
+                    self.notify_guest_sparse_aliases_cleared(&[(
+                        addr as u64,
+                        (addr + total_size) as u64,
+                    )]);
+                }
                 set_last_error(ERROR_SUCCESS);
                 return true;
             }
@@ -1176,9 +1192,16 @@ impl KernelContext {
                     alloc.clear_physical_range(page_start, page_end);
                 }
             }
-            guard
+            let cleared = guard
                 .page_mapping_aliases
                 .clear_range((base + page_start) as u64, (base + page_end) as u64);
+            drop(guard);
+            if cleared {
+                self.notify_guest_sparse_aliases_cleared(&[(
+                    (base + page_start) as u64,
+                    (base + page_end) as u64,
+                )]);
+            }
             set_last_error(ERROR_SUCCESS);
             return true;
         }

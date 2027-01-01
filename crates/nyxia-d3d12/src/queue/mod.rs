@@ -12,6 +12,7 @@
 //! (`+0x100`), and `ExecuteCommandListsX` at slot `35` (`+0x118`).
 
 mod chunks;
+mod cmdlist_pool;
 #[cfg(test)]
 pub(crate) mod completion;
 #[cfg(not(test))]
@@ -70,6 +71,10 @@ pub(crate) use cpu_writes::WritesAhead;
 use diag::{compute_rgba8_pixel_stats, emit_queue_diag_line};
 use vtable::{QUEUE_VTBL, QUEUE_VTBL_XBOX};
 
+pub(crate) use cmdlist_pool::{
+    CmdlistTicket, CommandListPool, acquire_pooled_command_list, destroy_failed_command_list,
+    get_or_create_cmdlist_pool, lookup_cmdlist_pool, retire_pooled_command_list,
+};
 pub(crate) use completion::ScratchBufferReaper;
 pub(crate) use value_sync::{ValueSyncScheduler, alloc_queue_id};
 pub use vtable::{
@@ -493,6 +498,9 @@ pub struct CommandQueueState {
     created_at: Instant,
     /// Bounded pool of idle `CommandListKind::Copy` handles reused across `Signal`/`Wait`.
     sync_cmd_pool: Arc<Mutex<Vec<CommandListId>>>,
+    /// Shared ticket-aware pool of retired host command lists across resets, splits, and
+    /// `ValueSyncScheduler` segment execution.
+    cmdlist_pool: Arc<CommandListPool>,
     /// Lazily initialized shared timeline fence, scratch-buffer reaper, and optional FIFO
     /// completion worker thread (the thread is spawned only when bottom-of-pipe guest-memory
     /// writes are submitted).
@@ -627,6 +635,14 @@ impl Drop for CommandQueueState {
 }
 
 impl CommandQueueState {
+    #[cfg(test)]
+    pub(crate) fn cmdlist_pool_counts_for_test(
+        &self,
+        kind: gantry_host_api::command::CommandListKind,
+    ) -> (usize, usize) {
+        self.cmdlist_pool.counts_for_kind(kind)
+    }
+
     fn maybe_reap_scratch(&self) {
         if !self.has_timeline.load(Ordering::Acquire) {
             return;
@@ -829,6 +845,7 @@ impl CommandQueueState {
             has_timeline: Arc::clone(&self.has_timeline),
             writes: Arc::clone(&self.writes),
             sync_cmd_pool: Arc::clone(&self.sync_cmd_pool),
+            cmdlist_pool: Arc::clone(&self.cmdlist_pool),
             upload_tracker: Arc::clone(&self.upload_tracker),
             rt_timestamps: Arc::clone(&self.rt_timestamps),
             frame_sink: Arc::clone(&self.frame_sink),
@@ -1387,6 +1404,7 @@ pub(crate) fn new_command_queue_for_device(
         DeviceOrigin::Windows => &QUEUE_VTBL,
         DeviceOrigin::Xbox => &QUEUE_VTBL_XBOX,
     };
+    let cmdlist_pool = get_or_create_cmdlist_pool(&host);
     let ptr = ComObject::new(
         vtbl,
         CommandQueueState {
@@ -1412,6 +1430,7 @@ pub(crate) fn new_command_queue_for_device(
             last_drawn_rtv0: Arc::new(Mutex::new(None)),
             created_at: Instant::now(),
             sync_cmd_pool: Arc::new(Mutex::new(Vec::new())),
+            cmdlist_pool,
             timeline: Arc::new(Mutex::new(None)),
             has_timeline: Arc::new(AtomicBool::new(false)),
             writes: Arc::new(QueueWrites::default()),

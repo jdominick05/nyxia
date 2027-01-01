@@ -1095,14 +1095,29 @@ fn first_bind_blocked_guest_distinguishes_ready_prewarm_demand_and_inflight_wait
     entered_rx
         .recv_timeout(TIMEOUT)
         .expect("prewarm entered marker 3");
+    let stall_before = tracker
+        .clock()
+        .cumulative_stall_us(tracker.clock().now_us());
     let waiter = {
         let t = Arc::clone(&t_wait);
         let h = Arc::clone(&fx.host_arc);
         let r = Arc::clone(&fx.reaper);
         std::thread::spawn(move || t.get_or_create_owned(&h, &r).expect("waiter ok"))
     };
-    // Give the waiter thread a moment to join the in-flight slot before releasing the compile.
-    std::thread::sleep(Duration::from_millis(25));
+    // Wait until the waiter has found the in-flight slot and entered DemandBlockScope
+    // (on_block(false)), which starts the demand stall clock before slot.wait().
+    let wait_deadline = Instant::now() + TIMEOUT;
+    while tracker
+        .clock()
+        .cumulative_stall_us(tracker.clock().now_us())
+        <= stall_before
+    {
+        assert!(
+            Instant::now() < wait_deadline,
+            "waiter did not enter in-flight demand block within {TIMEOUT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     compile_gate.release();
     waiter.join().unwrap();
     assert!(pool.wait_idle(TIMEOUT));

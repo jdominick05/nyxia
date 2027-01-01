@@ -145,6 +145,7 @@ pub(super) unsafe extern "win64" fn win64_read(fd: i32, buffer: *mut u8, buffer_
     }
     // SAFETY: `buffer` has at least `buffer_size >= to_read` writable bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(buffer, to_read) };
+    let _writing = nyxia_os::write_track::host_write(dst.as_mut_ptr() as usize, dst.len());
     match ctx.vfs().read_at(handle, entry.pos, dst) {
         Ok(n) => {
             entry.pos += n as u64;

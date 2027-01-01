@@ -75,6 +75,7 @@ impl Heap {
             last_synced: words.into(),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
             com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
         });
         let registry = DescriptorRegistry::new();
         registry.insert(Arc::clone(&entry)).expect("insert");

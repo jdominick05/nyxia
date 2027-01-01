@@ -285,6 +285,7 @@ impl KernelContext {
         &self,
         alloc: &mut GuestAllocation,
         aliases: &mut BackingAliasTable,
+        cleared: &mut Vec<(u64, u64)>,
         done: &Piece,
         range: std::ops::Range<usize>,
         unmap_host: bool,
@@ -311,16 +312,18 @@ impl KernelContext {
             PageState::UNCOMMITTED,
         );
         alloc.clear_physical_range(rel + range.start, rel + range.end);
-        aliases.clear_range(
-            (done.addr + range.start) as u64,
-            (done.addr + range.end) as u64,
-        );
+        let start = (done.addr + range.start) as u64;
+        let end = (done.addr + range.end) as u64;
+        if aliases.clear_range(start, end) {
+            cleared.push((start, end));
+        }
     }
 
     fn reconcile_rollback_segment(
         &self,
         alloc: &mut GuestAllocation,
         aliases: &mut BackingAliasTable,
+        cleared: &mut Vec<(u64, u64)>,
         done: &Piece,
         seg: std::ops::Range<usize>,
         covered_by_view: bool,
@@ -368,18 +371,34 @@ impl KernelContext {
                 let slot_end = align_up_usize(run_rel_start + byte_len, ALLOCATION_GRANULARITY)
                     .unwrap_or(seg.end)
                     .min(seg.end);
-                self.tear_down_rollback_range(alloc, aliases, done, slot_start..slot_end, true);
+                self.tear_down_rollback_range(
+                    alloc,
+                    aliases,
+                    cleared,
+                    done,
+                    slot_start..slot_end,
+                    true,
+                );
                 cursor = ((rel + slot_end) / page).min(end_page);
             } else {
                 cursor = upto;
             }
         }
         if uncommitted_any {
-            aliases.clear_range((done.addr + seg.start) as u64, (done.addr + seg.end) as u64);
+            let start = (done.addr + seg.start) as u64;
+            let end = (done.addr + seg.end) as u64;
+            if aliases.clear_range(start, end) {
+                cleared.push((start, end));
+            }
         }
     }
 
-    fn rollback_piece(&self, state: &mut VirtualMemoryState, done: &Piece) {
+    fn rollback_piece(
+        &self,
+        state: &mut VirtualMemoryState,
+        cleared: &mut Vec<(u64, u64)>,
+        done: &Piece,
+    ) {
         let Some(alloc) = state.allocations.get_mut(&done.alloc_base) else {
             return;
         };
@@ -393,7 +412,14 @@ impl KernelContext {
             // If `views` was non-empty, `set_views` called `map_physical_runs`, which may have
             // left partial views on the host; tear the piece down best-effort so host and records
             // stay fail-closed and consistent.
-            self.tear_down_rollback_range(alloc, aliases, done, 0..done.len, !views.is_empty());
+            self.tear_down_rollback_range(
+                alloc,
+                aliases,
+                cleared,
+                done,
+                0..done.len,
+                !views.is_empty(),
+            );
             return;
         }
         let mut cursor = 0usize;
@@ -402,17 +428,25 @@ impl KernelContext {
                 self.reconcile_rollback_segment(
                     alloc,
                     aliases,
+                    cleared,
                     done,
                     cursor..view.va_offset,
                     false,
                 );
             }
             let view_end = view.va_offset + view.len;
-            self.reconcile_rollback_segment(alloc, aliases, done, view.va_offset..view_end, true);
+            self.reconcile_rollback_segment(
+                alloc,
+                aliases,
+                cleared,
+                done,
+                view.va_offset..view_end,
+                true,
+            );
             cursor = view_end;
         }
         if cursor < done.len {
-            self.reconcile_rollback_segment(alloc, aliases, done, cursor..done.len, false);
+            self.reconcile_rollback_segment(alloc, aliases, cleared, done, cursor..done.len, false);
         }
     }
 
@@ -428,11 +462,16 @@ impl KernelContext {
         // `guard.allocations` stays untouched until every host call succeeds, so rollback reads
         // each piece's prior views and protections lazily only on failure and updates records for
         // any pages that could not be restored or lost private contents.
+        let mut cleared = Vec::new();
         for (i, piece) in pieces.iter().enumerate() {
             if let Err(error) = self.set_views(piece, &piece.runs) {
                 // The failing piece may be partly changed, so it goes back too.
                 for done in pieces[..=i].iter().rev() {
-                    self.rollback_piece(&mut guard, done);
+                    self.rollback_piece(&mut guard, &mut cleared, done);
+                }
+                drop(guard);
+                if !cleared.is_empty() {
+                    self.notify_guest_sparse_aliases_cleared(&cleared);
                 }
                 let code = match error {
                     nyxia_os::OsError::Io(io) => io.raw_os_error().unwrap_or(0),
@@ -459,9 +498,15 @@ impl KernelContext {
                 );
             }
             alloc.set_physical_runs(rel, piece.len, &piece.runs);
-            guard
-                .page_mapping_aliases
-                .clear_range(piece.addr as u64, (piece.addr + piece.len) as u64);
+            let start = piece.addr as u64;
+            let end = (piece.addr + piece.len) as u64;
+            if guard.page_mapping_aliases.clear_range(start, end) {
+                cleared.push((start, end));
+            }
+        }
+        drop(guard);
+        if !cleared.is_empty() {
+            self.notify_guest_sparse_aliases_cleared(&cleared);
         }
         Ok(())
     }

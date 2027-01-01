@@ -189,6 +189,7 @@ pub(super) unsafe extern "win64" fn win64_fread(
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(buffer.add(read_total), total_bytes - read_total)
             };
+            let _writing = nyxia_os::write_track::host_write(dst.as_mut_ptr() as usize, dst.len());
             match ctx.vfs().read_at(handle, s.pos, dst) {
                 Ok(n) => {
                     s.pos = s.pos.saturating_add(n as u64);

@@ -560,6 +560,9 @@ pub struct DeviceState {
     pub bvh_telemetry: Arc<crate::rt_control::BvhTelemetryBuffer>,
     /// Device-scoped cross-queue `Wait32/64BitValueX` / `WriteBottomOfPipeX` scheduler.
     pub(crate) value_sync_scheduler: Arc<crate::queue::ValueSyncScheduler>,
+    /// Shared ticket-aware pool of retired host command lists across resets, splits, and
+    /// `ValueSyncScheduler` segment execution.
+    pub(crate) cmdlist_pool: Arc<crate::queue::CommandListPool>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -1179,6 +1182,9 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
     let descriptors = Arc::new(DescriptorRegistry::new());
     if device_origin == DeviceOrigin::Xbox {
         descriptors.set_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone());
+        if let Some(mode) = crate::heap::WriteTrackingMode::from_env() {
+            descriptors.set_write_tracking(nyxia_os::write_track::default_write_tracker(), mode);
+        }
     }
     deferred_buffer_reaper.attach_descriptors(&descriptors);
     let deferred_texture_reaper = Arc::new(DeferredTextureReaper::with_descriptors_and_timeline(
@@ -1268,6 +1274,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
     });
     let shader_cache = shader_cache.unwrap_or_else(|| Arc::new(ShaderCache::new()));
     crate::mem_ledger::register_shader_cache(&shader_cache);
+    let cmdlist_pool = crate::queue::get_or_create_cmdlist_pool(&host);
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -1326,6 +1333,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
             rt_timestamps,
             bvh_telemetry,
             value_sync_scheduler: Arc::new(crate::queue::ValueSyncScheduler::new()),
+            cmdlist_pool,
             com_this: AtomicUsize::new(0),
         },
     );

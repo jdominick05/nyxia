@@ -41,6 +41,7 @@ fn test_entry(count: u32) -> Arc<HeapEntry> {
         last_synced: Default::default(),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     })
 }
 
@@ -67,6 +68,7 @@ fn placed_entry(count: u32, address: usize) -> Arc<HeapEntry> {
             byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
         }),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     })
 }
 
@@ -492,6 +494,7 @@ fn malformed_backing_ranges_fail_closed() {
             last_synced: Default::default(),
             cpu_backing: HeapCpuBacking::Placed(PlacementBacking { address, byte_len }),
             com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
         })
     };
     let registry = DescriptorRegistry::new();
@@ -1145,6 +1148,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                     byte_len: *byte_len,
                 }),
                 com_ptr: AtomicUsize::new(0),
+                tracking: Default::default(),
             })
         } else {
             let (storage, slots) = try_alloc_descriptor_heap_storage(4).unwrap();
@@ -1172,6 +1176,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                 last_synced: vec![0u64; 4].into(),
                 cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
                 com_ptr: AtomicUsize::new(0),
+                tracking: Default::default(),
             })
         };
         registry.insert(Arc::clone(&entry)).expect("insert");
@@ -1540,6 +1545,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
                         byte_len: *byte_len,
                     }),
                     com_ptr: AtomicUsize::new(0),
+                    tracking: Default::default(),
                 })
             } else {
                 let (storage, slots) = try_alloc_descriptor_heap_storage(4).unwrap();
@@ -1567,6 +1573,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
                     last_synced: vec![packed_w1, 0, 0, 0].into(),
                     cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
                     com_ptr: AtomicUsize::new(0),
+                    tracking: Default::default(),
                 })
             };
             entry.set_slot_tracked(0, CpuDescriptorSlot::Shader(view_desc));
@@ -2623,6 +2630,7 @@ fn buffer_view_phase1_invalidates_without_host_write_and_phase2_scrubs_before_de
             try_alloc_descriptor_heap_storage(4).unwrap().0,
         )),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     });
     let detached = new_test_heap_entry(&host, 2);
     let _live_id = registry.insert(Arc::clone(&heap_with_sync)).unwrap();
@@ -2876,6 +2884,7 @@ fn copy_descriptors_and_placed_sync_mask_dead_buffer_views() {
             byte_len: guest_bytes,
         }),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     });
     registry.set_memory_hooks(None, Some(Arc::new(DummyPinner)));
     let dead_tok = super::view_token::encode(

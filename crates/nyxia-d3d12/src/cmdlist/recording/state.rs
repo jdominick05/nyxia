@@ -1055,11 +1055,11 @@ impl Recording {
                 }
             }
         }
-        match host.create_command_list(wanted) {
+        match crate::queue::acquire_pooled_command_list(host, wanted) {
             Ok(id) => {
                 if let Err(e) = host.begin_command_list(id) {
                     self.record_err_for("BeginCommandList", Err(e));
-                    host.destroy_command_list(id);
+                    crate::queue::destroy_failed_command_list(host, id);
                     return None;
                 }
                 self.segments.push(Segment {
