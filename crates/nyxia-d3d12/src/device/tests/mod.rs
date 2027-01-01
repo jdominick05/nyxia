@@ -8626,7 +8626,6 @@ fn dual_depth_stencil_uav_routing_staging_sync_and_drop() {
     assert!(dual_d24s8.staging_buffer.lock().unwrap().is_none());
     let expected_aspects = [
         TextureAspect::Depth,
-        TextureAspect::Depth,
         TextureAspect::Stencil,
         TextureAspect::Depth,
         TextureAspect::Stencil,
@@ -8634,10 +8633,12 @@ fn dual_depth_stencil_uav_routing_staging_sync_and_drop() {
         TextureAspect::Stencil,
     ];
     {
+        // All 14 SRV calls succeed across slots 18 and 70, deduplicating to 6 distinct
+        // (depth_id, aspect) views (depth + stencil for each of the 3 dual textures).
         let created = &host.rec().created_views;
-        assert_eq!(created.len(), 14);
+        assert_eq!(created.len(), 6);
         for (i, (_, vd)) in created.iter().enumerate() {
-            assert_eq!(vd.aspect, expected_aspects[i % 7], "srv view {i}");
+            assert_eq!(vd.aspect, expected_aspects[i], "srv view {i}");
         }
     }
 
@@ -9437,23 +9438,23 @@ fn dual_depth_stencil_uav_routing_staging_sync_and_drop() {
         );
 
         {
+            // 13 admitted SRV/UAV calls deduplicate per (TextureId, TextureViewCacheKey)
+            // down to 7 distinct host views (separating SRV vs UAV and distinct textures).
             let created = &host.rec().created_views;
-            assert_eq!(created.len(), 13);
-            for (_, vd) in &created[0..=5] {
+            assert_eq!(created.len(), 7);
+            for (_, vd) in &created[0..=1] {
                 assert_eq!(vd.texture, uav_first_sid);
                 assert_eq!(vd.format, Format::R32Float);
                 assert_eq!(vd.aspect, TextureAspect::Color);
             }
-            for (_, vd) in &created[6..=7] {
-                assert_eq!(vd.texture, dual_uav_first.depth_id);
-                assert_eq!(vd.format, Format::D32FloatS8Uint);
-                assert_eq!(vd.aspect, TextureAspect::Depth);
-            }
-            for (_, vd) in &created[8..=10] {
+            assert_eq!(created[2].1.texture, dual_uav_first.depth_id);
+            assert_eq!(created[2].1.format, Format::D32FloatS8Uint);
+            assert_eq!(created[2].1.aspect, TextureAspect::Depth);
+            for (_, vd) in &created[3..=4] {
                 assert_eq!(vd.format, Format::R32Float);
                 assert_eq!(vd.aspect, TextureAspect::Color);
             }
-            for (_, vd) in &created[11..=12] {
+            for (_, vd) in &created[5..=6] {
                 assert_eq!(vd.format, Format::R16Unorm);
                 assert_eq!(vd.aspect, TextureAspect::Color);
             }

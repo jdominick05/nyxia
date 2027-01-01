@@ -29,8 +29,9 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
 use super::super::descriptors::{
-    ResolvedUavSubresource, depth_stencil_plane_srv_format, format_name,
-    is_valid_rtas_srv_location, resolve_descriptor_destination, resolve_dual_uav_storage_format,
+    ResolvedUavSubresource, acquire_inline_texture_view, acquire_resource_child_view,
+    depth_stencil_plane_srv_format, format_name, is_valid_rtas_srv_location,
+    resolve_descriptor_destination, resolve_dual_uav_storage_format,
     resolve_non_dual_depth_srv_format, resolve_or_auto_import_xbox_host_address,
     resolve_uav_texture_subresource, resolve_uav_texture_view_dimension, srv_aspect_for_format,
     write_shader_descriptor, write_shader_descriptor_with_buffer_meta,
@@ -799,32 +800,47 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             base_layer,
             layer_count,
         };
-        let view_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
-        let view_id = match dev.state.host.create_texture_view(&view_desc) {
-            Ok(id) => id,
-            Err(err) => {
-                emit_trace(
-                    entry_is_depth,
-                    entry.depth_or_array,
-                    entry.mip_levels,
-                    target_fmt_name,
-                    base_mip,
-                    mip_count,
-                    base_layer,
-                    layer_count,
-                    classify_host_pipeline_error(&err),
-                    backing,
-                );
-                trace.status = "host-view-failed";
-                return S_OK;
+        let (view_id, tracked) = if is_inline {
+            match acquire_inline_texture_view(&dev.state, &view_desc, false, dual.is_none()) {
+                Ok(id) => (id, true),
+                Err(err) => {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        target_fmt_name,
+                        base_mip,
+                        mip_count,
+                        base_layer,
+                        layer_count,
+                        classify_host_pipeline_error(&err),
+                        backing,
+                    );
+                    trace.status = "host-view-failed";
+                    return S_OK;
+                }
+            }
+        } else {
+            match acquire_resource_child_view(&dev.state, &view_desc, false, true) {
+                Ok(res) => res,
+                Err(err) => {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        target_fmt_name,
+                        base_mip,
+                        mip_count,
+                        base_layer,
+                        layer_count,
+                        classify_host_pipeline_error(&err),
+                        backing,
+                    );
+                    trace.status = "host-view-failed";
+                    return S_OK;
+                }
             }
         };
-        drop(view_cost);
-        if !is_inline {
-            dev.state
-                .deferred_texture_reaper
-                .register_child_view(target_id, view_id);
-        }
         if write_shader_descriptor(
             &dev.state,
             &resolved.entry,
@@ -839,20 +855,6 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
                         DualDepthUavState::storage_sync_aspect(dual.depth_format, target_fmt)
                 {
                     dual.mark_storage_srv_for_aspect(aspect);
-                }
-            }
-            if is_inline {
-                if dual.is_none() {
-                    dev.state.xbox_inline_textures.register_srv_view_if_tracked(
-                        target_id,
-                        view_id,
-                        view_desc,
-                        view_desc.base_mip,
-                    );
-                } else {
-                    dev.state
-                        .xbox_inline_textures
-                        .register_view(target_id, view_id);
                 }
             }
             crate::frame_inspect::register_shader_view_if_enabled(
@@ -881,7 +883,9 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             trace.status = "written";
             S_OK
         } else {
-            dev.state.host.destroy_texture_view(view_id);
+            if !tracked {
+                dev.state.host.destroy_texture_view(view_id);
+            }
             emit_trace(
                 entry_is_depth,
                 entry.depth_or_array,
@@ -1349,32 +1353,47 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             base_layer,
             layer_count,
         };
-        let view_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
-        let view_id = match dev.state.host.create_texture_view(&view_desc) {
-            Ok(id) => id,
-            Err(err) => {
-                emit_trace(
-                    entry_is_depth,
-                    entry.depth_or_array,
-                    entry.mip_levels,
-                    view_fmt_name,
-                    mip_slice,
-                    1,
-                    base_layer,
-                    layer_count,
-                    classify_host_pipeline_error(&err),
-                    backing,
-                );
-                trace.status = "host-view-failed";
-                return;
+        let (view_id, tracked) = if is_inline {
+            match acquire_inline_texture_view(&dev.state, &view_desc, true, false) {
+                Ok(id) => (id, true),
+                Err(err) => {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        mip_slice,
+                        1,
+                        base_layer,
+                        layer_count,
+                        classify_host_pipeline_error(&err),
+                        backing,
+                    );
+                    trace.status = "host-view-failed";
+                    return;
+                }
+            }
+        } else {
+            match acquire_resource_child_view(&dev.state, &view_desc, true, true) {
+                Ok(res) => res,
+                Err(err) => {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        view_fmt_name,
+                        mip_slice,
+                        1,
+                        base_layer,
+                        layer_count,
+                        classify_host_pipeline_error(&err),
+                        backing,
+                    );
+                    trace.status = "host-view-failed";
+                    return;
+                }
             }
         };
-        drop(view_cost);
-        if !is_inline {
-            dev.state
-                .deferred_texture_reaper
-                .register_child_view(target_id, view_id);
-        }
         if write_shader_descriptor_with_uav_subresource(
             &dev.state,
             &resolved.entry,
@@ -1387,11 +1406,6 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                     DualDepthUavState::storage_sync_aspect(dual.depth_format, view_fmt)
             {
                 dual.register_uav_view_aspect(view_id, aspect);
-            }
-            if is_inline {
-                dev.state
-                    .xbox_inline_textures
-                    .register_view(target_id, view_id);
             }
             crate::frame_inspect::register_shader_view_if_enabled(
                 &dev.state.host,
@@ -1418,7 +1432,9 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             );
             trace.status = "written";
         } else {
-            dev.state.host.destroy_texture_view(view_id);
+            if !tracked {
+                dev.state.host.destroy_texture_view(view_id);
+            }
             emit_trace(
                 entry_is_depth,
                 entry.depth_or_array,

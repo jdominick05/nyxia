@@ -93,6 +93,7 @@ enum LifecycleEvent {
 struct GantryViewValidationHost {
     inner: MockHost,
     live_views: Mutex<HashSet<TextureViewId>>,
+    view_parents: Mutex<HashMap<TextureViewId, TextureId>>,
     created_views: Mutex<Vec<TextureViewId>>,
     destroyed_views: Mutex<Vec<TextureViewId>>,
     used_views_by_list: Mutex<HashMap<CommandListId, Vec<TextureViewId>>>,
@@ -111,6 +112,7 @@ impl GantryViewValidationHost {
         Self {
             inner: MockHost::new(),
             live_views: Mutex::new(HashSet::new()),
+            view_parents: Mutex::new(HashMap::new()),
             created_views: Mutex::new(Vec::new()),
             destroyed_views: Mutex::new(Vec::new()),
             used_views_by_list: Mutex::new(HashMap::new()),
@@ -233,6 +235,19 @@ impl HostGpu for GantryViewValidationHost {
         self.inner.create_texture(desc)
     }
     fn destroy_texture(&self, texture: TextureId) {
+        // Mirror Gantry `VkHost::destroy_texture`: synchronously invalidate all child views.
+        let mut parents = self.view_parents.lock().unwrap();
+        let mut live = self.live_views.lock().unwrap();
+        parents.retain(|view, parent| {
+            if *parent == texture {
+                live.remove(view);
+                false
+            } else {
+                true
+            }
+        });
+        drop(live);
+        drop(parents);
         self.inner.destroy_texture(texture);
     }
     fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
@@ -250,11 +265,13 @@ impl HostGpu for GantryViewValidationHost {
         }
         let id = self.inner.create_texture_view(desc)?;
         self.live_views.lock().unwrap().insert(id);
+        self.view_parents.lock().unwrap().insert(id, desc.texture);
         self.created_views.lock().unwrap().push(id);
         Ok(id)
     }
     fn destroy_texture_view(&self, view: TextureViewId) {
         self.live_views.lock().unwrap().remove(&view);
+        self.view_parents.lock().unwrap().remove(&view);
         self.destroyed_views.lock().unwrap().push(view);
         self.lifecycle_events
             .lock()
@@ -1212,7 +1229,10 @@ fn error_path_unexposed_views_destroy_immediately_without_entering_reaper() {
     assert_eq!(host.destroyed_views(), host.created_views());
     assert_eq!(dev.state.deferred_view_reaper.pending_count(), 0);
 
-    // 3. Texture SRV & UAV host write_descriptors failure: unexposed views destroy immediately.
+    // 3. Texture SRV & UAV host write_descriptors failure: views are already registered in
+    //    `deferred_texture_reaper` for deduplication and concurrent-race safety, so a single
+    //    slot's failed write must leave them alive for reuse (neither destroyed immediately nor
+    //    placed in `deferred_view_reaper`) until the owning texture is retired and drained.
     host.set_fail_write_descriptors(Some(GpuError::OutOfRange));
     let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         format: DXGI_FORMAT_UNKNOWN,
@@ -1234,9 +1254,18 @@ fn error_path_unexposed_views_destroy_immediately_without_entering_reaper() {
         (dvt.create_unordered_access_view)(dev_ptr, rt, std::ptr::null_mut(), &uav_desc, srv0);
     }
     host.set_fail_write_descriptors(None);
-    assert_eq!(host.created_views().len(), 4);
-    assert_eq!(host.destroyed_views(), host.created_views());
+    let created_after_srv_uav = host.created_views();
+    assert_eq!(created_after_srv_uav.len(), 4);
+    assert_eq!(host.destroyed_views(), &created_after_srv_uav[..2]);
     assert_eq!(dev.state.deferred_view_reaper.pending_count(), 0);
+    let srv_uav_views = created_after_srv_uav[2..].to_vec();
+    let live_after_srv_uav = host.live_views();
+    for view in &srv_uav_views {
+        assert!(
+            live_after_srv_uav.contains(view),
+            "cached child view {view:?} must remain live after single-slot write failure"
+        );
+    }
 
     // 4. CopyDescriptorsSimple partial-create rollback: unexposed prepared view destroys
     //    immediately while the destination slot remains untouched.
@@ -1277,8 +1306,21 @@ fn error_path_unexposed_views_destroy_immediately_without_entering_reaper() {
         assert_eq!(com_release(rt), 0);
         assert_eq!(com_release(ds), 0);
     }
+    // Releasing `rt` and draining `deferred_texture_reaper` destroys `rt` and invalidates its
+    // cached SRV/UAV child views (matching Gantry `VkHost::destroy_texture`).
+    assert_eq!(dev.state.deferred_texture_reaper.drain_live(&*host), 2);
+    let live_after_drain = host.live_views();
+    for view in &srv_uav_views {
+        assert!(
+            !live_after_drain.contains(view),
+            "cached child view {view:?} must be invalidated when owning texture drains"
+        );
+    }
     drop(dev);
-    assert_eq!(host.destroyed_views().len(), host.created_views().len());
+    assert_eq!(
+        host.destroyed_views().len() + srv_uav_views.len(),
+        host.created_views().len()
+    );
     assert!(host.live_views().is_empty());
 }
 

@@ -990,9 +990,11 @@ fn xbox_uav_x_texture_dimensions_subresources_and_failure_cleanup() {
     }
     assert_eq!(read_slot(hp, 9), CpuDescriptorSlot::Empty);
 
-    // Slot 10: Write failure destroys the newly created TextureViewId.
+    // Slot 10: Write failure against the already-cached `uav_2d` view reuses the cached view
+    // without allocating a duplicate and leaves the shared view alive.
     *host.fail_next_write.lock().unwrap() = Some(GpuError::OutOfMemory);
     let views_before = host.view_creates.lock().unwrap().len();
+    let destroys_before = host.destroyed_views.lock().unwrap().len();
     unsafe {
         slot71(
             dp,
@@ -1003,8 +1005,8 @@ fn xbox_uav_x_texture_dimensions_subresources_and_failure_cleanup() {
     }
     assert_eq!(read_slot(hp, 10), CpuDescriptorSlot::Empty);
     assert_eq!(read_uav_sub(hp, 10), None);
-    let created_v = host.view_creates.lock().unwrap()[views_before].0;
-    assert!(host.destroyed_views.lock().unwrap().contains(&created_v));
+    assert_eq!(host.view_creates.lock().unwrap().len(), views_before);
+    assert_eq!(host.destroyed_views.lock().unwrap().len(), destroys_before);
 
     // Slot 11: Placed texture created without ALLOW_UNORDERED_ACCESS is rejected by UAV-X.
     const NON_UAV_PLACED_VA: u64 = 0x0000_0500_0005_0000;

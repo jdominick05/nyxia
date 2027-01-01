@@ -25,6 +25,7 @@ mod srv_refresh;
 type WriteDescriptorsHook = Box<dyn FnOnce(u32, &[Descriptor]) + Send>;
 type WriteDescriptorsFilter = Box<dyn Fn(u32, &[Descriptor]) -> bool + Send + Sync>;
 type DestroyTextureHook = Box<dyn FnOnce() + Send>;
+type CreateViewHook = Box<dyn FnOnce(&TextureViewDesc) + Send>;
 
 struct DestroyTrackingHost {
     inner: MockHost,
@@ -37,6 +38,8 @@ struct DestroyTrackingHost {
     write_hook: Mutex<Option<WriteDescriptorsHook>>,
     write_filter: Mutex<Option<WriteDescriptorsFilter>>,
     destroy_hook: Mutex<Option<DestroyTextureHook>>,
+    create_view_hook: Mutex<Option<CreateViewHook>>,
+    create_view_calls: AtomicU32,
     /// The next so many `create_texture` calls fail.
     fail_creates: std::sync::atomic::AtomicU32,
     /// `create_texture` fails for another reason than memory while this is set.
@@ -68,6 +71,8 @@ impl DestroyTrackingHost {
             write_hook: Mutex::new(None),
             write_filter: Mutex::new(None),
             destroy_hook: Mutex::new(None),
+            create_view_hook: Mutex::new(None),
+            create_view_calls: AtomicU32::new(0),
             fail_creates: std::sync::atomic::AtomicU32::new(0),
             invalid_creates: std::sync::atomic::AtomicBool::new(false),
             create_calls: AtomicU32::new(0),
@@ -94,6 +99,17 @@ impl DestroyTrackingHost {
 
     fn set_destroy_hook(&self, hook: DestroyTextureHook) {
         *self.destroy_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    fn set_create_view_hook(&self, hook: CreateViewHook) {
+        *self
+            .create_view_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    fn create_view_calls(&self) -> u32 {
+        self.create_view_calls.load(Relaxed)
     }
 
     fn destroyed_textures(&self) -> Vec<TextureId> {
@@ -207,7 +223,17 @@ impl HostGpu for DestroyTrackingHost {
     }
 
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
-        self.inner.create_texture_view(desc)
+        self.create_view_calls.fetch_add(1, Relaxed);
+        let view = self.inner.create_texture_view(desc)?;
+        let hook = self
+            .create_view_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(desc);
+        }
+        Ok(view)
     }
 
     fn destroy_texture_view(&self, view: TextureViewId) {

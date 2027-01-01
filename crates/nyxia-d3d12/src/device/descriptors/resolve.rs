@@ -1,7 +1,7 @@
 //! Descriptor destination resolution, format/aspect mapping, and UAV subresource helpers.
 
 use crate::heap::{ResolvedCpuDescriptor, UavTextureSubresource};
-use crate::resource::DualDepthUavState;
+use crate::resource::{ChildViewRegistration, DualDepthUavState, TextureViewCacheKey};
 use crate::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
@@ -10,8 +10,10 @@ use crate::types::{
     D3D12_UAV_DIMENSION_TEXTURE3D, DXGI_FORMAT, DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
     DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_X16_TYPELESS_G8_UINT, dxgi_to_format,
 };
-use gantry_host_api::resource::{Format, TextureAspect, TextureViewDimension};
+use gantry_host_api::resource::{Format, TextureAspect, TextureViewDesc, TextureViewDimension};
+use gantry_host_api::{GpuResult, TextureViewId};
 
+use super::super::resources::InlineViewRegistration;
 use super::super::{DeviceState, ID3D12Device};
 
 pub(in crate::device) fn resolve_descriptor_destination(
@@ -270,5 +272,81 @@ pub(in crate::device) fn resolve_uav_texture_subresource(
             })
         }
         _ => Err("unsupported_dimension"),
+    }
+}
+
+/// Look up or create a deduplicated resource child [`TextureViewId`] on
+/// `state.deferred_texture_reaper`.
+///
+/// Returns `Ok((view_id, tracked))` where `tracked == false` only when the reaper is
+/// closed/detached/quiesce-failed and did not store `view_id` (so the caller should destroy it on
+/// descriptor-write failure). Never holds the reaper lock across `HostGpu::create_texture_view`
+/// or `HostGpu::destroy_texture_view`; any concurrent race loser is destroyed immediately outside
+/// locks.
+pub(in crate::device) fn acquire_resource_child_view(
+    state: &DeviceState,
+    view_desc: &TextureViewDesc,
+    is_uav: bool,
+    measure_cost: bool,
+) -> GpuResult<(TextureViewId, bool)> {
+    let key = TextureViewCacheKey::from_desc(view_desc, is_uav);
+    if let Some(existing) = state
+        .deferred_texture_reaper
+        .find_child_view(view_desc.texture, &key)
+    {
+        return Ok((existing, true));
+    }
+    let view_cost = measure_cost
+        .then(|| crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView));
+    let created = state.host.create_texture_view(view_desc)?;
+    drop(view_cost);
+    match state
+        .deferred_texture_reaper
+        .register_or_get_child_view(view_desc.texture, key, created)
+    {
+        ChildViewRegistration::Inserted(view_id) => Ok((view_id, true)),
+        ChildViewRegistration::Existing(winner) => {
+            // Never-published losing handle: destroy immediately outside all locks.
+            state.host.destroy_texture_view(created);
+            Ok((winner, true))
+        }
+        ChildViewRegistration::Untracked(view_id) => Ok((view_id, false)),
+    }
+}
+
+/// Look up or create a deduplicated inline [`TextureViewId`] on `state.xbox_inline_textures`.
+///
+/// The returned `TextureViewId` is always owned by `InlineTextureCache` (live entry, pending
+/// retired entry, or `unindexed_views`) and must never be destroyed by the caller on
+/// descriptor-write failure. Never holds `InlineTextureCache::inner` across
+/// `HostGpu::create_texture_view` or `HostGpu::destroy_texture_view`; any concurrent race loser
+/// is destroyed immediately outside locks.
+pub(in crate::device) fn acquire_inline_texture_view(
+    state: &DeviceState,
+    view_desc: &TextureViewDesc,
+    is_uav: bool,
+    track_srv: bool,
+) -> GpuResult<TextureViewId> {
+    let key = TextureViewCacheKey::from_desc(view_desc, is_uav);
+    if let Some(existing) = state
+        .xbox_inline_textures
+        .find_cached_view(view_desc.texture, &key)
+    {
+        return Ok(existing);
+    }
+    let view_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
+    let created = state.host.create_texture_view(view_desc)?;
+    drop(view_cost);
+    let srv_meta = track_srv.then_some((*view_desc, view_desc.base_mip));
+    match state
+        .xbox_inline_textures
+        .register_or_get_view(view_desc.texture, key, created, srv_meta)
+    {
+        InlineViewRegistration::Registered(view_id) => Ok(view_id),
+        InlineViewRegistration::Existing(winner) => {
+            // Never-published losing handle: destroy immediately outside all locks.
+            state.host.destroy_texture_view(created);
+            Ok(winner)
+        }
     }
 }

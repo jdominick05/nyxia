@@ -12,8 +12,8 @@ use gantry_host_api::{GpuError, HostGpu, TextureId, TextureViewId};
 use crate::heap::{DescriptorRegistry, RebindOutcome};
 use crate::mem_ledger::{InlineCacheLedger, InlineKeyFields, InlineLedgerEntry};
 use crate::resource::{
-    DeferredInlineTextureReaper, DeviceTimeline, TimelineTicketSnapshot, UploadTracker,
-    XboxTextureGuestBacking, compute_xbox_texture_layout,
+    DeferredInlineTextureReaper, DeviceTimeline, TextureViewCacheKey, TimelineTicketSnapshot,
+    UploadTracker, XboxTextureGuestBacking, compute_xbox_texture_layout,
 };
 use crate::session_host::estimate_texture_bytes;
 use crate::trace::{InlineTextureResidencySnapshot, InlineTextureResidencyTelemetry};
@@ -121,12 +121,29 @@ pub(crate) fn inline_texture_max_entries_from_env() -> usize {
     )
 }
 
+/// Result of attempting to register a newly created inline texture view under a canonical key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlineViewRegistration {
+    /// Stored on the live entry (or attached to a concurrently retired pending entry /
+    /// `unindexed_views`). Caller MUST NOT destroy it on descriptor-write failure.
+    Registered(TextureViewId),
+    /// Another thread won the race for `(texture_id, key)`. The caller's newly created view was
+    /// NEVER stored or published and MUST be destroyed immediately outside locks.
+    Existing(TextureViewId),
+}
+
 struct InlineTextureCacheEntry {
     entry: TextureVaEntry,
     backing: Option<Arc<XboxTextureGuestBacking>>,
     estimated_bytes: u64,
     last_used_tick: u64,
     cached_views: Vec<TextureViewId>,
+    /// Keyed lookup table for deduplicating identical view creations on this live inline texture.
+    ///
+    /// For SRV-tracked textures, non-storage SRVs are keyed by their *requested*
+    /// [`TextureViewCacheKey`] and kept updated in place by `finish_refreshed_view` when
+    /// `refresh_srv_views_for_texture` swaps `old_view -> new_view`.
+    cached_views_by_key: HashMap<TextureViewCacheKey, TextureViewId>,
     /// The guest memory holds everything the texture holds, so it can be dropped and uploaded
     /// again: the GPU never writes it and there is a backing to read from.
     reloadable: bool,
@@ -685,6 +702,7 @@ impl InlineTextureCache {
                 estimated_bytes,
                 last_used_tick: tick,
                 cached_views: Vec::new(),
+                cached_views_by_key: HashMap::new(),
                 reloadable,
                 unbound_since: None,
                 token_held: false,
@@ -786,12 +804,132 @@ impl InlineTextureCache {
         inner.tracked_srv_views.entry(texture_id).or_default();
     }
 
+    /// Look up the current live cached [`TextureViewId`] for `(texture_id, key)`.
+    ///
+    /// For SRV-tracked textures, non-storage SRVs are keyed by their requested
+    /// [`TextureViewCacheKey`] and resolve to the current live view even after
+    /// `refresh_srv_views_for_texture` swaps `old_view -> new_view`.
+    ///
+    /// If `refresh_srv_views_for_texture` is actively rebinding `texture_id`, waits for
+    /// `refresh_lock` outside `inner` before reading so callers never observe a view that was
+    /// just retired by `rebind_texture_view_and_retire` before `finish_refreshed_view` commits
+    /// the replacement.
+    pub(crate) fn find_cached_view(
+        &self,
+        texture_id: TextureId,
+        key: &TextureViewCacheKey,
+    ) -> Option<TextureViewId> {
+        loop {
+            let needs_wait = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.closed || inner.quiesce_failed {
+                    return None;
+                }
+                if !key.is_uav && inner.refreshing_texture == Some(texture_id) {
+                    true
+                } else {
+                    let entry_key = inner.by_texture_id.get(&texture_id).copied()?;
+                    let entry = inner.entries.get_mut(&entry_key)?;
+                    let view_id = entry.cached_views_by_key.get(key).copied()?;
+                    entry.unbound_since = None;
+                    entry.token_held = false;
+                    if let Some(backing) = &entry.backing {
+                        backing.set_referred(true);
+                    }
+                    return Some(view_id);
+                }
+            };
+            if needs_wait {
+                // Lock order: `use_gate` (held by caller) -> `refresh_lock` -> `inner`.
+                let _wait = self.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+            }
+        }
+    }
+
+    /// Insert `view_id` as the cached view for `(texture_id, key)` on a live inline texture.
+    ///
+    /// Returns [`InlineViewRegistration::Existing`] with the winning live [`TextureViewId`] if
+    /// another thread registered the same `(texture_id, key)` while `inner` was unlocked; the
+    /// caller MUST immediately call `host.destroy_texture_view(view_id)` outside locks and use
+    /// the winner.
+    ///
+    /// If `refresh_srv_views_for_texture` is actively rebinding `texture_id` for a non-UAV view,
+    /// waits on `refresh_lock` outside `inner` and retries so a pre-refresh caller never
+    /// inserts a duplicate entry over the slot being refreshed.
+    pub(crate) fn register_or_get_view(
+        &self,
+        texture_id: TextureId,
+        key: TextureViewCacheKey,
+        view_id: TextureViewId,
+        srv_meta: Option<(TextureViewDesc, u32)>,
+    ) -> InlineViewRegistration {
+        loop {
+            let needs_wait = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.closed || inner.quiesce_failed {
+                    inner.unindexed_views.push(view_id);
+                    return InlineViewRegistration::Registered(view_id);
+                }
+                if !key.is_uav && inner.refreshing_texture == Some(texture_id) {
+                    true
+                } else if let Some(entry_key) = inner.by_texture_id.get(&texture_id).copied()
+                    && let Some(entry) = inner.entries.get_mut(&entry_key)
+                {
+                    if let Some(&winner) = entry.cached_views_by_key.get(&key) {
+                        entry.unbound_since = None;
+                        entry.token_held = false;
+                        if let Some(backing) = &entry.backing {
+                            backing.set_referred(true);
+                        }
+                        return InlineViewRegistration::Existing(winner);
+                    }
+                    entry.cached_views.push(view_id);
+                    entry.cached_views_by_key.insert(key, view_id);
+                    entry.unbound_since = None;
+                    entry.token_held = false;
+                    if let Some(backing) = &entry.backing {
+                        backing.set_referred(true);
+                    }
+                    if let Some((requested_desc, applied_base_mip)) = srv_meta
+                        && let Some(list) = inner.tracked_srv_views.get_mut(&texture_id)
+                    {
+                        list.push(TrackedSrvView {
+                            view_id,
+                            requested_desc,
+                            applied_base_mip,
+                        });
+                    }
+                    self.telemetry.record_view_registered_live();
+                    return InlineViewRegistration::Registered(view_id);
+                } else if let Some(pending) = inner
+                    .pending_retired
+                    .iter_mut()
+                    .rev()
+                    .find(|p| p.texture_id == texture_id)
+                {
+                    pending.view_ids.push(view_id);
+                    self.telemetry.record_view_attached_to_retired();
+                    return InlineViewRegistration::Registered(view_id);
+                } else {
+                    inner.unindexed_views.push(view_id);
+                    self.telemetry.record_view_registered_live();
+                    return InlineViewRegistration::Registered(view_id);
+                }
+            };
+            if needs_wait {
+                // Lock order: `use_gate` (held by caller) -> `refresh_lock` -> `inner`.
+                let _wait = self.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+            }
+        }
+    }
+
     /// Associate a newly created inline [`TextureViewId`] with its owning inline [`TextureId`].
     ///
     /// If the owning texture was concurrently evicted into `pending_retired` (whether armed,
     /// unarmed, or actively reaping during view scrubbing), the view attaches directly to that
     /// pending entry so it is scrubbed and destroyed with the texture only after the timeline
     /// completes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn register_view(&self, texture_id: TextureId, view_id: TextureViewId) {
         self.register_view_inner(texture_id, view_id, None);
     }
@@ -802,6 +940,7 @@ impl InlineTextureCache {
     ///
     /// Strictly for non-storage texture SRVs (`Descriptor::Texture`); never call for UAV/storage
     /// or dual-depth storage views.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn register_srv_view_if_tracked(
         &self,
         texture_id: TextureId,
@@ -843,6 +982,7 @@ impl InlineTextureCache {
         srv_meta: Option<(TextureViewDesc, u32, bool)>,
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = &mut *inner;
         if inner.closed || inner.quiesce_failed {
             inner.unindexed_views.push(view_id);
             return;
@@ -857,7 +997,9 @@ impl InlineTextureCache {
                 backing.set_referred(true);
             }
             if let Some((requested_desc, applied_base_mip, create_if_absent)) = srv_meta {
+                let req_key = TextureViewCacheKey::from_desc(&requested_desc, false);
                 if create_if_absent {
+                    entry.cached_views_by_key.entry(req_key).or_insert(view_id);
                     inner
                         .tracked_srv_views
                         .entry(texture_id)
@@ -868,6 +1010,7 @@ impl InlineTextureCache {
                             applied_base_mip,
                         });
                 } else if let Some(list) = inner.tracked_srv_views.get_mut(&texture_id) {
+                    entry.cached_views_by_key.entry(req_key).or_insert(view_id);
                     list.push(TrackedSrvView {
                         view_id,
                         requested_desc,
@@ -1031,15 +1174,6 @@ impl InlineTextureCache {
                     } else {
                         entry.cached_views.push(new_view);
                     }
-                    let retire_id = inner.next_retire_id;
-                    inner.next_retire_id = inner.next_retire_id.saturating_add(1);
-                    inner.pending_retired_views.push(PendingRetiredInlineView {
-                        retire_id,
-                        view_id: old_view,
-                        retire_epoch,
-                        tickets,
-                        reaping: false,
-                    });
                 } else {
                     // Partial host-write failure: keep both `old_view` and `new_view` live on the
                     // entry so neither can be destroyed while still referenced by a host heap slot.
@@ -1050,11 +1184,37 @@ impl InlineTextureCache {
                         entry.cached_views.push(new_view);
                     }
                 }
-                if let Some(list) = inner.tracked_srv_views.get_mut(&texture_id)
+                for val in entry.cached_views_by_key.values_mut() {
+                    if *val == old_view {
+                        *val = new_view;
+                    }
+                }
+                if retire_old_view {
+                    let retire_id = inner.next_retire_id;
+                    inner.next_retire_id = inner.next_retire_id.saturating_add(1);
+                    inner.pending_retired_views.push(PendingRetiredInlineView {
+                        retire_id,
+                        view_id: old_view,
+                        retire_epoch,
+                        tickets,
+                        reaping: false,
+                    });
+                }
+                let updated_req_key = if let Some(list) =
+                    inner.tracked_srv_views.get_mut(&texture_id)
                     && let Some(item) = list.iter_mut().find(|item| item.view_id == old_view)
                 {
+                    let req_key = TextureViewCacheKey::from_desc(&item.requested_desc, false);
                     item.view_id = new_view;
                     item.applied_base_mip = new_base_mip;
+                    Some(req_key)
+                } else {
+                    None
+                };
+                if let Some(req_key) = updated_req_key
+                    && let Some(entry) = inner.entries.get_mut(&key)
+                {
+                    entry.cached_views_by_key.insert(req_key, new_view);
                 }
                 committed_live = true;
             } else if let Some(pending) = inner

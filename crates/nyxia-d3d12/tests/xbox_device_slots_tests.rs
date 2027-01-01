@@ -3837,14 +3837,17 @@ mod uma_placed_sync_tests {
             CpuDescriptorSlot::Shader(Descriptor::Texture(view2d_id))
         );
 
-        // 1: Repeated call with same VA/desc reuses cached inline texture.
+        // 1: Repeated call with same VA/desc reuses cached inline texture and view.
         assert_eq!(
             unsafe { call_slot70_tex(dev_ptr, &rd_2d, &srv_2d, slot(1)) },
             S_OK
         );
         assert_eq!(host.tex_creates.lock().unwrap().len(), 1);
-        let (_, view2d_repeat) = host.tex_view_creates.lock().unwrap()[1];
-        assert_eq!(view2d_repeat.texture, tex2d_id);
+        assert_eq!(host.tex_view_creates.lock().unwrap().len(), 1);
+        assert_eq!(
+            read_heap_slot(heap, 1),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(view2d_id))
+        );
 
         // 2: Inline Texture3D.
         let mut rd_3d = D3D12_RESOURCE_DESC::texture_2d(
@@ -3870,7 +3873,7 @@ mod uma_placed_sync_tests {
         let (tex3d_id, tex3d_desc) = host.tex_creates.lock().unwrap()[1];
         assert_eq!(tex3d_desc.depth, 4);
         assert_eq!(tex3d_desc.array_layers, 1);
-        let (view3d_id, view3d_desc) = host.tex_view_creates.lock().unwrap()[2];
+        let (view3d_id, view3d_desc) = host.tex_view_creates.lock().unwrap()[1];
         assert_eq!(view3d_desc.texture, tex3d_id);
         assert_eq!(view3d_desc.dimension, TextureViewDimension::D3);
         assert_eq!(view3d_desc.layer_count, 1);
@@ -3899,7 +3902,7 @@ mod uma_placed_sync_tests {
             S_OK
         );
         let (tex_cube_id, _) = host.tex_creates.lock().unwrap()[2];
-        let (_, view_cube_desc) = host.tex_view_creates.lock().unwrap()[3];
+        let (_, view_cube_desc) = host.tex_view_creates.lock().unwrap()[2];
         assert_eq!(view_cube_desc.texture, tex_cube_id);
         assert_eq!(view_cube_desc.dimension, TextureViewDimension::Cube);
         assert_eq!(view_cube_desc.base_layer, 0);
@@ -3927,7 +3930,7 @@ mod uma_placed_sync_tests {
             S_OK
         );
         let (tex_arr_id, _) = host.tex_creates.lock().unwrap()[3];
-        let (_, view_arr_desc) = host.tex_view_creates.lock().unwrap()[4];
+        let (_, view_arr_desc) = host.tex_view_creates.lock().unwrap()[3];
         assert_eq!(view_arr_desc.texture, tex_arr_id);
         assert_eq!(view_arr_desc.dimension, TextureViewDimension::D2Array);
         assert_eq!(view_arr_desc.base_layer, 2);
@@ -3954,7 +3957,7 @@ mod uma_placed_sync_tests {
             unsafe { call_slot70_tex(dev_ptr, &rd_1d, &srv_1d, slot(5)) },
             S_OK
         );
-        let (_, view_1d_desc) = host.tex_view_creates.lock().unwrap()[5];
+        let (_, view_1d_desc) = host.tex_view_creates.lock().unwrap()[4];
         assert_eq!(view_1d_desc.dimension, TextureViewDimension::D1);
         assert_eq!(view_1d_desc.layer_count, 1);
 
@@ -3979,7 +3982,7 @@ mod uma_placed_sync_tests {
             unsafe { call_slot70_tex(dev_ptr, &rd_ca, &srv_ca, slot(6)) },
             S_OK
         );
-        let (_, view_ca_desc) = host.tex_view_creates.lock().unwrap()[6];
+        let (_, view_ca_desc) = host.tex_view_creates.lock().unwrap()[5];
         assert_eq!(view_ca_desc.dimension, TextureViewDimension::CubeArray);
         assert_eq!(view_ca_desc.base_layer, 0);
         assert_eq!(view_ca_desc.layer_count, 12);
@@ -3987,7 +3990,7 @@ mod uma_placed_sync_tests {
         let created_tex_count = host.tex_creates.lock().unwrap().len();
         let created_view_count = host.tex_view_creates.lock().unwrap().len();
         assert_eq!(created_tex_count, 6);
-        assert_eq!(created_view_count, 7);
+        assert_eq!(created_view_count, 6);
 
         // Dropping device destroys all inline views BEFORE destroying inline textures.
         assert_eq!(unsafe { release_com(heap) }, 0);
