@@ -521,6 +521,73 @@ fn analyze_psb_core(
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ConstInt {
+        U32(u32),
+        U64(u64),
+    }
+
+    impl ConstInt {
+        #[inline]
+        fn as_u64(self) -> u64 {
+            match self {
+                Self::U32(v) => u64::from(v),
+                Self::U64(v) => v,
+            }
+        }
+    }
+
+    let lookup_const_int = |fn_vals: &HashMap<u32, ConstInt>, id: u32| -> Option<ConstInt> {
+        if let Some(&v) = fn_vals.get(&id) {
+            return Some(v);
+        }
+        if let Some(&(ty, raw)) = const_u32_words.get(&id)
+            && int32_types.contains_key(&ty)
+        {
+            return Some(ConstInt::U32(raw));
+        }
+        if let Some(&(ty, raw)) = const_u64_words.get(&id)
+            && int64_types.contains_key(&ty)
+        {
+            return Some(ConstInt::U64(raw));
+        }
+        None
+    };
+
+    // Return `true` only when `mask_id` folds to a known integer constant that preserves
+    // significant bits of a canonical 48-bit host BDA (failing closed on unknown values,
+    // spec constants, out-of-range shifts, or narrowing masks such as `hi & 0xFF`).
+    let is_rooted_and_mask =
+        |res_ty: u32, mask_id: u32, fn_vals: &HashMap<u32, ConstInt>| -> bool {
+            let Some(val) = lookup_const_int(fn_vals, mask_id) else {
+                return false;
+            };
+            if int32_types.contains_key(&res_ty) {
+                let ConstInt::U32(m) = val else {
+                    return false;
+                };
+                // High-word BDA / V# metadata mask: preserves all 16 bits [15:0] (covering
+                // BDA bits [47:32], e.g. `0x0000_FFFF`, `~(1 << 16)`, `0xFFFF_FFFF`).
+                let preserves_hi16 = (m & 0x0000_FFFF) == 0x0000_FFFF;
+                // Low-word alignment mask: clears only a contiguous suffix within the low
+                // 12 bits (4 KiB page), e.g. `0xFFFF_FFFC`, `0xFFFF_FF00`, `0xFFFF_F000`.
+                let cleared = !m;
+                let low_page_align = cleared <= 0xFFF && (cleared & cleared.wrapping_add(1)) == 0;
+                preserves_hi16 || low_page_align
+            } else if int64_types.contains_key(&res_ty) {
+                let ConstInt::U64(m) = val else {
+                    return false;
+                };
+                // 64-bit canonical/alignment mask: preserves bits [46:12] and clears only a
+                // contiguous suffix within the low 12 bits (4 KiB page).
+                let cleared_low = (!m) & 0xFFF;
+                (m & 0x0000_7FFF_FFFF_F000) == 0x0000_7FFF_FFFF_F000
+                    && (cleared_low & cleared_low.wrapping_add(1)) == 0
+            } else {
+                false
+            }
+        };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ParamSink {
         /// DNF condition over callee parameters that must hold for the converted
         /// address to be at least `Buffer`-rooted.
@@ -822,6 +889,8 @@ fn analyze_psb_core(
         (0..funcs.len()).map(|_| HashSet::new()).collect();
     let mut fn_const_ids_by_fn: Vec<HashSet<u32>> =
         (0..funcs.len()).map(|_| HashSet::new()).collect();
+    let mut fn_const_vals_by_fn: Vec<HashMap<u32, ConstInt>> =
+        (0..funcs.len()).map(|_| HashMap::new()).collect();
     let mut summaries: Vec<FuncSummary> =
         (0..funcs.len()).map(|_| FuncSummary::default()).collect();
 
@@ -860,6 +929,7 @@ fn analyze_psb_core(
             let mut local_stores: HashMap<u32, Vec<u32>> = HashMap::new();
             let mut fn_undef_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
             let mut fn_const_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut fn_const_vals: HashMap<u32, ConstInt> = HashMap::new();
             // Map `res_id -> src_id` for 64-bit `OpShiftLeftLogical(src, 16)` instructions so
             // `OpShiftRightArithmetic(res_id, 16)` recognizes `gfx10-spv`'s exact canonical 48-bit
             // sign-extension idiom `((addr << 16) >>a 16)` while keeping standalone `<< 16` and
@@ -1124,6 +1194,149 @@ fn analyze_psb_core(
                     {
                         const_changed = true;
                     }
+                    let derived_val: Option<ConstInt> = match inst.opcode {
+                        OP_COPY_OBJECT if ops.len() == 3 && !psb_ptr_types.contains(&ops[0]) => {
+                            match lookup_const_int(&fn_const_vals, ops[2]) {
+                                Some(v @ ConstInt::U32(_)) if int32_types.contains_key(&ops[0]) => {
+                                    Some(v)
+                                }
+                                Some(v @ ConstInt::U64(_)) if int64_types.contains_key(&ops[0]) => {
+                                    Some(v)
+                                }
+                                _ => None,
+                            }
+                        }
+                        OP_U_CONVERT if ops.len() == 3 => {
+                            match lookup_const_int(&fn_const_vals, ops[2]) {
+                                Some(src) if int32_types.contains_key(&ops[0]) => {
+                                    Some(ConstInt::U32(src.as_u64() as u32))
+                                }
+                                Some(src) if int64_types.contains_key(&ops[0]) => {
+                                    Some(ConstInt::U64(src.as_u64()))
+                                }
+                                _ => None,
+                            }
+                        }
+                        OP_S_CONVERT if ops.len() == 3 => {
+                            match lookup_const_int(&fn_const_vals, ops[2]) {
+                                Some(src) if int32_types.contains_key(&ops[0]) => {
+                                    Some(ConstInt::U32(src.as_u64() as u32))
+                                }
+                                Some(ConstInt::U32(v)) if int64_types.contains_key(&ops[0]) => {
+                                    Some(ConstInt::U64((v as i32) as i64 as u64))
+                                }
+                                Some(ConstInt::U64(v)) if int64_types.contains_key(&ops[0]) => {
+                                    Some(ConstInt::U64(v))
+                                }
+                                _ => None,
+                            }
+                        }
+                        OP_BITCAST if ops.len() == 3 && !psb_ptr_types.contains(&ops[0]) => {
+                            match lookup_const_int(&fn_const_vals, ops[2]) {
+                                Some(v @ ConstInt::U32(_)) if int32_types.contains_key(&ops[0]) => {
+                                    Some(v)
+                                }
+                                Some(v @ ConstInt::U64(_)) if int64_types.contains_key(&ops[0]) => {
+                                    Some(v)
+                                }
+                                _ => None,
+                            }
+                        }
+                        OP_NOT if ops.len() == 3 => {
+                            match lookup_const_int(&fn_const_vals, ops[2]) {
+                                Some(ConstInt::U32(v)) if int32_types.contains_key(&ops[0]) => {
+                                    Some(ConstInt::U32(!v))
+                                }
+                                Some(ConstInt::U64(v)) if int64_types.contains_key(&ops[0]) => {
+                                    Some(ConstInt::U64(!v))
+                                }
+                                _ => None,
+                            }
+                        }
+                        OP_SHIFT_RIGHT_LOGICAL
+                        | OP_SHIFT_RIGHT_ARITHMETIC
+                        | OP_SHIFT_LEFT_LOGICAL
+                            if ops.len() == 4 =>
+                        {
+                            if let (Some(a), Some(b)) = (
+                                lookup_const_int(&fn_const_vals, ops[2]),
+                                lookup_const_int(&fn_const_vals, ops[3]),
+                            ) {
+                                let shift_amt = b.as_u64();
+                                match a {
+                                    ConstInt::U32(av)
+                                        if int32_types.contains_key(&ops[0]) && shift_amt < 32 =>
+                                    {
+                                        let sh = shift_amt as u32;
+                                        let v = match inst.opcode {
+                                            OP_SHIFT_LEFT_LOGICAL => av << sh,
+                                            OP_SHIFT_RIGHT_LOGICAL => av >> sh,
+                                            OP_SHIFT_RIGHT_ARITHMETIC => ((av as i32) >> sh) as u32,
+                                            _ => unreachable!(),
+                                        };
+                                        Some(ConstInt::U32(v))
+                                    }
+                                    ConstInt::U64(av)
+                                        if int64_types.contains_key(&ops[0]) && shift_amt < 64 =>
+                                    {
+                                        let sh = shift_amt as u32;
+                                        let v = match inst.opcode {
+                                            OP_SHIFT_LEFT_LOGICAL => av << sh,
+                                            OP_SHIFT_RIGHT_LOGICAL => av >> sh,
+                                            OP_SHIFT_RIGHT_ARITHMETIC => ((av as i64) >> sh) as u64,
+                                            _ => unreachable!(),
+                                        };
+                                        Some(ConstInt::U64(v))
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        OP_I_ADD | OP_I_SUB | OP_BITWISE_OR | OP_BITWISE_XOR | OP_BITWISE_AND
+                            if ops.len() == 4 =>
+                        {
+                            match (
+                                lookup_const_int(&fn_const_vals, ops[2]),
+                                lookup_const_int(&fn_const_vals, ops[3]),
+                            ) {
+                                (Some(ConstInt::U32(av)), Some(ConstInt::U32(bv)))
+                                    if int32_types.contains_key(&ops[0]) =>
+                                {
+                                    let v = match inst.opcode {
+                                        OP_I_ADD => av.wrapping_add(bv),
+                                        OP_I_SUB => av.wrapping_sub(bv),
+                                        OP_BITWISE_OR => av | bv,
+                                        OP_BITWISE_XOR => av ^ bv,
+                                        OP_BITWISE_AND => av & bv,
+                                        _ => unreachable!(),
+                                    };
+                                    Some(ConstInt::U32(v))
+                                }
+                                (Some(ConstInt::U64(av)), Some(ConstInt::U64(bv)))
+                                    if int64_types.contains_key(&ops[0]) =>
+                                {
+                                    let v = match inst.opcode {
+                                        OP_I_ADD => av.wrapping_add(bv),
+                                        OP_I_SUB => av.wrapping_sub(bv),
+                                        OP_BITWISE_OR => av | bv,
+                                        OP_BITWISE_XOR => av ^ bv,
+                                        OP_BITWISE_AND => av & bv,
+                                        _ => unreachable!(),
+                                    };
+                                    Some(ConstInt::U64(v))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(val) = derived_val
+                        && fn_const_vals.insert(ops[1], val).is_none()
+                    {
+                        const_changed = true;
+                    }
                 }
                 if !const_changed {
                     break;
@@ -1291,13 +1504,35 @@ fn analyze_psb_core(
                             let o = origin_of(&origins, ops[2]).union(origin_of(&origins, ops[3]));
                             next_val = Some((ops[1], o));
                         }
-                        OP_BITWISE_AND | OP_BITWISE_OR if ops.len() == 4 => {
+                        OP_BITWISE_OR if ops.len() == 4 => {
                             let a = ops[2];
                             let b = ops[3];
                             let o = if is_const_expr(b) {
                                 origin_of(&origins, a)
                             } else if is_const_expr(a) {
                                 origin_of(&origins, b)
+                            } else {
+                                origin_of(&origins, a).intersect(origin_of(&origins, b))
+                            };
+                            next_val = Some((ops[1], o));
+                        }
+                        OP_BITWISE_AND if ops.len() == 4 => {
+                            let a = ops[2];
+                            let b = ops[3];
+                            let o = if is_const_expr(b) && is_const_expr(a) {
+                                AddrOrigin::UNROOTED
+                            } else if is_const_expr(b) {
+                                if is_rooted_and_mask(ops[0], b, &fn_const_vals) {
+                                    origin_of(&origins, a)
+                                } else {
+                                    AddrOrigin::UNROOTED
+                                }
+                            } else if is_const_expr(a) {
+                                if is_rooted_and_mask(ops[0], a, &fn_const_vals) {
+                                    origin_of(&origins, b)
+                                } else {
+                                    AddrOrigin::UNROOTED
+                                }
                             } else {
                                 origin_of(&origins, a).intersect(origin_of(&origins, b))
                             };
@@ -1652,6 +1887,7 @@ fn analyze_psb_core(
             shl16_u64_src_by_fn[idx] = shl16_u64_src;
             fn_undef_ids_by_fn[idx] = fn_undef_ids;
             fn_const_ids_by_fn[idx] = fn_const_ids;
+            fn_const_vals_by_fn[idx] = fn_const_vals;
             let new_ret = ret_acc.unwrap_or(AddrOrigin::UNROOTED);
             if func_return_origins[idx] != new_ret {
                 func_return_origins[idx] = new_ret;
@@ -1707,6 +1943,7 @@ fn analyze_psb_core(
             let shl16_u64_src = &shl16_u64_src_by_fn[idx];
             let fn_undef_ids = &fn_undef_ids_by_fn[idx];
             let fn_const_ids = &fn_const_ids_by_fn[idx];
+            let fn_const_vals = &fn_const_vals_by_fn[idx];
             let is_zero_or_undef = |id: u32| -> bool {
                 const_zero_ids.contains(&id)
                     || undef_ids.contains(&id)
@@ -2025,13 +2262,53 @@ fn analyze_psb_core(
                             ));
                             changed |= merge_rp(&mut val_rps, ops[1], rp);
                         }
-                        OP_BITWISE_AND | OP_BITWISE_OR if ops.len() == 4 => {
+                        OP_BITWISE_OR if ops.len() == 4 => {
                             let a = ops[2];
                             let b = ops[3];
                             let rp = if is_const_expr(b) {
                                 get_rp(&val_rps, &local_var_rps, a)
                             } else if is_const_expr(a) {
                                 get_rp(&val_rps, &local_var_rps, b)
+                            } else {
+                                let ra = get_rp(&val_rps, &local_var_rps, a);
+                                let rb = get_rp(&val_rps, &local_var_rps, b);
+                                if ra.is_empty() && rb.is_empty() {
+                                    RootParamSet::EMPTY
+                                } else if ra.is_empty() || rb.is_empty() {
+                                    if poison_phase {
+                                        RootParamSet::UNKNOWN
+                                    } else {
+                                        ra.union(rb)
+                                    }
+                                } else {
+                                    ra.union(rb)
+                                }
+                            };
+                            changed |= merge_rp(&mut val_rps, ops[1], rp);
+                        }
+                        OP_BITWISE_AND if ops.len() == 4 => {
+                            let a = ops[2];
+                            let b = ops[3];
+                            let rp = if is_const_expr(b) && is_const_expr(a) {
+                                RootParamSet::EMPTY
+                            } else if is_const_expr(b) {
+                                let src = get_rp(&val_rps, &local_var_rps, a);
+                                if is_rooted_and_mask(ops[0], b, fn_const_vals) {
+                                    src
+                                } else if src.is_empty() {
+                                    RootParamSet::EMPTY
+                                } else {
+                                    RootParamSet::UNKNOWN
+                                }
+                            } else if is_const_expr(a) {
+                                let src = get_rp(&val_rps, &local_var_rps, b);
+                                if is_rooted_and_mask(ops[0], a, fn_const_vals) {
+                                    src
+                                } else if src.is_empty() {
+                                    RootParamSet::EMPTY
+                                } else {
+                                    RootParamSet::UNKNOWN
+                                }
                             } else {
                                 let ra = get_rp(&val_rps, &local_var_rps, a);
                                 let rb = get_rp(&val_rps, &local_var_rps, b);

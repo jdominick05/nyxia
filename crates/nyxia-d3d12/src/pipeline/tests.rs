@@ -4321,7 +4321,9 @@ fn derived_constant_masks_preserve_provenance_while_non_constants_intersect() {
                 insts.push(spv_inst(199, &[2, 42, 33, 41])); // hi & mask
                 42
             }
-            // Derived constant chain using CopyObject/UConvert/Bitcast/IAdd/ISub/Xor/ShiftRight
+            // Derived constant chain using CopyObject/Bitcast/IAdd/ISub/Xor/ShiftRight/Not
+            // producing `derived = 3`, then building the non-truncating high-word mask
+            // `~(3 << 16) = 0xFFFC_FFFF` -> SAFE
             "derived_chain" => {
                 insts.push(spv_inst(83, &[2, 40, 12])); // CopyObject(16)
                 insts.push(spv_inst(128, &[2, 41, 40, 11])); // 16 + 1
@@ -4329,8 +4331,34 @@ fn derived_constant_masks_preserve_provenance_while_non_constants_intersect() {
                 insts.push(spv_inst(198, &[2, 43, 42, 13])); // xor 31
                 insts.push(spv_inst(194, &[2, 44, 43, 11])); // >> 1 (logical)
                 insts.push(spv_inst(195, &[2, 45, 44, 11])); // >> 1 (arith)
-                insts.push(spv_inst(124, &[2, 46, 45])); // Bitcast u32 -> u32
-                insts.push(spv_inst(199, &[2, 47, 33, 46])); // hi & mask
+                insts.push(spv_inst(124, &[2, 46, 45])); // Bitcast u32 -> u32 (3)
+                insts.push(spv_inst(196, &[2, 47, 46, 12])); // 3 << 16
+                insts.push(spv_inst(200, &[2, 48, 47])); // ~(3 << 16) = 0xFFFC_FFFF
+                insts.push(spv_inst(199, &[2, 49, 33, 48])); // hi & mask
+                49
+            }
+            // Same derived constant chain used directly as `hi & 3` -> UNROOTED
+            "derived_chain_narrow" => {
+                insts.push(spv_inst(83, &[2, 40, 12])); // CopyObject(16)
+                insts.push(spv_inst(128, &[2, 41, 40, 11])); // 16 + 1
+                insts.push(spv_inst(130, &[2, 42, 41, 11])); // - 1
+                insts.push(spv_inst(198, &[2, 43, 42, 13])); // xor 31
+                insts.push(spv_inst(194, &[2, 44, 43, 11])); // >> 1 (logical)
+                insts.push(spv_inst(195, &[2, 45, 44, 11])); // >> 1 (arith)
+                insts.push(spv_inst(124, &[2, 46, 45])); // Bitcast u32 -> u32 (3)
+                insts.push(spv_inst(199, &[2, 47, 33, 46])); // hi & 3 (narrowing!)
+                47
+            }
+            // `hi | derived` (OP_BITWISE_OR still preserves provenance for any derived const) -> SAFE
+            "or_derived_chain" => {
+                insts.push(spv_inst(83, &[2, 40, 12])); // CopyObject(16)
+                insts.push(spv_inst(128, &[2, 41, 40, 11])); // 16 + 1
+                insts.push(spv_inst(130, &[2, 42, 41, 11])); // - 1
+                insts.push(spv_inst(198, &[2, 43, 42, 13])); // xor 31
+                insts.push(spv_inst(194, &[2, 44, 43, 11])); // >> 1 (logical)
+                insts.push(spv_inst(195, &[2, 45, 44, 11])); // >> 1 (arith)
+                insts.push(spv_inst(124, &[2, 46, 45])); // Bitcast u32 -> u32 (3)
+                insts.push(spv_inst(197, &[2, 47, 33, 46])); // hi | 3
                 47
             }
             // `hi | (1 << non_const)` -> UNROOTED
@@ -4362,8 +4390,318 @@ fn derived_constant_masks_preserve_provenance_while_non_constants_intersect() {
     assert!(!parse_compute_spirv_meta(&build_mask_shader("or_shift_and")).uses_unrooted_bda);
     assert!(!parse_compute_spirv_meta(&build_mask_shader("and_not_shift")).uses_unrooted_bda);
     assert!(!parse_compute_spirv_meta(&build_mask_shader("derived_chain")).uses_unrooted_bda);
+    assert!(parse_compute_spirv_meta(&build_mask_shader("derived_chain_narrow")).uses_unrooted_bda);
+    assert!(!parse_compute_spirv_meta(&build_mask_shader("or_derived_chain")).uses_unrooted_bda);
     assert!(parse_compute_spirv_meta(&build_mask_shader("or_non_const")).uses_unrooted_bda);
     assert!(parse_compute_spirv_meta(&build_mask_shader("and_not_non_const")).uses_unrooted_bda);
+}
+
+#[test]
+fn narrowing_bitwise_and_masks_fail_closed_in_psb_analysis() {
+    // 1-hop TableRooted descriptor load with 32-bit lo/hi masks and optional low OR offset.
+    let build_table_1hop = |hi_mask: u32, lo_mask: u32, lo_or: Option<u32>, reverse: bool| {
+        let mut insts = vec![
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),    // u32
+            spv_inst(21, &[3, 64, 0]),    // u64
+            spv_inst(23, &[4, 2, 2]),     // uvec2 (TableRooted)
+            spv_inst(23, &[5, 2, 4]),     // uvec4 (descriptor)
+            spv_inst(30, &[6, 4]),        // struct { uvec2 table }
+            spv_inst(32, &[7, 9, 6]),     // ptr PushConstant struct
+            spv_inst(32, &[8, 9, 4]),     // ptr PushConstant uvec2
+            spv_inst(32, &[9, 5349, 5]),  // ptr PSB uvec4
+            spv_inst(32, &[10, 5349, 2]), // ptr PSB u32
+            spv_inst(43, &[2, 11, 0]),    // 0u32
+            spv_inst(43, &[2, 12, 32]),   // 32u32
+            spv_inst(43, &[2, 13, hi_mask]),
+            spv_inst(43, &[2, 14, lo_mask]),
+        ];
+        if let Some(off) = lo_or {
+            insts.push(spv_inst(43, &[2, 15, off]));
+        }
+        insts.extend([
+            spv_inst(59, &[7, 20, 9]),
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[8, 30, 20, 11]), // &pc.table
+            spv_inst(61, &[4, 31, 30]),     // table uvec2
+            spv_inst(81, &[2, 32, 31, 0]),
+            spv_inst(81, &[2, 33, 31, 1]),
+            spv_inst(113, &[3, 34, 32]),
+            spv_inst(113, &[3, 35, 33]),
+            spv_inst(196, &[3, 36, 35, 12]),
+            spv_inst(197, &[3, 37, 36, 34]),
+            spv_inst(120, &[9, 38, 37]),       // TableRooted ptr uvec4
+            spv_inst(61, &[5, 39, 38, 2, 16]), // 1-hop load -> BufferRooted uvec4
+            spv_inst(81, &[2, 40, 39, 0]),     // lo (BufferRooted)
+            spv_inst(81, &[2, 41, 39, 1]),     // hi (BufferRooted)
+        ]);
+        if reverse {
+            insts.push(spv_inst(199, &[2, 42, 14, 40])); // lo_mask & lo
+            insts.push(spv_inst(199, &[2, 43, 13, 41])); // hi_mask & hi
+        } else {
+            insts.push(spv_inst(199, &[2, 42, 40, 14])); // lo & lo_mask
+            insts.push(spv_inst(199, &[2, 43, 41, 13])); // hi & hi_mask
+        }
+        let lo_final = if lo_or.is_some() {
+            insts.push(spv_inst(197, &[2, 44, 42, 15]));
+            44
+        } else {
+            42
+        };
+        insts.extend([
+            spv_inst(113, &[3, 50, lo_final]),
+            spv_inst(113, &[3, 51, 43]),
+            spv_inst(196, &[3, 52, 51, 12]),
+            spv_inst(197, &[3, 53, 52, 50]),
+            spv_inst(120, &[10, 54, 53]),
+            spv_inst(61, &[2, 55, 54, 2, 4]),
+            spv_inst(56, &[]),
+        ]);
+        spv_module(&insts)
+    };
+
+    // 1-hop TableRooted 40-bit RTAS unpack vs sibling V# unpack.
+    assert!(
+        parse_compute_spirv_meta(&build_table_1hop(0xFF, 0xFFFF_FF00, Some(0x30), false))
+            .uses_unrooted_bda,
+        "40-bit RTAS unpack (hi & 0xFF, (lo & 0xFFFF_FF00) | 0x30) must be unrooted"
+    );
+    assert!(
+        !parse_compute_spirv_meta(&build_table_1hop(0xFFFF, 0xFFFF_FFFC, None, false))
+            .uses_unrooted_bda,
+        "sibling 1-hop V# unpack (hi & 0xFFFF, lo & 0xFFFF_FFFC) must stay rooted"
+    );
+
+    // 32-bit mask matrix (high word).
+    for safe_hi in [0x0000_FFFFu32, !(1u32 << 16), 0xFFFF_FFFF] {
+        assert!(
+            !parse_compute_spirv_meta(&build_table_1hop(safe_hi, 0xFFFF_FFFF, None, false))
+                .uses_unrooted_bda,
+            "32-bit high mask {safe_hi:#010x} must stay rooted"
+        );
+    }
+    for bad_hi in [0x0000_00FFu32, 0x0000_7FFF, 0x0000_0003, 0xFFFF_F0FF, 0x0] {
+        assert!(
+            parse_compute_spirv_meta(&build_table_1hop(bad_hi, 0xFFFF_FFFF, None, false))
+                .uses_unrooted_bda,
+            "32-bit narrowing high mask {bad_hi:#010x} must be unrooted"
+        );
+    }
+    assert!(
+        parse_compute_spirv_meta(&build_table_1hop(0x0000_00FF, 0xFFFF_FFFF, None, true))
+            .uses_unrooted_bda,
+        "reversed narrowing mask (0xFF & hi) must be unrooted"
+    );
+
+    // 32-bit mask matrix (low word alignment).
+    for safe_lo in [
+        0xFFFF_FFFFu32,
+        0xFFFF_FFFC,
+        0xFFFF_FFF0,
+        0xFFFF_FFC0,
+        0xFFFF_FF00,
+        0xFFFF_F000,
+    ] {
+        assert!(
+            !parse_compute_spirv_meta(&build_table_1hop(0xFFFF, safe_lo, None, false))
+                .uses_unrooted_bda,
+            "32-bit low alignment mask {safe_lo:#010x} must stay rooted"
+        );
+    }
+    assert!(
+        !parse_compute_spirv_meta(&build_table_1hop(0xFFFF, 0xFFFF_FFFC, None, true))
+            .uses_unrooted_bda,
+        "reversed safe mask (0xFFFF_FFFC & lo) must stay rooted"
+    );
+    for bad_lo in [0xFFFF_F0FFu32, 0x0000_00FF, 0x0000_0003, 0x0, 0xFFFF_E000] {
+        assert!(
+            parse_compute_spirv_meta(&build_table_1hop(0xFFFF, bad_lo, None, false))
+                .uses_unrooted_bda,
+            "32-bit invalid low mask {bad_lo:#010x} must be unrooted"
+        );
+    }
+
+    // 64-bit mask matrix + derived SConvert/UConvert/out-of-range shift/SpecConstant cases.
+    let build_u64_mask = |mode: &str, mask64: u64| {
+        let mut insts = vec![
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),   // u32
+            spv_inst(21, &[3, 64, 0]),   // u64
+            spv_inst(23, &[4, 2, 4]),    // uvec4
+            spv_inst(30, &[5, 4]),       // struct { uvec4 root }
+            spv_inst(32, &[6, 9, 5]),    // ptr PushConstant struct
+            spv_inst(32, &[7, 9, 4]),    // ptr PushConstant uvec4
+            spv_inst(32, &[8, 5349, 2]), // ptr PSB u32
+            spv_inst(43, &[2, 10, 0]),   // 0u32
+            spv_inst(43, &[2, 11, 1]),   // 1u32
+            spv_inst(43, &[2, 12, 32]),  // 32u32
+            spv_inst(43, &[3, 13, mask64 as u32, (mask64 >> 32) as u32]),
+            spv_inst(43, &[2, 14, 0xFFFF_FF00]),
+            spv_inst(43, &[2, 15, 0x7FFF_FF00]),
+            spv_inst(50, &[2, 16, 0x0000_FFFF]), // OpSpecConstant (value unknown at analysis)
+            spv_inst(59, &[6, 20, 9]),
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[7, 30, 20, 10]),
+            spv_inst(61, &[4, 31, 30]),
+            spv_inst(81, &[2, 32, 31, 0]), // lo
+            spv_inst(81, &[2, 33, 31, 1]), // hi
+            spv_inst(113, &[3, 34, 32]),
+            spv_inst(113, &[3, 35, 33]),
+            spv_inst(196, &[3, 36, 35, 12]),
+            spv_inst(197, &[3, 37, 36, 34]), // addr64 (BufferRooted)
+        ];
+        let masked_id = match mode {
+            "u64_const" => {
+                insts.push(spv_inst(199, &[3, 40, 37, 13]));
+                40
+            }
+            "sconvert_neg" => {
+                // SConvert(0xFFFF_FF00u32 -> u64) = 0xFFFF_FFFF_FFFF_FF00 (safe)
+                insts.push(spv_inst(114, &[3, 40, 14]));
+                insts.push(spv_inst(199, &[3, 41, 37, 40]));
+                41
+            }
+            "sconvert_pos" => {
+                // SConvert(0x7FFF_FF00u32 -> u64) = 0x0000_0000_7FFF_FF00 (narrowing)
+                insts.push(spv_inst(114, &[3, 40, 15]));
+                insts.push(spv_inst(199, &[3, 41, 37, 40]));
+                41
+            }
+            "uconvert" => {
+                // UConvert(0xFFFF_FF00u32 -> u64) = 0x0000_0000_FFFF_FF00 (narrowing)
+                insts.push(spv_inst(113, &[3, 40, 14]));
+                insts.push(spv_inst(199, &[3, 41, 37, 40]));
+                41
+            }
+            "oor_shift" => {
+                // ~(1u32 << 32): out-of-range shift must omit value and fail closed.
+                insts.push(spv_inst(196, &[2, 40, 11, 12]));
+                insts.push(spv_inst(200, &[2, 41, 40]));
+                insts.push(spv_inst(199, &[2, 42, 33, 41]));
+                insts.push(spv_inst(113, &[3, 43, 42]));
+                insts.push(spv_inst(196, &[3, 44, 43, 12]));
+                insts.push(spv_inst(197, &[3, 45, 44, 34]));
+                45
+            }
+            "spec_const" => {
+                insts.push(spv_inst(199, &[2, 40, 33, 16]));
+                insts.push(spv_inst(113, &[3, 41, 40]));
+                insts.push(spv_inst(196, &[3, 42, 41, 12]));
+                insts.push(spv_inst(197, &[3, 43, 42, 34]));
+                43
+            }
+            _ => unreachable!(),
+        };
+        insts.extend([
+            spv_inst(120, &[8, 50, masked_id]),
+            spv_inst(61, &[2, 51, 50, 2, 4]),
+            spv_inst(56, &[]),
+        ]);
+        spv_module(&insts)
+    };
+
+    for safe64 in [
+        0x0000_7FFF_FFFF_FFFFu64,
+        0x0000_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFC,
+        0xFFFF_FFFF_FFFF_FF00,
+    ] {
+        assert!(
+            !parse_compute_spirv_meta(&build_u64_mask("u64_const", safe64)).uses_unrooted_bda,
+            "64-bit mask {safe64:#018x} must stay rooted"
+        );
+    }
+    for bad64 in [
+        0x0000_00FF_FFFF_FF00u64,
+        0x0000_0000_0000_007C,
+        0x0,
+        0x0000_7FFF_FFFF_F0FF,
+    ] {
+        assert!(
+            parse_compute_spirv_meta(&build_u64_mask("u64_const", bad64)).uses_unrooted_bda,
+            "64-bit narrowing mask {bad64:#018x} must be unrooted"
+        );
+    }
+    assert!(
+        !parse_compute_spirv_meta(&build_u64_mask("sconvert_neg", 0)).uses_unrooted_bda,
+        "SConvert(0xFFFF_FF00u32 -> u64) sign-extends to safe alignment mask"
+    );
+    assert!(
+        parse_compute_spirv_meta(&build_u64_mask("sconvert_pos", 0)).uses_unrooted_bda,
+        "SConvert(0x7FFF_FF00u32 -> u64) drops high bits and must be unrooted"
+    );
+    assert!(
+        parse_compute_spirv_meta(&build_u64_mask("uconvert", 0)).uses_unrooted_bda,
+        "UConvert(0xFFFF_FF00u32 -> u64) zero-extends and drops high bits"
+    );
+    assert!(
+        parse_compute_spirv_meta(&build_u64_mask("oor_shift", 0)).uses_unrooted_bda,
+        "out-of-range 32-bit shift derived mask must fail closed"
+    );
+    assert!(
+        parse_compute_spirv_meta(&build_u64_mask("spec_const", 0)).uses_unrooted_bda,
+        "OpSpecConstant mask has unknown value and must fail closed"
+    );
+}
+
+#[test]
+fn narrowing_bitwise_and_on_root_desc_store_marks_mutating_unknown_root() {
+    let params = [RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let build_store_shader = |hi_mask: u32, lo_mask: u32| {
+        let insts = vec![
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),   // u32
+            spv_inst(23, &[3, 2, 4]),    // uvec4 (root UAV)
+            spv_inst(23, &[4, 2, 2]),    // uvec2 (PSB bitcast src)
+            spv_inst(30, &[5, 3]),       // struct { uvec4 uav }
+            spv_inst(32, &[6, 9, 5]),    // ptr PushConstant struct
+            spv_inst(32, &[7, 9, 3]),    // ptr PushConstant uvec4
+            spv_inst(32, &[8, 5349, 2]), // ptr PSB u32
+            spv_inst(43, &[2, 10, 0]),   // 0u32
+            spv_inst(43, &[2, 11, 1]),   // 1u32
+            spv_inst(43, &[2, 12, hi_mask]),
+            spv_inst(43, &[2, 13, lo_mask]),
+            spv_inst(59, &[6, 20, 9]),
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[7, 30, 20, 10]),
+            spv_inst(61, &[3, 31, 30]),
+            spv_inst(81, &[2, 32, 31, 0]),   // lo (root param 0)
+            spv_inst(81, &[2, 33, 31, 1]),   // hi (root param 0)
+            spv_inst(199, &[2, 34, 32, 13]), // lo & lo_mask
+            spv_inst(199, &[2, 35, 33, 12]), // hi & hi_mask
+            spv_inst(80, &[4, 36, 34, 35]),
+            spv_inst(124, &[8, 37, 36]), // OpBitcast uvec2 -> PSB ptr u32
+            spv_inst(62, &[37, 11, 2, 4]), // OpStore
+            spv_inst(56, &[]),
+        ];
+        spv_module(&insts)
+    };
+
+    let safe = parse_compute_spirv_meta_with_roots(
+        &build_store_shader(0xFFFF, 0xFFFF_FFFC),
+        Some(&params),
+    );
+    assert!(!safe.uses_unrooted_bda, "{safe:?}");
+    assert!(!safe.mutating_unknown_root, "{safe:?}");
+    assert_eq!(safe.mutating_root_param_mask, 1u64 << 0, "{safe:?}");
+
+    let narrow_hi =
+        parse_compute_spirv_meta_with_roots(&build_store_shader(0xFF, 0xFFFF_FFFF), Some(&params));
+    assert!(narrow_hi.uses_unrooted_bda, "{narrow_hi:?}");
+    assert!(narrow_hi.mutating_unknown_root, "{narrow_hi:?}");
+
+    let narrow_lo = parse_compute_spirv_meta_with_roots(
+        &build_store_shader(0xFFFF, 0xFFFF_F0FF),
+        Some(&params),
+    );
+    assert!(narrow_lo.uses_unrooted_bda, "{narrow_lo:?}");
+    assert!(narrow_lo.mutating_unknown_root, "{narrow_lo:?}");
 }
 
 fn deferred_test_template(

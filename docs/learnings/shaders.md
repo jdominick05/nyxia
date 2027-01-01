@@ -38,6 +38,7 @@ Verified against `main` (`crates/nyxia-d3d12`). For pinned `gfx10-spv` IR/root/p
 - **Two root-layout producers in `nobc_fssm.rs`.** Changes to root-table layouts must audit both `root_block_from_nyrs` and the legacy `user_data` branch of `build_root_layout_and_bindings` (which derives table `range` from `root_dword_offset / 2`).
 - **Raw barycentrics fail before `with_raw_barycentrics`.** `derive_stage_inputs` maps barycentric VGPRs only from `v_interp_p1/p2` sources, so a raw `v0`/`v1` read without `v_interp_*` fails as unmapped before `ParamWidths::default().with_raw_barycentrics(true)` applies.
 - **FSSM diagnostic dedupers are process-global statics.** Emission/cap tests must spawn the env-gated child runner and count its stderr rather than asserting in-process.
+- **Narrowing `OpBitwiseAnd` masks fail closed in `psb_analysis.rs`.** Both provenance (`origins`) and mutating root-param (`val_rps`) passes only preserve rootedness across `OpBitwiseAnd` when the mask folds to a known integer constant preserving all 16 low bits of a 32-bit high word (e.g. `0xFFFF`, `~(1 << 16)`), clearing only a contiguous suffix within the low 12 bits (4 KiB page alignment), or preserving bits `[46:12]` with contiguous low-12-bit alignment for 64-bit masks; unknown/spec constants, out-of-range shifts, and 40-bit RTAS masks (`hi & 0xFF`) fail closed so `fssm_va_rewrite` clones shared helpers for VA translation.
 
 ## `ShaderCache` vs `ID3D12ShaderCacheSession`
 
