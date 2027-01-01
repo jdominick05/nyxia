@@ -28,7 +28,8 @@ pub(super) use resolve::{
     DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
 };
 pub(super) use resolve::{
-    ResolvedUavSubresource, depth_stencil_plane_srv_format, resolve_descriptor_destination,
+    ResolvedUavSubresource, acquire_inline_texture_view, acquire_resource_child_view,
+    depth_stencil_plane_srv_format, resolve_descriptor_destination,
     resolve_dual_uav_storage_format, resolve_non_dual_depth_srv_format,
     resolve_or_auto_import_xbox_host_address, resolve_uav_texture_subresource,
     resolve_uav_texture_view_dimension, srv_aspect_for_format,

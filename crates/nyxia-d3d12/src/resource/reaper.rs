@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use gantry_host_api::resource::{Format, TextureAspect, TextureViewDesc, TextureViewDimension};
 use gantry_host_api::{BufferId, HostGpu, TextureId, TextureViewId};
 
 use super::{
@@ -95,11 +96,67 @@ pub(crate) fn fail_closed_retired_texture(mut entry: RetiredTexture) {
     }
 }
 
+/// Canonical per-texture key for deduplicating identical host `TextureViewId` creations.
+///
+/// Captures every field of [`TextureViewDesc`] except `texture` (which is the outer map key),
+/// plus `is_uav` so SRV (`Descriptor::Texture`) and UAV/storage (`Descriptor::StorageTexture`)
+/// views never alias. Keeping SRV and UAV views separate guarantees `#1371`
+/// `rebind_texture_view_and_retire` never retires a view still held by a storage descriptor slot
+/// and preserves exact `frame_inspect` view kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TextureViewCacheKey {
+    pub(crate) dimension: TextureViewDimension,
+    pub(crate) format: Format,
+    pub(crate) aspect: TextureAspect,
+    pub(crate) base_mip: u32,
+    pub(crate) mip_count: u32,
+    pub(crate) base_layer: u32,
+    pub(crate) layer_count: u32,
+    pub(crate) is_uav: bool,
+}
+
+impl TextureViewCacheKey {
+    /// Build a canonical view cache key from the resolved host [`TextureViewDesc`].
+    #[must_use]
+    pub(crate) const fn from_desc(desc: &TextureViewDesc, is_uav: bool) -> Self {
+        Self {
+            dimension: desc.dimension,
+            format: desc.format,
+            aspect: desc.aspect,
+            base_mip: desc.base_mip,
+            mip_count: desc.mip_count,
+            base_layer: desc.base_layer,
+            layer_count: desc.layer_count,
+            is_uav,
+        }
+    }
+}
+
+/// Result of attempting to register a newly created resource child view under a canonical key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildViewRegistration {
+    /// Stored in the reaper (either under `key` for live textures or in `views` only if already
+    /// retired awaiting scrub/destruction). Caller MUST NOT destroy it on descriptor-write failure.
+    Inserted(TextureViewId),
+    /// Another thread won the race for `(texture_id, key)`. The caller's newly created view was
+    /// NEVER stored or published and MUST be destroyed immediately outside locks.
+    Existing(TextureViewId),
+    /// Reaper is closed, detached, or quiesce-failed; the view was NOT stored. Caller should
+    /// destroy it if descriptor publication fails.
+    Untracked(TextureViewId),
+}
+
+#[derive(Default)]
+struct TextureChildViews {
+    views: Vec<TextureViewId>,
+    by_key: HashMap<TextureViewCacheKey, TextureViewId>,
+}
+
 struct DeferredTextureReaperInner {
     retired: Vec<RetiredTexture>,
     retired_bytes: u64,
     seen: HashSet<TextureId>,
-    child_views: HashMap<TextureId, Vec<TextureViewId>>,
+    child_views: HashMap<TextureId, TextureChildViews>,
     max_retired_bytes: u64,
     max_retired_count: usize,
     closed: bool,
@@ -120,12 +177,12 @@ impl DeferredTextureReaperInner {
     ) -> HashSet<TextureViewId> {
         let mut dead_views = HashSet::new();
         for entry in entries {
-            if let Some(views) = self.child_views.remove(&entry.id) {
-                dead_views.extend(views);
+            if let Some(child) = self.child_views.remove(&entry.id) {
+                dead_views.extend(child.views);
             }
             for companion_id in entry.companion_textures.into_iter().flatten() {
-                if let Some(views) = self.child_views.remove(&companion_id) {
-                    dead_views.extend(views);
+                if let Some(child) = self.child_views.remove(&companion_id) {
+                    dead_views.extend(child.views);
                 }
             }
         }
@@ -289,7 +346,11 @@ impl DeferredTextureReaper {
     /// Live shader views registered over this device's resource textures (memory ledger).
     pub(crate) fn child_view_count(&self) -> u64 {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.child_views.values().map(|v| v.len() as u64).sum()
+        inner
+            .child_views
+            .values()
+            .map(|c| c.views.len() as u64)
+            .sum()
     }
 
     /// Non-blocking `(pending_count, pending_bytes, child_view_count)` snapshot for live
@@ -301,12 +362,40 @@ impl DeferredTextureReaper {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        let child_views = inner.child_views.values().map(|v| v.len() as u64).sum();
+        let child_views = inner
+            .child_views
+            .values()
+            .map(|c| c.views.len() as u64)
+            .sum();
         Some((inner.retired.len() as u64, inner.retired_bytes, child_views))
+    }
+
+    /// Look up an existing live child [`TextureViewId`] registered for `(texture_id, key)`.
+    ///
+    /// Returns `None` when the reaper is inactive/detached or when `texture_id` has already been
+    /// retired into the pending destruction queue.
+    pub(crate) fn find_child_view(
+        &self,
+        texture_id: TextureId,
+        key: &TextureViewCacheKey,
+    ) -> Option<TextureViewId> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.closed
+            || inner.detached
+            || inner.quiesce_failed
+            || inner.seen.contains(&texture_id)
+        {
+            return None;
+        }
+        inner
+            .child_views
+            .get(&texture_id)
+            .and_then(|child| child.by_key.get(key).copied())
     }
 
     /// Record a shader-visible SRV/UAV child [`TextureViewId`] created over `texture_id` so
     /// live reclamation can scrub it from live descriptor heaps before destroying `texture_id`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn register_child_view(&self, texture_id: TextureId, view_id: TextureViewId) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.closed || inner.detached || inner.quiesce_failed {
@@ -316,7 +405,39 @@ impl DeferredTextureReaper {
             .child_views
             .entry(texture_id)
             .or_default()
+            .views
             .push(view_id);
+    }
+
+    /// Register `view_id` as the canonical child view for `(texture_id, key)` on a live texture.
+    ///
+    /// If a concurrent thread already inserted a view for `(texture_id, key)`, returns
+    /// [`ChildViewRegistration::Existing`] with the winning view so the caller can immediately
+    /// destroy its never-published loser outside locks.
+    pub(crate) fn register_or_get_child_view(
+        &self,
+        texture_id: TextureId,
+        key: TextureViewCacheKey,
+        view_id: TextureViewId,
+    ) -> ChildViewRegistration {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.closed || inner.detached || inner.quiesce_failed {
+            return ChildViewRegistration::Untracked(view_id);
+        }
+        let is_retired = inner.seen.contains(&texture_id);
+        let child = inner.child_views.entry(texture_id).or_default();
+        if is_retired {
+            // Texture is already queued for destruction: track the view for scrubbing without
+            // caching it for future reuse.
+            child.views.push(view_id);
+            return ChildViewRegistration::Inserted(view_id);
+        }
+        if let Some(&winner) = child.by_key.get(&key) {
+            return ChildViewRegistration::Existing(winner);
+        }
+        child.views.push(view_id);
+        child.by_key.insert(key, view_id);
+        ChildViewRegistration::Inserted(view_id)
     }
 
     /// The texture a tracked child view was created over. A linear search, for diagnostics.
@@ -325,7 +446,7 @@ impl DeferredTextureReaper {
         inner
             .child_views
             .iter()
-            .find(|(_, views)| views.contains(&view_id))
+            .find(|(_, child)| child.views.contains(&view_id))
             .map(|(&texture_id, _)| texture_id)
     }
 
@@ -1296,5 +1417,173 @@ mod tests {
         assert_eq!(reaper.try_ledger_counts(), Some((0, 0, 0)));
         let _held = reaper.inner.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(reaper.try_ledger_counts(), None);
+    }
+
+    #[test]
+    fn find_and_register_or_get_child_view_dedups_distinguishes_keys_and_clears_on_retire() {
+        use gantry_host_api::resource::{TextureAspect, TextureViewDimension};
+
+        let host = Arc::new(MockHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let tex_desc = TextureDesc::texture_2d(
+            8,
+            8,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                unordered_access: true,
+                ..TextureUsage::NONE
+            },
+        )
+        .with_mips(3)
+        .with_layers(2);
+        let tex = host.create_texture(&tex_desc).unwrap();
+        let companion = host.create_texture(&tex_desc).unwrap();
+
+        let base_desc = TextureViewDesc {
+            texture: tex,
+            dimension: TextureViewDimension::D2,
+            format: Format::R8G8B8A8Unorm,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        };
+        let key_srv = TextureViewCacheKey::from_desc(&base_desc, false);
+        let key_uav = TextureViewCacheKey::from_desc(&base_desc, true);
+        let key_mip1 = TextureViewCacheKey::from_desc(
+            &TextureViewDesc {
+                base_mip: 1,
+                ..base_desc
+            },
+            false,
+        );
+        let key_mip_count2 = TextureViewCacheKey::from_desc(
+            &TextureViewDesc {
+                mip_count: 2,
+                ..base_desc
+            },
+            false,
+        );
+        let key_layer1 = TextureViewCacheKey::from_desc(
+            &TextureViewDesc {
+                base_layer: 1,
+                ..base_desc
+            },
+            false,
+        );
+        let key_layer_array = TextureViewCacheKey::from_desc(
+            &TextureViewDesc {
+                dimension: TextureViewDimension::D2Array,
+                layer_count: 2,
+                ..base_desc
+            },
+            false,
+        );
+        let key_fmt = TextureViewCacheKey::from_desc(
+            &TextureViewDesc {
+                format: Format::B8G8R8A8Unorm,
+                ..base_desc
+            },
+            false,
+        );
+        let key_aspect = TextureViewCacheKey::from_desc(
+            &TextureViewDesc {
+                aspect: TextureAspect::Depth,
+                ..base_desc
+            },
+            false,
+        );
+
+        let v1 = host.create_texture_view(&base_desc).unwrap();
+        let v_dup = host.create_texture_view(&base_desc).unwrap();
+        let v_uav = host.create_texture_view(&base_desc).unwrap();
+        let v_mip1 = host.create_texture_view(&base_desc).unwrap();
+        let v_companion = host
+            .create_texture_view(&TextureViewDesc {
+                texture: companion,
+                ..base_desc
+            })
+            .unwrap();
+
+        let reaper = DeferredTextureReaper::new();
+        reaper.set_live_reclaim_watermarks(0, 0);
+        assert_eq!(reaper.find_child_view(tex, &key_srv), None);
+        assert_eq!(
+            reaper.register_or_get_child_view(tex, key_srv, v1),
+            ChildViewRegistration::Inserted(v1)
+        );
+        assert_eq!(reaper.find_child_view(tex, &key_srv), Some(v1));
+        assert_eq!(
+            reaper.register_or_get_child_view(tex, key_srv, v_dup),
+            ChildViewRegistration::Existing(v1)
+        );
+        assert_eq!(reaper.child_view_count(), 1);
+
+        // Distinct key fields must never alias `key_srv`.
+        for other_key in [
+            key_uav,
+            key_mip1,
+            key_mip_count2,
+            key_layer1,
+            key_layer_array,
+            key_fmt,
+            key_aspect,
+        ] {
+            assert_eq!(reaper.find_child_view(tex, &other_key), None);
+        }
+        assert_eq!(
+            reaper.register_or_get_child_view(tex, key_uav, v_uav),
+            ChildViewRegistration::Inserted(v_uav)
+        );
+        assert_eq!(
+            reaper.register_or_get_child_view(tex, key_mip1, v_mip1),
+            ChildViewRegistration::Inserted(v_mip1)
+        );
+        assert_eq!(
+            reaper.register_or_get_child_view(companion, key_srv, v_companion),
+            ChildViewRegistration::Inserted(v_companion)
+        );
+        assert_eq!(reaper.child_view_count(), 4);
+
+        // Retire `tex` (keeping it queued while open): lookup must immediately return None and
+        // late registration must track in `views` only (never repopulate `by_key`).
+        reaper.retire_or_drain_on_resource_drop(
+            &*host_dyn,
+            RetiredTexture {
+                id: tex,
+                estimated_bytes: 64,
+                companion_textures: [Some(companion), None],
+                staging_buffer: None,
+                xbox_texture_backing: None,
+                guest_allocation: None,
+                tickets: Vec::new(),
+                retire_epoch: 0,
+            },
+        );
+        assert_eq!(reaper.find_child_view(tex, &key_srv), None);
+        let v_late = host.create_texture_view(&base_desc).unwrap();
+        assert_eq!(
+            reaper.register_or_get_child_view(tex, key_srv, v_late),
+            ChildViewRegistration::Inserted(v_late)
+        );
+        assert_eq!(reaper.find_child_view(tex, &key_srv), None);
+        assert_eq!(reaper.child_view_count(), 5);
+
+        // Draining removes primary + companion entries and keys completely.
+        assert_eq!(reaper.drain_live(&*host_dyn), 1);
+        assert_eq!(reaper.child_view_count(), 0);
+        assert_eq!(reaper.find_child_view(tex, &key_srv), None);
+        assert_eq!(reaper.find_child_view(companion, &key_srv), None);
+
+        // Detached reaper never caches or reports tracked views.
+        let detached = DeferredTextureReaper::new_detached();
+        assert_eq!(detached.find_child_view(tex, &key_srv), None);
+        assert_eq!(
+            detached.register_or_get_child_view(tex, key_srv, v1),
+            ChildViewRegistration::Untracked(v1)
+        );
+        assert_eq!(detached.child_view_count(), 0);
     }
 }

@@ -2671,7 +2671,8 @@ fn view_handlers_validate_heap_type_bounds_and_host_failure() {
     host.set_fail_write(None);
     let created_views = host.view_create_calls().len();
     assert_eq!(created_views, viewed_before + 1);
-    assert_eq!(host.view_destroy_calls().len(), 1);
+    // Registered child views stay live for reuse after a single-slot write failure.
+    assert_eq!(host.view_destroy_calls().len(), 0);
     // Buffer SRV/UAV write paths still work.
     let before_srv = host.write_calls().len();
     unsafe {
@@ -2713,8 +2714,10 @@ fn view_handlers_validate_heap_type_bounds_and_host_failure() {
             .count(),
         1
     );
+    // All RTV/DSV views were destroyed explicitly via `destroy_texture_view`; the single cached
+    // SRV child view is invalidated when `DeferredTextureReaper` destroys `rt_tex`.
     assert_eq!(
-        host.view_destroy_calls().len(),
+        host.view_destroy_calls().len() + 1,
         host.view_create_calls().len()
     );
 }

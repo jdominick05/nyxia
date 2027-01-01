@@ -636,6 +636,14 @@ fn rebind_partial_write_failure_scrubs_to_null_or_refuses_retire_without_uaf() {
     }
     // Both v0_b and v2_b stay retained on the entry for teardown/eviction.
     assert_eq!(cache.live_view_count_for_texture(entry_b.texture_id), 2);
+    // Repeat lookup for `req_b` must return the refreshed `v2_b` without allocating a third view.
+    assert_eq!(
+        cache.find_cached_view(
+            entry_b.texture_id,
+            &crate::resource::TextureViewCacheKey::from_desc(&req_b, false)
+        ),
+        Some(v2_b)
+    );
 }
 
 #[test]
@@ -751,4 +759,480 @@ fn concurrent_eviction_during_refresh_scrubs_orphans_and_advances_pending_ticket
         heap.slots.read().unwrap_or_else(|p| p.into_inner())[1],
         null_slot
     );
+}
+
+#[test]
+fn resource_srv_and_uav_dedup_and_keep_shared_view_on_write_failure() {
+    use crate::device::descriptors::{
+        dev_create_shader_resource_view, dev_create_unordered_access_view,
+    };
+    use crate::resource::{ResourceHandle, new_resource_with_reaper};
+    use crate::types::{
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_SHADER_RESOURCE_VIEW_DESC,
+        D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = make_xbox_test_device(Arc::clone(&host));
+    let dev_ptr = dev.as_void_ptr();
+    let (heap, _) = test_cbv_srv_uav_heap(&dev, &host, 8);
+    let reaper = &dev.state.deferred_texture_reaper;
+
+    let mut rd = make_2d_mip_texture_desc(64, 64, 4);
+    rd.flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let tex_desc = TextureDesc::texture_2d(
+        64,
+        64,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            sampled: true,
+            unordered_access: true,
+            ..TextureUsage::NONE
+        },
+    )
+    .with_mips(4);
+    let tex_id = host.create_texture(&tex_desc).expect("texture");
+    let res = new_resource_with_reaper(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: tex_id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        rd,
+        crate::types::D3D12_HEAP_PROPERTIES::default(),
+        0,
+        gantry_host_api::resource::MemoryClass::Device,
+        0,
+        &dev.state.upload_tracker,
+        Arc::clone(reaper),
+    );
+    let res_ptr = res.as_void_ptr();
+    let slot_handle = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: heap.cpu_base() + idx * DESCRIPTOR_HANDLE_INCREMENT,
+    };
+
+    let srv_mip0 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: (4u64 << 32) | 0,
+        num_elements_or_mips: 0,
+        structure_byte_stride: 0,
+    };
+    let srv_mip1 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        first_element_or_mip: (3u64 << 32) | 1,
+        ..srv_mip0
+    };
+    let srv_srgb = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        ..srv_mip0
+    };
+    let uav_mip0 = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 0,
+        structure_byte_stride: 0,
+    };
+    let uav_mip1 = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        first_element_or_mip: 1,
+        ..uav_mip0
+    };
+
+    let before_calls = raw.create_view_calls();
+    // SAFETY: Valid device/resource/heap pointers and local stack descriptors.
+    unsafe {
+        dev_create_shader_resource_view(dev_ptr, res_ptr, &srv_mip0, slot_handle(0));
+        dev_create_shader_resource_view(dev_ptr, res_ptr, &srv_mip0, slot_handle(1));
+        dev_create_shader_resource_view(dev_ptr, res_ptr, &srv_mip1, slot_handle(2));
+        dev_create_shader_resource_view(dev_ptr, res_ptr, &srv_srgb, slot_handle(3));
+        dev_create_unordered_access_view(
+            dev_ptr,
+            res_ptr,
+            std::ptr::null_mut(),
+            &uav_mip0,
+            slot_handle(4),
+        );
+        dev_create_unordered_access_view(
+            dev_ptr,
+            res_ptr,
+            std::ptr::null_mut(),
+            &uav_mip0,
+            slot_handle(5),
+        );
+        dev_create_unordered_access_view(
+            dev_ptr,
+            res_ptr,
+            std::ptr::null_mut(),
+            &uav_mip1,
+            slot_handle(6),
+        );
+    }
+    // 5 distinct views: srv_mip0, srv_mip1, srv_srgb, uav_mip0, uav_mip1.
+    assert_eq!(raw.create_view_calls() - before_calls, 5);
+    assert_eq!(reaper.child_view_count(), 5);
+    let srv_v0 = {
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+        let CpuDescriptorSlot::Shader(Descriptor::Texture(srv0)) = slots[0] else {
+            panic!("expected texture SRV in slot 0");
+        };
+        assert_eq!(
+            slots[1],
+            CpuDescriptorSlot::Shader(Descriptor::Texture(srv0))
+        );
+        assert_ne!(
+            slots[2],
+            CpuDescriptorSlot::Shader(Descriptor::Texture(srv0))
+        );
+        assert_ne!(
+            slots[3],
+            CpuDescriptorSlot::Shader(Descriptor::Texture(srv0))
+        );
+        let CpuDescriptorSlot::Shader(Descriptor::StorageTexture(uav0)) = slots[4] else {
+            panic!("expected texture UAV in slot 4");
+        };
+        assert_eq!(
+            slots[5],
+            CpuDescriptorSlot::Shader(Descriptor::StorageTexture(uav0))
+        );
+        assert_ne!(
+            slots[6],
+            CpuDescriptorSlot::Shader(Descriptor::StorageTexture(uav0))
+        );
+        assert_ne!(srv0, uav0);
+        srv0
+    };
+
+    // Failing descriptor write on slot 7 against the already-cached `srv_v0` must NOT destroy it.
+    raw.set_write_filter(Some(Box::new(|first, descs| {
+        !(first <= 7 && first + (descs.len() as u32) > 7)
+    })));
+    // SAFETY: Valid device/resource/heap pointers and local stack descriptor.
+    unsafe {
+        dev_create_shader_resource_view(dev_ptr, res_ptr, &srv_mip0, slot_handle(7));
+    }
+    raw.set_write_filter(None);
+    assert_eq!(raw.create_view_calls() - before_calls, 5);
+    assert_eq!(reaper.child_view_count(), 5);
+    assert!(!raw.destroyed_views().contains(&srv_v0));
+
+    // Dropping the resource and draining the reaper clears all cached views and keys.
+    drop(res);
+    assert_eq!(reaper.drain_live(&*host), 1);
+    assert_eq!(reaper.child_view_count(), 0);
+}
+
+#[test]
+fn inline_srv_and_uav_dedup_reuses_refreshed_view_and_clears_on_eviction() {
+    use crate::device::xbox_slots::dev_xbox_create_unordered_access_view_x;
+    use crate::types::{
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_UAV_DIMENSION_TEXTURE2D,
+        D3D12_UNORDERED_ACCESS_VIEW_DESC_X,
+    };
+
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = make_xbox_test_device(Arc::clone(&host));
+    let dev_ptr = dev.as_void_ptr();
+    let cache = &dev.state.xbox_inline_textures;
+    let descriptors = &dev.state.descriptors;
+    let (heap, _) = test_cbv_srv_uav_heap(&dev, &host, 8);
+    let slot_handle = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: heap.cpu_base() + idx * DESCRIPTOR_HANDLE_INCREMENT,
+    };
+
+    let mut rd = make_2d_mip_texture_desc(128, 128, 4);
+    rd.flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let (entry, _, _) =
+        resolve_or_create_xbox_texture(&dev.state, &rd, 0x90_0000, DXGI_FORMAT_UNKNOWN, true)
+            .expect("inline texture");
+    cache.enable_srv_view_tracking(entry.texture_id);
+
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        shader_4_component_mapping: 0x1688,
+        _pad0: 0,
+        first_element_or_mip: (4u64 << 32) | 0,
+        num_elements_or_mips: 0,
+        structure_byte_stride: 0,
+        flags: 0,
+        _pad1: 0,
+        gpu_virtual_address: 0x90_0000,
+        metadata: 0,
+        reserved: [0; 3],
+    };
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 0,
+        structure_byte_stride: 0,
+        counter_offset_in_bytes: 0,
+        flags: 0,
+        _pad1: 0,
+        gpu_virtual_address: 0x90_0000,
+        counter_gpu_virtual_address: 0,
+        reserved: [0; 2],
+    };
+
+    let calls_before = raw.create_view_calls();
+    let mut trace = XboxCreateSrvXTrace {
+        desc: None,
+        status: "",
+        inline_meta: None,
+    };
+    // SAFETY: Valid device pointer, local stack descriptors, and live heap handles.
+    unsafe {
+        assert_eq!(
+            xbox_create_shader_resource_view_x_inner(
+                dev_ptr,
+                &rd,
+                &srv_desc,
+                slot_handle(0),
+                &mut trace,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            xbox_create_shader_resource_view_x_inner(
+                dev_ptr,
+                &rd,
+                &srv_desc,
+                slot_handle(1),
+                &mut trace,
+            ),
+            S_OK
+        );
+        dev_xbox_create_unordered_access_view_x(
+            dev_ptr,
+            (&rd as *const D3D12_RESOURCE_DESC).cast_mut().cast(),
+            (&uav_desc as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X)
+                .cast_mut()
+                .cast(),
+            slot_handle(2),
+        );
+        dev_xbox_create_unordered_access_view_x(
+            dev_ptr,
+            (&rd as *const D3D12_RESOURCE_DESC).cast_mut().cast(),
+            (&uav_desc as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X)
+                .cast_mut()
+                .cast(),
+            slot_handle(3),
+        );
+    }
+    // Exactly 1 SRV view + 1 UAV view created (distinct because `is_uav` differs).
+    assert_eq!(raw.create_view_calls() - calls_before, 2);
+    assert_eq!(cache.live_view_count_for_texture(entry.texture_id), 2);
+    assert_eq!(
+        cache.tracked_srv_views_for_texture(entry.texture_id).len(),
+        1
+    );
+    let (v0_srv, v0_uav) = {
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+        let CpuDescriptorSlot::Shader(Descriptor::Texture(s0)) = slots[0] else {
+            panic!("expected SRV");
+        };
+        assert_eq!(slots[1], CpuDescriptorSlot::Shader(Descriptor::Texture(s0)));
+        let CpuDescriptorSlot::Shader(Descriptor::StorageTexture(u0)) = slots[2] else {
+            panic!("expected UAV");
+        };
+        assert_eq!(
+            slots[3],
+            CpuDescriptorSlot::Shader(Descriptor::StorageTexture(u0))
+        );
+        assert_ne!(s0, u0);
+        (s0, u0)
+    };
+
+    // Refresh the tracked SRV from mip 0 -> mip 2.
+    let refreshed = cache.refresh_srv_views_for_texture(
+        &*host,
+        descriptors,
+        entry.texture_id,
+        |base, count| effective_resident_mip_range(base, count, |m| m >= 2),
+    );
+    assert_eq!(refreshed, 1);
+    let v2_srv = cache.tracked_srv_views_for_texture(entry.texture_id)[0].view_id;
+    assert_ne!(v2_srv, v0_srv);
+    assert!(!descriptors.is_texture_view_retired(v0_uav));
+
+    // Repeated identical CreateShaderResourceViewX MUST return `v2_srv` with ZERO new host create
+    // and ZERO duplicate tracked row.
+    let calls_before_repeat = raw.create_view_calls();
+    // SAFETY: Valid device pointer, local stack descriptors, and live heap handle.
+    unsafe {
+        assert_eq!(
+            xbox_create_shader_resource_view_x_inner(
+                dev_ptr,
+                &rd,
+                &srv_desc,
+                slot_handle(4),
+                &mut trace,
+            ),
+            S_OK
+        );
+    }
+    assert_eq!(raw.create_view_calls(), calls_before_repeat);
+    assert_eq!(
+        cache.tracked_srv_views_for_texture(entry.texture_id).len(),
+        1
+    );
+    assert_eq!(cache.live_view_count_for_texture(entry.texture_id), 2);
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[4],
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v2_srv))
+    );
+
+    // LRU eviction clears the entry and its keys so re-creation starts fresh.
+    cache.set_limits(0, 1);
+    let _ = resolve_or_create_xbox_texture(&dev.state, &rd, 0x91_0000, DXGI_FORMAT_UNKNOWN, true)
+        .expect("evicting texture");
+    assert_eq!(cache.live_view_count_for_texture(entry.texture_id), 0);
+    assert!(
+        cache
+            .tracked_srv_views_for_texture(entry.texture_id)
+            .is_empty()
+    );
+}
+
+#[test]
+fn concurrent_same_key_view_creation_destroys_loser_and_preserves_counts() {
+    use crate::device::descriptors::{acquire_inline_texture_view, acquire_resource_child_view};
+    use crate::resource::TextureViewCacheKey;
+
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = make_xbox_test_device(Arc::clone(&host));
+    let rd = make_2d_mip_texture_desc(64, 64, 4);
+
+    // 1. Resource child view race.
+    let tex_res = host
+        .create_texture(&TextureDesc::texture_2d(
+            64,
+            64,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .expect("resource texture");
+    let res_view_desc = TextureViewDesc::level_zero(tex_res, Format::R8G8B8A8Unorm);
+    let res_key = TextureViewCacheKey::from_desc(&res_view_desc, false);
+    let winner_res = host.create_texture_view(&res_view_desc).expect("winner");
+    let reaper = Arc::clone(&dev.state.deferred_texture_reaper);
+    raw.set_create_view_hook(Box::new(move |_| {
+        let _ = reaper.register_or_get_child_view(tex_res, res_key, winner_res);
+    }));
+    let (returned_res, tracked) =
+        acquire_resource_child_view(&dev.state, &res_view_desc, false, false).expect("acquire");
+    assert!(tracked);
+    assert_eq!(returned_res, winner_res);
+    assert_eq!(dev.state.deferred_texture_reaper.child_view_count(), 1);
+    let destroyed = raw.destroyed_views();
+    assert_eq!(destroyed.len(), 1);
+    assert_ne!(destroyed[0], winner_res);
+
+    // 2. Inline texture view race.
+    let (inline_entry, _, _) =
+        resolve_or_create_xbox_texture(&dev.state, &rd, 0x92_0000, DXGI_FORMAT_UNKNOWN, false)
+            .expect("inline texture");
+    let inline_view_desc =
+        TextureViewDesc::level_zero(inline_entry.texture_id, Format::R8G8B8A8Unorm);
+    let inline_key = TextureViewCacheKey::from_desc(&inline_view_desc, false);
+    let winner_inline = host
+        .create_texture_view(&inline_view_desc)
+        .expect("winner inline");
+    let cache = &dev.state.xbox_inline_textures;
+    let tex_id = inline_entry.texture_id;
+    let destroyed_before = raw.destroyed_views().len();
+    std::thread::scope(|scope| {
+        let (tx_in, rx_in) = std::sync::mpsc::channel();
+        let (tx_out, rx_out) = std::sync::mpsc::channel();
+        raw.set_create_view_hook(Box::new(move |_| {
+            tx_in.send(()).unwrap();
+            rx_out.recv().unwrap();
+        }));
+        let handle = scope.spawn(move || {
+            rx_in.recv().unwrap();
+            let _ = cache.register_or_get_view(tex_id, inline_key, winner_inline, None);
+            tx_out.send(()).unwrap();
+        });
+        let returned_inline =
+            acquire_inline_texture_view(&dev.state, &inline_view_desc, false, false)
+                .expect("acquire inline");
+        handle.join().unwrap();
+        assert_eq!(returned_inline, winner_inline);
+        assert_eq!(cache.live_view_count_for_texture(tex_id), 1);
+        let destroyed = raw.destroyed_views();
+        assert_eq!(destroyed.len(), destroyed_before + 1);
+        assert_ne!(destroyed[destroyed_before], winner_inline);
+    });
+}
+
+#[test]
+fn inline_srv_dedup_waits_for_active_refresh_without_returning_retired_view() {
+    use crate::resource::TextureViewCacheKey;
+
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = make_xbox_test_device(Arc::clone(&host));
+    let cache = &dev.state.xbox_inline_textures;
+    let descriptors = &dev.state.descriptors;
+    let (heap, _) = test_cbv_srv_uav_heap(&dev, &host, 4);
+    let rd = make_2d_mip_texture_desc(128, 128, 4);
+    let (entry, _, _) =
+        resolve_or_create_xbox_texture(&dev.state, &rd, 0x93_0000, DXGI_FORMAT_UNKNOWN, false)
+            .expect("inline texture");
+    let (v0, req_desc) = create_mip_view(&*host, entry.texture_id, 0, 4);
+    let req_key = TextureViewCacheKey::from_desc(&req_desc, false);
+    assert!(write_shader_descriptor(
+        &dev.state,
+        &heap,
+        0,
+        Descriptor::Texture(v0)
+    ));
+    cache.register_srv_view(entry.texture_id, v0, req_desc, 0);
+
+    // Pause `refresh_srv_views_for_texture` right after `rebind_texture_view_and_retire` has
+    // retired `v0` (while `refresh_lock` is held and `refreshing_texture == Some(tex_id)`), and
+    // verify `find_cached_view` waits and returns `v1` instead of the retired `v0`.
+    let (tx_retired, rx_retired) = std::sync::mpsc::channel();
+    let (tx_finish, rx_finish) = std::sync::mpsc::channel();
+    raw.set_write_hook(Box::new(move |_, _| {
+        let _ = tx_retired.send(());
+        let _ = rx_finish.recv();
+    }));
+
+    std::thread::scope(|scope| {
+        let refresh_thread = scope.spawn(|| {
+            cache.refresh_srv_views_for_texture(
+                &*host,
+                descriptors,
+                entry.texture_id,
+                |base, count| effective_resident_mip_range(base, count, |m| m >= 2),
+            )
+        });
+        rx_retired.recv().expect("entered rebind write");
+        let (tx_lookup, rx_lookup) = std::sync::mpsc::channel();
+        let lookup_thread = scope.spawn(move || {
+            let found = cache.find_cached_view(entry.texture_id, &req_key);
+            tx_lookup.send(found).unwrap();
+        });
+        // While refresh is paused, lookup must block rather than returning retired `v0`.
+        assert!(
+            rx_lookup
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        tx_finish.send(()).unwrap();
+        assert_eq!(refresh_thread.join().unwrap(), 1);
+        lookup_thread.join().unwrap();
+        let v1 = cache.tracked_srv_views_for_texture(entry.texture_id)[0].view_id;
+        assert_ne!(v1, v0);
+        assert_eq!(rx_lookup.recv().unwrap(), Some(v1));
+    });
 }

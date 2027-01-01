@@ -24,7 +24,6 @@ pub(super) use reserved::{
 };
 #[cfg(test)]
 pub(super) use xbox_texture::resolve_or_create_xbox_texture;
-pub(super) use xbox_texture::resolve_xbox_texture_for_view;
 pub use xbox_texture::{
     DEFAULT_INLINE_TEXTURE_BUDGET_BYTES, DEFAULT_INLINE_TEXTURE_MAX_ENTRIES, InlineTextureCache,
     parse_inline_texture_budget_bytes, parse_inline_texture_max_entries,
@@ -33,6 +32,7 @@ pub use xbox_texture::{
 pub(super) use xbox_texture::{
     IDLE_AGE, IDLE_AGE_UNDER_PRESSURE, effective_resident_mip_range, idle_age,
 };
+pub(super) use xbox_texture::{InlineViewRegistration, resolve_xbox_texture_for_view};
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HRESULT};
 use crate::trace::{CreateResourceFailureDiag, trace_create_resource_failure};

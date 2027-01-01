@@ -448,8 +448,10 @@ fn standard_uav_supports_3d_1d_1darray_and_rejects_invalid() {
         8,
     );
 
+    // 9 UAV calls deduplicate to 6 distinct resolved host TextureViewDescs (slots 0, 1, 3, and 4
+    // share the mip-0 D3 view while keeping distinct per-slot `uav_sub` metadata).
     let views = host.ops().views.clone();
-    assert_eq!(views.len(), 9);
+    assert_eq!(views.len(), 6);
     assert_eq!(
         views[0],
         TextureViewDesc {
@@ -466,43 +468,28 @@ fn standard_uav_supports_3d_1d_1darray_and_rejects_invalid() {
     assert_eq!(views[1].dimension, TextureViewDimension::D3);
     assert_eq!(
         (views[1].base_mip, views[1].base_layer, views[1].layer_count),
-        (0, 0, 1)
-    );
-    assert_eq!(views[2].dimension, TextureViewDimension::D3);
-    assert_eq!(
-        (views[2].base_mip, views[2].base_layer, views[2].layer_count),
         (1, 0, 1)
     );
-    assert_eq!(views[3].dimension, TextureViewDimension::D3);
+    assert_eq!(views[2].texture, tex1d_id);
+    assert_eq!(views[2].dimension, TextureViewDimension::D1);
+    assert_eq!(
+        (views[2].base_mip, views[2].base_layer, views[2].layer_count),
+        (0, 0, 1)
+    );
+    assert_eq!(views[3].dimension, TextureViewDimension::D1);
     assert_eq!(
         (views[3].base_mip, views[3].base_layer, views[3].layer_count),
-        (0, 0, 1)
-    );
-    assert_eq!(views[4].dimension, TextureViewDimension::D3);
-    assert_eq!(
-        (views[4].base_mip, views[4].base_layer, views[4].layer_count),
-        (0, 0, 1)
-    );
-    assert_eq!(views[5].texture, tex1d_id);
-    assert_eq!(views[5].dimension, TextureViewDimension::D1);
-    assert_eq!(
-        (views[5].base_mip, views[5].base_layer, views[5].layer_count),
-        (0, 0, 1)
-    );
-    assert_eq!(views[6].dimension, TextureViewDimension::D1);
-    assert_eq!(
-        (views[6].base_mip, views[6].base_layer, views[6].layer_count),
         (2, 0, 1)
     );
-    assert_eq!(views[7].texture, tex1d_arr_id);
-    assert_eq!(views[7].dimension, TextureViewDimension::D1Array);
+    assert_eq!(views[4].texture, tex1d_arr_id);
+    assert_eq!(views[4].dimension, TextureViewDimension::D1Array);
     assert_eq!(
-        (views[7].base_mip, views[7].base_layer, views[7].layer_count),
+        (views[4].base_mip, views[4].base_layer, views[4].layer_count),
         (0, 0, 4)
     );
-    assert_eq!(views[8].dimension, TextureViewDimension::D1Array);
+    assert_eq!(views[5].dimension, TextureViewDimension::D1Array);
     assert_eq!(
-        (views[8].base_mip, views[8].base_layer, views[8].layer_count),
+        (views[5].base_mip, views[5].base_layer, views[5].layer_count),
         (1, 1, 2)
     );
 
@@ -647,7 +634,7 @@ fn standard_uav_supports_3d_1d_1darray_and_rejects_invalid() {
         create_uav(res, Some(desc), *slot);
         assert_slot_empty(&heap, *slot);
     }
-    assert_eq!(host.ops().views.len(), 9);
+    assert_eq!(host.ops().views.len(), 6);
 }
 
 #[test]
@@ -848,10 +835,12 @@ fn xbox_uav_x_populates_subresource_for_d1_d1array_and_full_depth_d3() {
     let _ = assert_slot_storage_view(&heap, 4);
     assert_eq!(heap.state.entry.get_uav_subresource(4), None);
     assert_slot_empty(&heap, 5);
-    assert_eq!(host.ops().views.len(), 4);
+    // Slots 3 (full-depth D3) and 4 (partial-W D3) share one host view while retaining distinct
+    // per-slot `uav_sub` metadata.
+    assert_eq!(host.ops().views.len(), 3);
     assert_eq!(host.ops().views[1].dimension, TextureViewDimension::D1Array);
-    assert_eq!(host.ops().views[3].dimension, TextureViewDimension::D3);
-    assert_eq!(host.ops().views[3].layer_count, 1);
+    assert_eq!(host.ops().views[2].dimension, TextureViewDimension::D3);
+    assert_eq!(host.ops().views[2].layer_count, 1);
 }
 
 #[test]

@@ -63,11 +63,14 @@ pub(crate) use imported_backing::{
 pub use imported_backing::{
     EvictedBufferRefusalSnapshot, ImportedBackingRefusal, snapshot_evicted_buffer_refusals,
 };
+pub(crate) use reaper::{
+    ChildViewRegistration, RetiredTexture, TextureViewCacheKey, destroy_retired_texture,
+    fail_closed_retired_texture,
+};
 pub use reaper::{
     DEFAULT_LIVE_RECLAIM_BYTES_WATERMARK, DEFAULT_LIVE_RECLAIM_COUNT_WATERMARK,
     DeferredTextureReaper,
 };
-pub(crate) use reaper::{RetiredTexture, destroy_retired_texture, fail_closed_retired_texture};
 #[cfg(test)]
 pub(crate) use upload::FIRST_UPLOAD_BATCH_TEXTURES;
 #[allow(unused_imports)]

@@ -38,7 +38,7 @@ use super::copy::{
     write_shader_descriptor_with_uav_subresource,
 };
 use super::resolve::{
-    depth_stencil_plane_srv_format, resolve_descriptor_destination,
+    acquire_resource_child_view, depth_stencil_plane_srv_format, resolve_descriptor_destination,
     resolve_dual_uav_storage_format, resolve_non_dual_depth_srv_format,
     resolve_or_auto_import_xbox_host_address, resolve_uav_texture_subresource,
     resolve_uav_texture_view_dimension, srv_aspect_for_format,
@@ -702,18 +702,17 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
                     base_layer,
                     layer_count,
                 };
-                match dev.state.host.create_texture_view(&view_desc) {
-                    Ok(view_id) => {
-                        dev.state
-                            .deferred_texture_reaper
-                            .register_child_view(target_id, view_id);
+                match acquire_resource_child_view(&dev.state, &view_desc, false, false) {
+                    Ok((view_id, tracked)) => {
                         if !write_shader_descriptor(
                             &dev.state,
                             &resolved.entry,
                             resolved.slot,
                             Descriptor::Texture(view_id),
                         ) {
-                            dev.state.host.destroy_texture_view(view_id);
+                            if !tracked {
+                                dev.state.host.destroy_texture_view(view_id);
+                            }
                             "host_write_failed"
                         } else {
                             crate::frame_inspect::register_shader_view_if_enabled(
@@ -1087,11 +1086,8 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_unordered_access_view(
                 view_desc.dimension = view_dimension;
                 view_desc.base_layer = base_layer;
                 view_desc.layer_count = layer_count;
-                match dev.state.host.create_texture_view(&view_desc) {
-                    Ok(view_id) => {
-                        dev.state
-                            .deferred_texture_reaper
-                            .register_child_view(target_id, view_id);
+                match acquire_resource_child_view(&dev.state, &view_desc, true, false) {
+                    Ok((view_id, tracked)) => {
                         if write_shader_descriptor_with_uav_subresource(
                             &dev.state,
                             &resolved.entry,
@@ -1120,7 +1116,9 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_unordered_access_view(
                             }
                             "ok"
                         } else {
-                            dev.state.host.destroy_texture_view(view_id);
+                            if !tracked {
+                                dev.state.host.destroy_texture_view(view_id);
+                            }
                             "host_write_failed"
                         }
                     }
