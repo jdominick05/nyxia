@@ -15,8 +15,7 @@ use crate::frame_cost::DescriptorMirrorCost;
 use super::registry::{ClearedTokenCandidate, ResolvedMirrorEntry};
 use super::storage::{
     BufferViewMeta, CpuDescriptorSlot, HeapEntry, SlotMap, UavTextureSubresource,
-    apply_buffer_bda_slot_change, apply_texture_view_slot_change, slot_buffer_bda,
-    slot_texture_view_id,
+    apply_texture_view_slot_change, slot_buffer_bda, slot_texture_view_id,
 };
 
 /// What a commit did.
@@ -38,6 +37,14 @@ struct RecordScratch {
     buf_remove_slots: Vec<u32>,
 }
 
+#[derive(Clone, Copy)]
+struct CombinedWrite {
+    slot: u32,
+    desc: Descriptor,
+    is_resolved: bool,
+    orig_idx: usize,
+}
+
 /// Reusable scratch buffers carried across pieces in [`Target::commit_all`].
 #[derive(Default)]
 struct HostWriteScratch {
@@ -46,6 +53,11 @@ struct HostWriteScratch {
     run_spans: Vec<(u32, usize, usize)>,
     split_stack: Vec<(usize, usize)>,
     refused: Vec<u32>,
+    combined: Vec<CombinedWrite>,
+    combined_refused: Vec<u32>,
+    resolved_kept_mask: Vec<bool>,
+    accepted_resolved: Vec<ResolvedMirrorEntry>,
+    accepted_cleared: Vec<ClearedTokenCandidate>,
     record: RecordScratch,
 }
 
@@ -551,80 +563,64 @@ fn record(
             .buffer_bda_slots
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        for &(slot, old_bda, new_bda) in &scratch.bda_changes {
-            apply_buffer_bda_slot_change(&mut buffer_bdas, slot, old_bda, new_bda);
-        }
+        buffer_bdas.apply_changes(&scratch.bda_changes);
     }
 
-    // Because `SlotOrder` and `slots.write()` are held, no other writer can change these maps for
-    // any slot in this batch between the read probe and the write lock.
-    let uav_remove_start = if !scratch.uav_remove_slots.is_empty() {
-        let uavs = entry
-            .uav_subresources
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        if uavs.is_empty() {
-            None
-        } else {
-            scratch
-                .uav_remove_slots
-                .iter()
-                .position(|slot| uavs.contains_key(slot))
-        }
-    } else {
-        None
-    };
-    if uav_inserts || uav_remove_start.is_some() {
+    // Because `SlotOrder` and `slots.write()` are held, acquire each touched side table's write
+    // lock at most once (avoiding the previous read-probe then write-lock double acquisition).
+    if uav_inserts {
         let mut uavs = entry
             .uav_subresources
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        if uav_inserts {
-            for item in resolved {
-                if let Some(subresource) = item.uav_subresource {
-                    uavs.insert(item.slot, subresource);
-                }
+        let had_existing = !uavs.is_empty();
+        for item in resolved {
+            if let Some(subresource) = item.uav_subresource {
+                uavs.insert(item.slot, subresource);
             }
         }
-        if let Some(pos) = uav_remove_start {
-            for &slot in &scratch.uav_remove_slots[pos..] {
+        if had_existing {
+            for &slot in &scratch.uav_remove_slots {
+                uavs.remove(&slot);
+            }
+        }
+    } else if !scratch.uav_remove_slots.is_empty() {
+        let mut uavs = entry
+            .uav_subresources
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if !uavs.is_empty() {
+            for &slot in &scratch.uav_remove_slots {
                 uavs.remove(&slot);
             }
         }
     }
 
-    let buf_remove_start = if !scratch.buf_remove_slots.is_empty() {
-        let buffers = entry
-            .buffer_view_meta
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        if buffers.is_empty() {
-            None
-        } else {
-            scratch
-                .buf_remove_slots
-                .iter()
-                .position(|slot| buffers.contains_key(slot))
-        }
-    } else {
-        None
-    };
-    if buf_meta_inserts || buf_remove_start.is_some() {
+    if buf_meta_inserts {
         let mut buffers = entry
             .buffer_view_meta
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        if buf_meta_inserts {
-            for item in resolved {
-                if let Some(meta) = item.buffer_view_meta {
-                    buffers.insert(item.slot, meta);
-                }
+        let had_existing = !buffers.is_empty();
+        for item in resolved {
+            if let Some(meta) = item.buffer_view_meta {
+                buffers.insert(item.slot, meta);
             }
-            // The next shadow reconciliation has to look at the newly written slots.
-            entry.clear_reconciled_shadow_gen_preserving_patched();
         }
-        if let Some(pos) = buf_remove_start {
-            for &slot in &scratch.buf_remove_slots[pos..] {
+        // The next shadow reconciliation has to look at the newly written slots.
+        entry.clear_reconciled_shadow_gen_preserving_patched();
+        if had_existing {
+            for &slot in &scratch.buf_remove_slots {
+                buffers.remove(&slot);
+            }
+        }
+    } else if !scratch.buf_remove_slots.is_empty() {
+        let mut buffers = entry
+            .buffer_view_meta
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if !buffers.is_empty() {
+            for &slot in &scratch.buf_remove_slots {
                 buffers.remove(&slot);
             }
         }
@@ -691,7 +687,7 @@ fn empty_refused(
 /// Sized larger so multi-run pieces batch cleanly through [`HostGpu::write_descriptor_runs`]
 /// (amortising host lock acquisition and timeline polling) while still bounding `SlotOrder`
 /// hold time.
-const PIECE_SLOTS: usize = 1024;
+const PIECE_SLOTS: usize = 4096;
 
 /// Where the slots of a sync go.
 #[derive(Clone, Copy)]
@@ -737,11 +733,19 @@ impl Target<'_> {
             return self.commit_piece(&mut resolved, &mut cleared, &mut scratch, cost);
         }
         let mut all = Committed::NOTHING;
-        for chunk in resolved.chunks_mut(PIECE_SLOTS) {
-            all.add(&self.commit_piece(chunk, &mut [], &mut scratch, cost));
-        }
-        for chunk in cleared.chunks_mut(PIECE_SLOTS) {
-            all.add(&self.commit_piece(&mut [], chunk, &mut scratch, cost));
+        let mut r_idx = 0;
+        let mut c_idx = 0;
+        while r_idx < resolved.len() || c_idx < cleared.len() {
+            let r_take = (resolved.len() - r_idx).min(PIECE_SLOTS);
+            let c_take = (cleared.len() - c_idx).min(PIECE_SLOTS - r_take);
+            all.add(&self.commit_piece(
+                &mut resolved[r_idx..r_idx + r_take],
+                &mut cleared[c_idx..c_idx + c_take],
+                &mut scratch,
+                cost,
+            ));
+            r_idx += r_take;
+            c_idx += c_take;
         }
         all
     }
@@ -838,16 +842,131 @@ fn commit_with_scratch(
         run_spans: &mut scratch.run_spans,
         split_stack: &mut scratch.split_stack,
     };
-    let (resolved_ok, resolved_kept) = writes.write_runs(
-        resolved,
-        |item| item.slot,
-        |item| item.desc,
-        Some(&mut scratch.refused),
-    );
-    undisturbed &= resolved_ok;
+    let (resolved_kept, cleared_kept) = if cleared.is_empty() {
+        let (resolved_ok, kept) = writes.write_runs(
+            resolved,
+            |item| item.slot,
+            |item| item.desc,
+            Some(&mut scratch.refused),
+        );
+        undisturbed &= resolved_ok;
+        (kept, 0)
+    } else if resolved.is_empty() {
+        scratch.refused.clear();
+        let (cleared_ok, kept) = writes.write_runs(cleared, |item| item.slot, |_| null, None);
+        undisturbed &= cleared_ok;
+        (0, kept)
+    } else {
+        // Combine resolved and cleared entries for this piece under one `write_descriptor_runs`
+        // call. The producer guarantees each slot appears in `resolved` XOR `cleared`.
+        scratch.combined.clear();
+        scratch.combined.reserve(resolved.len() + cleared.len());
+        let resolved_sorted = resolved.windows(2).all(|w| w[0].slot <= w[1].slot);
+        let cleared_sorted = cleared.windows(2).all(|w| w[0].slot <= w[1].slot);
+        if resolved_sorted && cleared_sorted {
+            let (mut ri, mut ci) = (0usize, 0usize);
+            while ri < resolved.len() && ci < cleared.len() {
+                debug_assert_ne!(
+                    resolved[ri].slot, cleared[ci].slot,
+                    "commit_all requires resolved and cleared slots to be disjoint"
+                );
+                if resolved[ri].slot < cleared[ci].slot {
+                    scratch.combined.push(CombinedWrite {
+                        slot: resolved[ri].slot,
+                        desc: resolved[ri].desc,
+                        is_resolved: true,
+                        orig_idx: ri,
+                    });
+                    ri += 1;
+                } else {
+                    scratch.combined.push(CombinedWrite {
+                        slot: cleared[ci].slot,
+                        desc: null,
+                        is_resolved: false,
+                        orig_idx: ci,
+                    });
+                    ci += 1;
+                }
+            }
+            for (ri, item) in resolved.iter().enumerate().skip(ri) {
+                scratch.combined.push(CombinedWrite {
+                    slot: item.slot,
+                    desc: item.desc,
+                    is_resolved: true,
+                    orig_idx: ri,
+                });
+            }
+            for (ci, item) in cleared.iter().enumerate().skip(ci) {
+                scratch.combined.push(CombinedWrite {
+                    slot: item.slot,
+                    desc: null,
+                    is_resolved: false,
+                    orig_idx: ci,
+                });
+            }
+        } else {
+            for (ri, item) in resolved.iter().enumerate() {
+                scratch.combined.push(CombinedWrite {
+                    slot: item.slot,
+                    desc: item.desc,
+                    is_resolved: true,
+                    orig_idx: ri,
+                });
+            }
+            for (ci, item) in cleared.iter().enumerate() {
+                scratch.combined.push(CombinedWrite {
+                    slot: item.slot,
+                    desc: null,
+                    is_resolved: false,
+                    orig_idx: ci,
+                });
+            }
+            scratch.combined.sort_unstable_by_key(|w| w.slot);
+            debug_assert!(
+                scratch.combined.windows(2).all(|w| w[0].slot != w[1].slot),
+                "commit_all requires resolved and cleared slots to be disjoint"
+            );
+        }
+
+        let (all_ok, kept) = writes.write_runs(
+            &mut scratch.combined,
+            |item| item.slot,
+            |item| item.desc,
+            Some(&mut scratch.combined_refused),
+        );
+        undisturbed &= all_ok;
+        scratch.refused.clear();
+        if all_ok {
+            (resolved.len(), cleared.len())
+        } else {
+            scratch.resolved_kept_mask.clear();
+            scratch.resolved_kept_mask.resize(resolved.len(), false);
+            scratch.accepted_resolved.clear();
+            scratch.accepted_cleared.clear();
+            for &w in &scratch.combined[..kept] {
+                if w.is_resolved {
+                    scratch.resolved_kept_mask[w.orig_idx] = true;
+                    scratch.accepted_resolved.push(resolved[w.orig_idx]);
+                } else {
+                    scratch.accepted_cleared.push(cleared[w.orig_idx]);
+                }
+            }
+            for (i, item) in resolved.iter().enumerate() {
+                if !scratch.resolved_kept_mask[i] {
+                    scratch.refused.push(item.slot);
+                }
+            }
+            if !resolved_sorted {
+                scratch.refused.sort_unstable();
+            }
+            let r_len = scratch.accepted_resolved.len();
+            let c_len = scratch.accepted_cleared.len();
+            resolved[..r_len].copy_from_slice(&scratch.accepted_resolved);
+            cleared[..c_len].copy_from_slice(&scratch.accepted_cleared);
+            (r_len, c_len)
+        }
+    };
     let resolved = &resolved[..resolved_kept];
-    let (cleared_ok, cleared_kept) = writes.write_runs(cleared, |item| item.slot, |_| null, None);
-    undisturbed &= cleared_ok;
     let cleared = &cleared[..cleared_kept];
     record(
         entry,
@@ -1505,7 +1624,7 @@ mod tests {
 
     #[test]
     fn commit_all_splits_large_batches_across_pieces_without_dropping_slots() {
-        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(MockHost::new());
+        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(BatchSpyHost::new_large());
         let total = (PIECE_SLOTS + 64) as u32;
         let (entry, host_heap) = make_test_heap(&host, total);
         let null = Descriptor::Buffer(BufferView::raw(0, 0));
@@ -1578,7 +1697,7 @@ mod tests {
 
     #[test]
     fn commit_all_multi_piece_refused_slots_preserve_order_and_empties_old_entries() {
-        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(MockHost::new());
+        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(BatchSpyHost::new_large());
         let resolved_count = PIECE_SLOTS * 2 + 16;
         let cleared_count = 16usize;
         let total = (resolved_count + cleared_count) as u32;
@@ -1676,6 +1795,9 @@ mod tests {
     struct BatchSpyHost {
         inner: MockHost,
         fail_batch: bool,
+        /// Emulate descriptor heaps larger than `MockHost`'s 4096-slot limit while still
+        /// validating every descriptor through `inner`.
+        virtual_large_heap: bool,
         batch_calls: std::sync::Mutex<Vec<(DescriptorHeapId, Vec<(u32, usize)>)>>,
         single_calls: std::sync::Mutex<Vec<(DescriptorHeapId, u32, usize)>>,
         notified: std::sync::Mutex<Vec<DescriptorRange>>,
@@ -1686,10 +1808,41 @@ mod tests {
             Self {
                 inner: MockHost::new(),
                 fail_batch,
+                virtual_large_heap: false,
                 batch_calls: std::sync::Mutex::new(Vec::new()),
                 single_calls: std::sync::Mutex::new(Vec::new()),
                 notified: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn new_large() -> Self {
+            Self {
+                inner: MockHost::new(),
+                fail_batch: false,
+                virtual_large_heap: true,
+                batch_calls: std::sync::Mutex::new(Vec::new()),
+                single_calls: std::sync::Mutex::new(Vec::new()),
+                notified: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn validate_or_write_large(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> gantry_host_api::GpuResult<()> {
+            if !self.virtual_large_heap
+                || (first as usize)
+                    .checked_add(descriptors.len())
+                    .is_some_and(|end| end <= 4096)
+            {
+                return self.inner.write_descriptors(heap, first, descriptors);
+            }
+            for desc in descriptors {
+                self.inner.write_descriptors(heap, 0, &[*desc])?;
+            }
+            Ok(())
         }
     }
 
@@ -1763,6 +1916,11 @@ mod tests {
             &self,
             desc: &DescriptorHeapDesc,
         ) -> gantry_host_api::GpuResult<DescriptorHeapId> {
+            if self.virtual_large_heap && desc.count > 4096 {
+                let mut clamped = *desc;
+                clamped.count = 4096;
+                return self.inner.create_descriptor_heap(&clamped);
+            }
             self.inner.create_descriptor_heap(desc)
         }
         fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
@@ -1778,7 +1936,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((heap, first, descriptors.len()));
-            self.inner.write_descriptors(heap, first, descriptors)
+            self.validate_or_write_large(heap, first, descriptors)
         }
         fn write_descriptor_runs(
             &self,
@@ -1796,7 +1954,7 @@ mod tests {
             }
             for &(first, descriptors) in runs {
                 if !descriptors.is_empty() {
-                    self.inner.write_descriptors(heap, first, descriptors)?;
+                    self.validate_or_write_large(heap, first, descriptors)?;
                 }
             }
             Ok(())
@@ -1809,7 +1967,13 @@ mod tests {
         }
         fn descriptors_written(&self, range: DescriptorRange) {
             self.notified.lock().unwrap().push(range);
-            self.inner.descriptors_written(range);
+            if !self.virtual_large_heap
+                || (range.first as usize)
+                    .checked_add(range.count as usize)
+                    .is_some_and(|end| end <= 4096)
+            {
+                self.inner.descriptors_written(range);
+            }
         }
         fn create_root_signature(
             &self,
@@ -2260,5 +2424,265 @@ mod tests {
         // 1 batch + [0,1,2](fail),[0](ok),[1,2](fail),[1](fail),[2](ok) + [5](fail)
         // + [8..11](fail),[8,9](ok),[10,11](fail),[10](fail),[11](ok) = 12.
         assert_eq!(cost.host_writes, 12);
+    }
+
+    #[test]
+    fn commit_all_combines_resolved_and_cleared_under_one_host_batch() {
+        let spy = std::sync::Arc::new(BatchSpyHost::new(false));
+        let host: std::sync::Arc<dyn HostGpu> = spy.clone();
+        let total = 16u32;
+        let (entry, host_heap) = make_test_heap(&host, total);
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+        let buf = host
+            .create_buffer(&BufferDesc::new(
+                512,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("buf");
+        let bda = host.buffer_address(buf).expect("bda");
+        let good = Descriptor::Buffer(BufferView::raw(bda, 16));
+
+        // Interleaved resolved and cleared slots: [0, 1, 2, 3] and [8, 9].
+        let resolved = vec![
+            ResolvedMirrorEntry {
+                slot: 0,
+                prev_w1: 0,
+                packed_w1: 10,
+                desc: good,
+                uav_subresource: None,
+                buffer_view_meta: Some(make_buf_meta(bda, 16, false)),
+            },
+            ResolvedMirrorEntry {
+                slot: 2,
+                prev_w1: 0,
+                packed_w1: 12,
+                desc: good,
+                uav_subresource: None,
+                buffer_view_meta: Some(make_buf_meta(bda, 16, false)),
+            },
+            ResolvedMirrorEntry {
+                slot: 9,
+                prev_w1: 0,
+                packed_w1: 19,
+                desc: good,
+                uav_subresource: None,
+                buffer_view_meta: Some(make_buf_meta(bda, 16, false)),
+            },
+        ];
+        for slot in [1u32, 3, 8] {
+            entry.set_slot_tracked(slot, CpuDescriptorSlot::Shader(good));
+            entry.set_buffer_view_meta(slot, Some(make_buf_meta(bda, 16, false)));
+            entry.set_last_synced_word(slot, 99);
+        }
+        let cleared = vec![
+            ClearedTokenCandidate {
+                slot: 1,
+                prev_w1: 99,
+                judged_w1: 0,
+            },
+            ClearedTokenCandidate {
+                slot: 3,
+                prev_w1: 99,
+                judged_w1: 0,
+            },
+            ClearedTokenCandidate {
+                slot: 8,
+                prev_w1: 99,
+                judged_w1: 0,
+            },
+        ];
+        let target = Target {
+            host: &*host,
+            host_heap,
+            entry: &entry,
+            null,
+            uses_last_synced: true,
+            timing: false,
+        };
+        let mut cost = DescriptorMirrorCost::default();
+        let committed = target.commit_all(resolved, cleared, &mut cost);
+        assert!(committed.undisturbed);
+        assert_eq!(committed.mirrored, 3);
+        assert_eq!(committed.cleared, 3);
+        assert_eq!(cost.host_writes, 1);
+        assert_eq!(
+            *spy.batch_calls.lock().unwrap(),
+            vec![(host_heap, vec![(0, 4), (8, 2)])]
+        );
+        assert!(spy.single_calls.lock().unwrap().is_empty());
+        for slot in [0u32, 2, 9] {
+            assert!(entry.get_buffer_view_meta(slot).is_some());
+        }
+        for slot in [1u32, 3, 8] {
+            assert_eq!(entry.get_buffer_view_meta(slot), None);
+            assert_eq!(entry.last_synced.get(slot as usize), Some(0));
+        }
+    }
+
+    #[test]
+    fn commit_all_combined_piece_handles_mixed_boundary_and_refused_resolved_slot() {
+        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(BatchSpyHost::new_large());
+        let resolved_count = PIECE_SLOTS - 4;
+        let cleared_count = 16usize;
+        let total = (resolved_count + cleared_count) as u32;
+        let (entry, host_heap) = make_test_heap(&host, total);
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+        let buf = host
+            .create_buffer(&BufferDesc::new(
+                512,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("buf");
+        let bda = host.buffer_address(buf).expect("bda");
+        let good = Descriptor::Buffer(BufferView::raw(bda, 16));
+        let bad = Descriptor::Buffer(BufferView::raw(bda + 2, 16));
+        let bad_slot = (resolved_count - 2) as u32;
+
+        entry.set_slot_tracked(bad_slot, CpuDescriptorSlot::Shader(good));
+        entry.set_buffer_view_meta(bad_slot, Some(make_buf_meta(bda, 16, false)));
+        entry.set_last_synced_word(bad_slot, 55);
+
+        let resolved: Vec<ResolvedMirrorEntry> = (0..resolved_count as u32)
+            .map(|slot| ResolvedMirrorEntry {
+                slot,
+                prev_w1: if slot == bad_slot { 55 } else { 0 },
+                packed_w1: u64::from(slot) + 100,
+                desc: if slot == bad_slot { bad } else { good },
+                uav_subresource: None,
+                buffer_view_meta: Some(make_buf_meta(bda, 16, false)),
+            })
+            .collect();
+        let cleared: Vec<ClearedTokenCandidate> = (resolved_count as u32..total)
+            .map(|slot| {
+                entry.set_slot_tracked(slot, CpuDescriptorSlot::Shader(good));
+                entry.set_buffer_view_meta(slot, Some(make_buf_meta(bda, 16, false)));
+                entry.set_last_synced_word(slot, 88);
+                ClearedTokenCandidate {
+                    slot,
+                    prev_w1: 88,
+                    judged_w1: 0,
+                }
+            })
+            .collect();
+
+        let target = Target {
+            host: &*host,
+            host_heap,
+            entry: &entry,
+            null,
+            uses_last_synced: true,
+            timing: false,
+        };
+        let mut cost = DescriptorMirrorCost::default();
+        let committed = target.commit_all(resolved, cleared, &mut cost);
+        assert!(!committed.undisturbed);
+        assert_eq!(committed.mirrored, (resolved_count - 1) as u64);
+        assert_eq!(committed.cleared, (cleared_count + 1) as u64);
+        assert_eq!(entry.get_buffer_view_meta(bad_slot), None);
+        assert_eq!(entry.last_synced.get(bad_slot as usize), Some(0));
+        for slot in resolved_count as u32..total {
+            assert_eq!(entry.get_buffer_view_meta(slot), None);
+            assert_eq!(entry.last_synced.get(slot as usize), Some(0));
+        }
+        assert_eq!(PIECE_SLOTS, 4096);
+    }
+
+    #[test]
+    fn record_single_lock_updates_side_tables_when_inserting_and_removing_together() {
+        use gantry_host_api::resource::{Format, TextureDesc, TextureUsage, TextureViewDesc};
+        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(MockHost::new());
+        let (entry, _host_heap) = make_test_heap(&host, 8);
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+
+        let buf = host
+            .create_buffer(&BufferDesc::new(
+                512,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("buf");
+        let bda = host.buffer_address(buf).expect("bda");
+        let buf_desc = Descriptor::Buffer(BufferView::raw(bda, 16));
+        let buf_meta = make_buf_meta(bda, 16, true);
+
+        let tex = host
+            .create_texture(&TextureDesc::texture_2d(
+                4,
+                4,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    unordered_access: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .expect("tex");
+        let tex_view = host
+            .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .expect("view");
+        let tex_desc = Descriptor::StorageTexture(tex_view);
+        let uav_sub = UavTextureSubresource {
+            base_mip: 0,
+            base_layer: 0,
+            layer_count: 1,
+        };
+
+        // Seed slot 0 as texture UAV and slot 1 as buffer UAV.
+        entry.set_slot_tracked(0, CpuDescriptorSlot::Shader(tex_desc));
+        entry.set_uav_subresource(0, Some(uav_sub));
+        entry.set_slot_tracked(1, CpuDescriptorSlot::Shader(buf_desc));
+        entry.set_buffer_view_meta(1, Some(buf_meta));
+
+        // Insert new texture UAV at slot 2 while removing old at slot 0, and insert new buffer
+        // meta at slot 3 while removing old at slot 1.
+        let mut scratch = RecordScratch::default();
+        record(
+            &entry,
+            null,
+            true,
+            &[
+                ResolvedMirrorEntry {
+                    slot: 2,
+                    prev_w1: 0,
+                    packed_w1: 22,
+                    desc: tex_desc,
+                    uav_subresource: Some(uav_sub),
+                    buffer_view_meta: None,
+                },
+                ResolvedMirrorEntry {
+                    slot: 3,
+                    prev_w1: 0,
+                    packed_w1: 33,
+                    desc: buf_desc,
+                    uav_subresource: None,
+                    buffer_view_meta: Some(buf_meta),
+                },
+            ],
+            &[
+                ClearedTokenCandidate {
+                    slot: 0,
+                    prev_w1: 1,
+                    judged_w1: 0,
+                },
+                ClearedTokenCandidate {
+                    slot: 1,
+                    prev_w1: 1,
+                    judged_w1: 0,
+                },
+            ],
+            &mut scratch,
+        );
+        assert_eq!(entry.get_uav_subresource(0), None);
+        assert_eq!(entry.get_uav_subresource(2), Some(uav_sub));
+        assert_eq!(entry.get_buffer_view_meta(1), None);
+        assert_eq!(entry.get_buffer_view_meta(3), Some(buf_meta));
     }
 }
