@@ -13,10 +13,9 @@ use std::time::Instant;
 use crate::frame_cost;
 use crate::resource::UploadPreparePool;
 
-use super::encoding::XBOX_DESC_TOKEN_MAGIC;
 use super::registry::{ChangedTokenCandidate, ClearedTokenCandidate, DescriptorRegistry};
 use super::synced_words;
-use super::view_token::{TAG, is_token_word};
+use super::view_token::is_token_word;
 
 /// Slots the filter folds into one check.
 pub(super) const BLOCK_SLOTS: usize = 64;
@@ -37,8 +36,6 @@ const MAX_SCAN_THREADS: usize = 4;
 const _: () = assert!(BLOCK_SLOTS % UNROLL_SLOTS == 0);
 const _: () = assert!((CHUNK_SLOTS as usize) % BLOCK_SLOTS == 0);
 const _: () = assert!(PARALLEL_MIN_SLOTS == 4 * CHUNK_SLOTS);
-const _: () = assert!(BLOCK_SLOTS == 64);
-const _: () = assert!(std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>());
 
 /// Pool thread cap for a host with `processors` logical processors: half the logical processors,
 /// clamped to `1..=MAX_SCAN_THREADS` (4), leaving at least half the machine for the title's own
@@ -97,21 +94,18 @@ fn slot_diff(cell: &[AtomicU64; 4], prev: &AtomicU64) -> u64 {
     (w1 & mask) ^ prev
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline]
-fn has_avx2() -> bool {
-    static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS_AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
-}
-
-/// Branchless 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block (scalar fallback).
+/// Branchless 4-slot-at-a-time atomic scan of a full [`BLOCK_SLOTS`]-slot block.
+///
+/// Uses `synced_words::load` (`Ordering::Acquire`) strictly before each slot's
+/// `AtomicU64::load(Ordering::Relaxed)` so every load is data-race-free under the Rust memory
+/// model and satisfies the `SyncedWords` acquire-before-slot contract on all architectures.
 ///
 /// # Safety
 ///
 /// `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
 /// duration of this call.
 #[inline]
-unsafe fn block_differs_full_scalar(
+unsafe fn block_differs_full(
     slots: *const [AtomicU64; 4],
     words: &[AtomicU64; BLOCK_SLOTS],
 ) -> bool {
@@ -130,99 +124,6 @@ unsafe fn block_differs_full_scalar(
         }
     }
     (d0 | d1 | d2 | d3) != 0
-}
-
-/// AVX2 branchless 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block.
-///
-/// Bit-for-bit equivalent to [`block_differs_full_scalar`]: for each slot computes
-/// `((w1 & mask) ^ prev)` where `mask` is `u64::MAX` when `w0 == XBOX_DESC_TOKEN_MAGIC` or
-/// `(w0 & 0xFFFF) == TAG`, and `0` otherwise, OR-accumulating across all 64 slots.
-///
-/// # Memory Ordering (x86-64 TSO / `SyncedWords`)
-///
-/// For each 4-slot group, `v_prev` (the `last_synced` words) is loaded strictly before the
-/// corresponding `(w0, w1)` slot loads, separated by `compiler_fence(Ordering::Acquire)`.
-/// On x86/x86-64 TSO, loads are never reordered past earlier loads, and each naturally
-/// 8-byte-aligned 64-bit element load is hardware-atomic with respect to concurrent 64-bit
-/// stores. Thus every slot read observes memory no older than its paired `last_synced` load,
-/// matching the acquire-before-slot contract of `SyncedWords`.
-///
-/// # Safety
-///
-/// - The caller must verify AVX2 CPU support (`is_x86_feature_detected!("avx2")`).
-/// - `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
-///   duration of this call.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn block_differs_full_avx2(
-    slots: *const [AtomicU64; 4],
-    words: &[AtomicU64; BLOCK_SLOTS],
-) -> bool {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    // SAFETY: Caller verified AVX2 support and that `slots` covers `BLOCK_SLOTS` readable,
-    // 8-byte-aligned `[AtomicU64; 4]` entries (`words` is a live `[AtomicU64; 64]` slice).
-    // `_mm256_loadu_si256` and `_mm_loadu_si128` handle arbitrary alignment (including
-    // 8-byte-aligned non-16/32-byte-aligned pointers).
-    unsafe {
-        let v_xbox_magic = _mm256_set1_epi64x(XBOX_DESC_TOKEN_MAGIC as i64);
-        let v_low16_mask = _mm256_set1_epi64x(0xFFFF);
-        let v_view_tag = _mm256_set1_epi64x(TAG as i64);
-        let mut acc = _mm256_setzero_si256();
-
-        let words_ptr = words.as_ptr();
-        let mut offset = 0usize;
-        while offset < BLOCK_SLOTS {
-            // Load `last_synced` BEFORE slot words (see `SyncedWords` ordering proof above).
-            let v_prev = _mm256_loadu_si256(words_ptr.add(offset).cast::<__m256i>());
-            std::sync::atomic::compiler_fence(Ordering::Acquire);
-
-            let s0 = _mm_loadu_si128(slots.add(offset).cast::<__m128i>());
-            let s1 = _mm_loadu_si128(slots.add(offset + 1).cast::<__m128i>());
-            let s2 = _mm_loadu_si128(slots.add(offset + 2).cast::<__m128i>());
-            let s3 = _mm_loadu_si128(slots.add(offset + 3).cast::<__m128i>());
-
-            // Pair slots into [s0.w0, s0.w1, s2.w0, s2.w1] and [s1.w0, s1.w1, s3.w0, s3.w1],
-            // then unpack within each 128-bit lane to get [w0_0..w0_3] and [w1_0..w1_3].
-            let p02 = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s2, 1);
-            let p13 = _mm256_inserti128_si256(_mm256_castsi128_si256(s1), s3, 1);
-            let v_w0 = _mm256_unpacklo_epi64(p02, p13);
-            let v_w1 = _mm256_unpackhi_epi64(p02, p13);
-
-            let is_magic = _mm256_cmpeq_epi64(v_w0, v_xbox_magic);
-            let is_view = _mm256_cmpeq_epi64(_mm256_and_si256(v_w0, v_low16_mask), v_view_tag);
-            let mask = _mm256_or_si256(is_magic, is_view);
-            let diff = _mm256_xor_si256(_mm256_and_si256(v_w1, mask), v_prev);
-            acc = _mm256_or_si256(acc, diff);
-
-            offset += UNROLL_SLOTS;
-        }
-        _mm256_testz_si256(acc, acc) == 0
-    }
-}
-
-/// Branchless 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block, dispatching to AVX2
-/// when supported at runtime.
-///
-/// # Safety
-///
-/// `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
-/// duration of this call.
-#[inline]
-unsafe fn block_differs_full(
-    slots: *const [AtomicU64; 4],
-    words: &[AtomicU64; BLOCK_SLOTS],
-) -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if has_avx2() {
-        // SAFETY: `has_avx2()` verified AVX2 support; caller guarantees `slots` validity.
-        return unsafe { block_differs_full_avx2(slots, words) };
-    }
-    // SAFETY: Caller guarantees `slots` validity.
-    unsafe { block_differs_full_scalar(slots, words) }
 }
 
 /// Branchless scan of a partial trailing block (`words.len() < BLOCK_SLOTS`).
@@ -1311,19 +1212,19 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
-    fn avx2_block_differs_full_matches_scalar_exhaustively() {
-        if !has_avx2() {
-            return;
-        }
+    fn block_differs_full_matches_slot_diff_exhaustively() {
+        use super::super::view_token::TAG;
+
         let check = |slots: *const [AtomicU64; 4], prev: &[AtomicU64; BLOCK_SLOTS], label: &str| {
             // SAFETY: Test provides `BLOCK_SLOTS` readable, 8-byte-aligned slots.
-            let scalar = unsafe { block_differs_full_scalar(slots, prev) };
-            // SAFETY: `has_avx2()` checked above; `slots` is valid for `BLOCK_SLOTS`.
-            let avx2 = unsafe { block_differs_full_avx2(slots, prev) };
-            assert_eq!(avx2, scalar, "mismatch on {label}");
-            scalar
+            let expected = (0..BLOCK_SLOTS).fold(0u64, |acc, i| {
+                acc | slot_diff(unsafe { &*slots.add(i) }, &prev[i])
+            }) != 0;
+            // SAFETY: `slots` is valid for `BLOCK_SLOTS`.
+            let actual = unsafe { block_differs_full(slots, prev) };
+            assert_eq!(actual, expected, "mismatch on {label}");
+            expected
         };
 
         // Empty block.

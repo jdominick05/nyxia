@@ -11498,9 +11498,9 @@ fn phase_root_uses_directly_indexed_heap_and_reset_clears_flag() {
     // Neither bound root signature nor PSO metadata: fail safe.
     assert!(phase.uses_directly_indexed_heap());
 
-    // Bound empty or table-only root signature: not directly indexed.
+    // Bound empty or table-only root signature WITHOUT PSO metadata: must still fail safe.
     phase.bound = true;
-    assert!(!phase.uses_directly_indexed_heap());
+    assert!(phase.uses_directly_indexed_heap());
     phase.params = vec![
         RootParamMeta::Constants {
             shader_register: 0,
@@ -11516,6 +11516,10 @@ fn phase_root_uses_directly_indexed_heap_and_reset_clears_flag() {
             )],
         },
     ];
+    assert!(phase.uses_directly_indexed_heap());
+
+    // Once known non-bindless PSO metadata is bound, table-only/empty root sig skips full scan.
+    phase.pso_params = Some(Arc::new(phase.params.clone()));
     assert!(!phase.uses_directly_indexed_heap());
 
     // Direct heap roots in either `params` or `pso_params` must trigger full scan.
@@ -11535,6 +11539,9 @@ fn phase_root_uses_directly_indexed_heap_and_reset_clears_flag() {
     phase.bound = false;
     // Known empty PSO metadata still overrides unbound root sig.
     assert!(!phase.uses_directly_indexed_heap());
+    // Dropping PSO metadata restores fail-safe behavior.
+    phase.pso_params = None;
+    assert!(phase.uses_directly_indexed_heap());
 
     // `Reset` clears `uses_directly_indexed_heap`.
     let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());

@@ -522,22 +522,19 @@ impl PhaseRootState {
 
     /// Whether this phase's active root signature or bound PSO can directly index a
     /// shader-visible descriptor heap (`ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]`),
-    /// or lacks known root-signature metadata so a full heap scan is required for soundness.
+    /// or lacks known PSO root-signature metadata so a full heap scan is required for soundness.
     pub(super) fn uses_directly_indexed_heap(&self) -> bool {
         let has_heap_root = |params: &[RootParamMeta]| {
             params
                 .iter()
                 .any(|p| matches!(p, RootParamMeta::ResourceHeap | RootParamMeta::SamplerHeap))
         };
-        if let Some(pso_params) = self.pso_params.as_deref() {
-            if has_heap_root(pso_params) {
-                return true;
-            }
-        } else if !self.bound {
-            // No PSO root-signature metadata and no root signature bound: fail safe.
+        let Some(pso_params) = self.pso_params.as_deref() else {
+            // No PSO root-signature metadata: fail safe even when a table-only root signature is
+            // bound, because the shader's effective root layout is unknown.
             return true;
-        }
-        has_heap_root(&self.params)
+        };
+        has_heap_root(pso_params) || has_heap_root(&self.params)
     }
 
     /// Whether any root argument is bound.
