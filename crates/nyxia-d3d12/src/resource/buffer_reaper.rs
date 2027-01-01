@@ -2291,6 +2291,7 @@ mod tests {
                 num_descriptors: num_slots as usize,
             }),
             com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
         });
         reg.insert(Arc::clone(&entry)).unwrap();
         let _ = base_addr;

@@ -15,6 +15,9 @@ mod system_memory;
 #[cfg(test)]
 mod tests;
 mod watch;
+pub(crate) mod write_fault;
+#[cfg(test)]
+mod write_fault_cost;
 
 pub use clock::{HighResTimerGuard, WindowsClock};
 pub use ipc::{WindowsLocalIpcListener, WindowsPipeStream, connect_windows_local_ipc};

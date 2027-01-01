@@ -414,10 +414,13 @@ fn empty_refused(
     writes.write_runs(&mut refused, |&slot| slot, |_| null);
     let emptied: Vec<ClearedTokenCandidate> = refused
         .iter()
-        .map(|&slot| ClearedTokenCandidate {
-            slot,
-            prev_w1: 0,
-            judged_w1: 0,
+        .map(|&slot| {
+            entry.tracking.note_stale(slot..slot.saturating_add(1));
+            ClearedTokenCandidate {
+                slot,
+                prev_w1: 0,
+                judged_w1: 0,
+            }
         })
         .collect();
     record(entry, null, uses_last_synced, &[], &emptied);
@@ -636,6 +639,7 @@ mod tests {
                 super::super::storage::OwnedHeapBacking::Heap(storage),
             ),
             com_ptr: std::sync::atomic::AtomicUsize::new(0),
+            tracking: Default::default(),
         });
         (entry, host_heap)
     }

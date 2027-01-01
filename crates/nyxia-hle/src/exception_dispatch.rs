@@ -828,6 +828,8 @@ fn is_memory_range_accessible(addr: usize, len: usize, protect_mask: u32) -> boo
     const MEM_COMMIT: u32 = 0x1000;
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_GUARD: u32 = 0x100;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
 
     if len == 0 {
         return true;
@@ -840,11 +842,19 @@ fn is_memory_range_accessible(addr: usize, len: usize, protect_mask: u32) -> boo
     };
     let mut cursor = addr;
     while cursor < end {
-        let Some((base_address, region_size, state, protect)) =
+        let Some((base_address, region_size, state, mut protect)) =
             crate::tls::query_memory_region(cursor)
         else {
             return false;
         };
+        let mut tracked_end = usize::MAX;
+        // A page made read only to learn of writes to it is still writable to its owner.
+        if protect == PAGE_READONLY
+            && let Some(end) = nyxia_os::write_track::tracked_until(cursor)
+        {
+            protect = PAGE_READWRITE;
+            tracked_end = end;
+        }
         if state != MEM_COMMIT
             || (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
             || (protect & protect_mask) == 0
@@ -854,6 +864,7 @@ fn is_memory_range_accessible(addr: usize, len: usize, protect_mask: u32) -> boo
         let Some(region_end) = base_address.checked_add(region_size) else {
             return false;
         };
+        let region_end = region_end.min(tracked_end);
         if cursor < base_address || region_end <= cursor {
             return false;
         }

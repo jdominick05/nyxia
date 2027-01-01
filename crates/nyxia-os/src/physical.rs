@@ -84,6 +84,12 @@ impl PhysicalSection {
                 src.len(),
             );
         }
+        // No guest page was written through, so no fault can have noted this.
+        crate::write_track::section_written(
+            self.inner.view_ptr() as usize,
+            offset as u64,
+            src.len(),
+        );
         Ok(())
     }
 

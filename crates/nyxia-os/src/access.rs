@@ -93,7 +93,14 @@ fn query(addr: usize, end: usize, writable: bool) -> Option<bool> {
                 size_of::<MEMORY_BASIC_INFORMATION>(),
             )
         };
-        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let mut next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        // A page made read only to learn of writes to it is still writable to its owner.
+        if info.Protect == PAGE_READONLY
+            && let Some(end) = crate::write_track::tracked_until(cursor)
+        {
+            info.Protect = PAGE_READWRITE;
+            next = next.min(end);
+        }
         if written == 0
             || info.State != MEM_COMMIT
             || info.Protect & PAGE_GUARD != 0

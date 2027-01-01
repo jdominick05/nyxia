@@ -379,6 +379,7 @@ impl WindowsPhysicalSection {
 
 impl Drop for WindowsPhysicalSection {
     fn drop(&mut self) {
+        crate::write_track::section_gone(self.view_ptr() as usize);
         if !self.view.is_null() {
             // SAFETY: `self.view` was returned by `MapViewOfFile` in `allocate`.
             unsafe {
@@ -653,6 +654,12 @@ impl PlaceholderReservation {
         }
 
         let charge = section.charge_view(len);
+        crate::write_track::view_mapped(
+            start,
+            len,
+            section.inner().view_ptr() as usize,
+            section_offset,
+        );
         self.mapped_views.insert(
             start,
             MappedPlaceholderView {
@@ -715,6 +722,7 @@ impl PlaceholderReservation {
                 self.mapped_views.insert(v_base, view);
                 return Err(OsError::Io(err));
             }
+            crate::write_track::view_unmapped(v_base, view.len);
             self.insert_and_coalesce_free(v_base, view.len)?;
 
             let mut reused = false;
@@ -782,6 +790,7 @@ impl PlaceholderReservation {
                 self.mapped_views.insert(v_base, view);
                 return Err(OsError::Io(err));
             }
+            crate::write_track::view_unmapped(v_base, view.len);
             self.insert_and_coalesce_free(v_base, view.len)?;
             dropped.push(view.section);
         }
@@ -1033,6 +1042,7 @@ impl HostMemory for WindowsMemory {
         prot: MemoryProtection,
     ) -> OsResult<()> {
         let addr = validate_subrange(region, offset, size, self.page_size)?;
+        let _change = crate::write_track::mapping_change(addr, size);
         {
             let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(res) = guard.get_mut(&region.base()) {
@@ -1061,6 +1071,7 @@ impl HostMemory for WindowsMemory {
 
     fn decommit(&self, region: &VirtualRegion, offset: usize, size: usize) -> OsResult<()> {
         let addr = validate_subrange(region, offset, size, self.page_size)?;
+        let _change = crate::write_track::mapping_change(addr, size);
         let mut dropped: Vec<Arc<PhysicalSection>> = Vec::new();
         let placeholder_result = {
             let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
@@ -1120,6 +1131,7 @@ impl HostMemory for WindowsMemory {
         prot: MemoryProtection,
     ) -> OsResult<()> {
         let addr = validate_subrange(region, offset, size, self.page_size)?;
+        let _change = crate::write_track::mapping_change(addr, size);
         {
             let guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(res) = guard.get(&region.base()) {
@@ -1191,6 +1203,7 @@ impl HostMemory for WindowsMemory {
         let range_end = range_base
             .checked_add(len)
             .ok_or(OsError::InvalidArgument("mapping range overflow"))?;
+        let _change = crate::write_track::mapping_change(range_base, len);
 
         // Expand each validated run into exact 64 KiB target slots so every mapped view
         // maintains `len == ALLOCATION_GRANULARITY`. Using a `BTreeMap` handles arbitrary
@@ -1270,6 +1283,7 @@ impl HostMemory for WindowsMemory {
     fn unmap_physical(&self, region: &VirtualRegion, offset: usize, len: usize) -> OsResult<()> {
         let range_base = validate_subrange(region, offset, len, ALLOCATION_GRANULARITY)?;
         let api = load_physical_api()?;
+        let _change = crate::write_track::mapping_change(range_base, len);
         let dropped = {
             let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
             let res = guard
@@ -1288,6 +1302,7 @@ impl HostMemory for WindowsMemory {
         if region.base() == 0 {
             return Err(OsError::InvalidAddress);
         }
+        let _change = crate::write_track::mapping_change(region.base(), region.size());
         let is_placeholder = self
             .placeholders
             .lock()

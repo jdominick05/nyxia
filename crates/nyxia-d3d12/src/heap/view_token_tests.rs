@@ -306,6 +306,7 @@ fn the_table_sync_writes_the_view_a_token_carries() {
         last_synced: vec![0; 4].into(),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     });
     registry.insert(Arc::clone(&entry)).expect("insert");
     assert!(registry.sync_heap_range(&*host, &entry, 0, 4, "test"));

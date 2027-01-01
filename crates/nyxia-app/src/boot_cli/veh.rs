@@ -1092,6 +1092,16 @@ pub(super) mod veh {
         if fault_name(unsafe { (*record_ptr).exception_code }).is_none() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // A write to a page protected to learn of writes is no fault of anyone's: the handler
+        // of `nyxia_os::write_track` lets it through.
+        // SAFETY: as above.
+        let record = unsafe { &*record_ptr };
+        if record.number_parameters >= 2
+            && record.exception_information[0] == 1
+            && nyxia_os::write_track::tracked_until(record.exception_information[1]).is_some()
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         // Windows may call this with the guest's TLS table installed, where a thread local of
         // ours would read and write the title's. The guard installs the host's until the
         // handler returns. It takes no lock and allocates nothing. On a thread without a swap

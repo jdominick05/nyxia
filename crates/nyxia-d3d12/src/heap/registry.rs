@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::align_of;
+use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -557,8 +558,16 @@ pub struct DescriptorRegistry {
     pub(crate) null_root_pages: crate::cmdlist::null_view::NullRootPages,
     /// Threads that large slot scans are split over.
     scan_pool: UploadPreparePool,
+    pub(super) write_tracking: std::sync::OnceLock<super::tracked::Tracking>,
     #[cfg(test)]
     test_counters: DescriptorWriteTestCounters,
+}
+
+/// Outcome of visiting one shader-visible heap during a submission sync.
+pub(super) struct HeapVisit {
+    pub(super) covered: bool,
+    #[allow(dead_code)]
+    pub(super) left: Vec<(u32, u32)>,
 }
 
 impl Default for DescriptorRegistry {
@@ -841,6 +850,7 @@ impl DescriptorRegistry {
             memory_pinner: RwLock::new(None),
             null_root_pages: Default::default(),
             scan_pool: new_scan_pool(),
+            write_tracking: Default::default(),
             #[cfg(test)]
             test_counters: DescriptorWriteTestCounters::default(),
         }
@@ -1446,39 +1456,92 @@ impl DescriptorRegistry {
         count: u32,
         source: &'static str,
     ) -> bool {
+        self.sync_heap_range_observed(
+            host,
+            entry,
+            start_slot,
+            count,
+            source,
+            &mut Vec::new(),
+            None,
+        )
+    }
+
+    /// [`Self::sync_heap_range`], adding to `left` the slots it left out because another sync
+    /// changed them meanwhile (the host may hold something older than the guest wrote there),
+    /// and telling `differing_slots` the slots that the scan found to differ from the last sync.
+    pub(super) fn sync_heap_range_observed(
+        &self,
+        host: &dyn HostGpu,
+        entry: &HeapEntry,
+        start_slot: u32,
+        count: u32,
+        source: &'static str,
+        left: &mut Vec<u32>,
+        differing_slots: Option<&mut Vec<u32>>,
+    ) -> bool {
         if count == 0 {
             return true;
         }
-        let Some(host_heap) = entry.host_heap_id() else {
+        if entry.host_heap_id().is_none() || null_descriptor_for_heap(entry.desc.ty).is_none() {
             return false;
-        };
-        let Some(null_desc) = null_descriptor_for_heap(entry.desc.ty) else {
-            return false;
-        };
+        }
         let Some(end_slot) = start_slot.checked_add(count) else {
             return false;
         };
         if end_slot > entry.desc.num_descriptors {
             return false;
         }
+        let run = start_slot..end_slot;
+        self.sync_heap_runs(host, entry, &[run], source, left, differing_slots)
+    }
+
+    /// [`Self::sync_heap_range_observed`] for several runs of slots, sorted and without overlap:
+    /// one query and pin of the memory from the first to the last, and one commit of what all of
+    /// them found.
+    pub(super) fn sync_heap_runs(
+        &self,
+        host: &dyn HostGpu,
+        entry: &HeapEntry,
+        runs: &[Range<u32>],
+        source: &'static str,
+        _left: &mut Vec<u32>,
+        differing_slots: Option<&mut Vec<u32>>,
+    ) -> bool {
+        let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+            return true;
+        };
+        let (start_slot, end_slot) = (first.start, last.end);
+        let Some(host_heap) = entry.host_heap_id() else {
+            return false;
+        };
+        let Some(null_desc) = null_descriptor_for_heap(entry.desc.ty) else {
+            return false;
+        };
+        if start_slot >= end_slot || end_slot > entry.desc.num_descriptors {
+            return false;
+        }
+        let count: u64 = runs.iter().map(|run| u64::from(run.end - run.start)).sum();
         let is_owned = matches!(entry.cpu_backing, HeapCpuBacking::Owned(_));
         let mut found = Found::default();
         let (uses_last_synced, read_all) = match &entry.cpu_backing {
             HeapCpuBacking::Owned(storage) => {
-                let s = start_slot as usize;
-                let e = end_slot as usize;
                 let last_synced = entry.last_synced.as_slice();
-                let slice = storage.get_range(s..e);
-                let read_all = slice.is_some();
-                if let Some(slice) = slice {
+                let mut read_all = true;
+                for run in runs {
+                    let Some(slice) = storage.get_range(run.start as usize..run.end as usize)
+                    else {
+                        read_all = false;
+                        continue;
+                    };
                     // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]` wrapping
                     // `[AtomicU64; 4]` with identical size and alignment.
                     let ptr = slice.as_ptr().cast::<[AtomicU64; 4]>();
                     scan_slots(
                         &self.scan_pool,
                         ptr,
-                        start_slot,
-                        count,
+                        run.start,
+                        run.end - run.start,
                         last_synced,
                         is_owned,
                         &mut found,
@@ -1492,7 +1555,8 @@ impl DescriptorRegistry {
                 else {
                     return false;
                 };
-                let Some(range_len) = (count as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                let Some(range_len) =
+                    ((end_slot - start_slot) as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
                 else {
                     return false;
                 };
@@ -1516,21 +1580,29 @@ impl DescriptorRegistry {
                 }
                 let readable_runs =
                     self.readable_placed_runs(backing.address, range_start, range_end, start_slot);
+                let mut slots_read = 0u64;
                 let last_synced = entry.last_synced.as_slice();
                 for &(sub_addr, sub_slot, sub_count, _) in &readable_runs {
-                    scan_slots(
-                        &self.scan_pool,
-                        sub_addr as *const [AtomicU64; 4],
-                        sub_slot,
-                        sub_count,
-                        last_synced,
-                        false,
-                        &mut found,
-                    );
+                    let sub_end = sub_slot + sub_count;
+                    let from = runs.partition_point(|run| run.end <= sub_slot);
+                    for run in runs[from..].iter().take_while(|run| run.start < sub_end) {
+                        let first = run.start.max(sub_slot);
+                        let read = run.end.min(sub_end) - first;
+                        let skipped = (first - sub_slot) as usize * DESCRIPTOR_HANDLE_INCREMENT;
+                        scan_slots(
+                            &self.scan_pool,
+                            (sub_addr + skipped) as *const [AtomicU64; 4],
+                            first,
+                            read,
+                            last_synced,
+                            false,
+                            &mut found,
+                        );
+                        slots_read += u64::from(read);
+                    }
                 }
-                let slots_read: u64 = readable_runs.iter().map(|run| u64::from(run.2)).sum();
                 drop(readable_runs);
-                (!last_synced.is_empty(), slots_read == u64::from(count))
+                (!last_synced.is_empty(), slots_read == count)
             }
         };
         let Found {
@@ -1538,6 +1610,27 @@ impl DescriptorRegistry {
             mut cleared,
             ..
         } = found;
+        if let Some(found) = differing_slots {
+            found.extend(changed.iter().map(|c| c.slot));
+            found.extend(cleared.iter().map(|c| c.slot));
+        }
+        // Table, copy and clear syncs read small ranges again and again; what changes is said by
+        // the syncs of whole heaps.
+        if !(changed.is_empty() && cleared.is_empty())
+            && matches!(source, "heap_scan" | "dirty_page")
+            && let HeapCpuBacking::Placed(backing) = &entry.cpu_backing
+            && (self.tracks_writes() || crate::frame_cost::enabled())
+        {
+            let slots = changed.iter().map(|c| c.slot);
+            let (pages, first_in_frame) = super::tracked::changed_pages(
+                entry,
+                backing.address,
+                slots.chain(cleared.iter().map(|c| c.slot)),
+                crate::frame_cost::current_frame(),
+            );
+            self.note_changed_pages(pages);
+            crate::frame_cost::add_descriptor_changed_pages(pages, first_in_frame);
+        }
         if changed.is_empty() && cleared.is_empty() {
             return read_all;
         }
@@ -1759,7 +1852,11 @@ impl DescriptorRegistry {
         };
         let mut covered = HashSet::new();
         for entry in snapshot {
-            if let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing
+            if let Some(visit) = self.sync_written(host, &entry, true) {
+                if visit.covered {
+                    covered.insert(Arc::as_ptr(&entry) as usize);
+                }
+            } else if let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing
                 && backing.is_watched()
             {
                 if self.sync_watched_heap(host, &entry, backing) {
@@ -1879,6 +1976,7 @@ impl DescriptorRegistry {
                 continue;
             }
             for s in matching {
+                entry.tracking.note_stale(s..s.saturating_add(1));
                 entry.set_last_synced_word(s, RETIRED_LAST_SYNCED_SENTINEL);
             }
         }
@@ -1990,6 +2088,7 @@ impl DescriptorRegistry {
                         {
                             cell.write_words([0; 4]);
                         }
+                        entry.tracking.note_stale(s..s.saturating_add(1));
                         entry.set_last_synced_word(s, 0);
                         scrubbed_total += 1;
                     }
@@ -2006,6 +2105,7 @@ impl DescriptorRegistry {
                     {
                         cell.write_words([0; 4]);
                     }
+                    entry.tracking.note_stale(s..s.saturating_add(1));
                     entry.set_last_synced_word(s, 0);
                     scrubbed_total += 1;
                 }
@@ -2080,6 +2180,7 @@ impl DescriptorRegistry {
             matching.sort_unstable();
             matching.dedup();
             for s in matching {
+                entry.tracking.note_stale(s..s.saturating_add(1));
                 entry.set_last_synced_word(s, RETIRED_LAST_SYNCED_SENTINEL);
             }
         }
@@ -2203,6 +2304,7 @@ impl DescriptorRegistry {
                         {
                             cell.write_words([0; 4]);
                         }
+                        entry.tracking.note_stale(s..s.saturating_add(1));
                         entry.set_last_synced_word(s, 0);
                         scrubbed_total += 1;
                     }
@@ -2220,6 +2322,7 @@ impl DescriptorRegistry {
                     {
                         cell.write_words([0; 4]);
                     }
+                    entry.tracking.note_stale(s..s.saturating_add(1));
                     entry.set_last_synced_word(s, 0);
                     scrubbed_total += 1;
                 }
@@ -2410,6 +2513,7 @@ pub(crate) fn new_test_heap_entry(host: &Arc<dyn HostGpu>, count: u32) -> Arc<He
         last_synced: Default::default(),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     })
 }
 

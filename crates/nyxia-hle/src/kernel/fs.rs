@@ -647,6 +647,8 @@ impl KernelContext {
 
     /// Read up to `buf.len()` bytes sequentially from file `handle`, advancing its cursor.
     pub fn read_file(&self, handle: u64, buf: &mut [u8]) -> HleResult<u32> {
+        // The host kernel may write the buffer itself, which fails on a write-tracked page.
+        let _writing = nyxia_os::write_track::host_write(buf.as_mut_ptr() as usize, buf.len());
         let h = HleHandle::from_raw(handle);
         let state = match self.handles.get_file(h) {
             Ok(s) => s,
@@ -713,6 +715,7 @@ impl KernelContext {
     /// Returns `(bytes_read, is_eof)` where `is_eof` is `true` when `offset >= size`
     /// and `!buf.is_empty()`.
     pub fn read_file_at(&self, handle: u64, offset: u64, buf: &mut [u8]) -> HleResult<(u32, bool)> {
+        let _writing = nyxia_os::write_track::host_write(buf.as_mut_ptr() as usize, buf.len());
         let h = HleHandle::from_raw(handle);
         let state = match self.handles.get_file(h) {
             Ok(s) => s,

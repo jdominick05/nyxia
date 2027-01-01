@@ -1182,6 +1182,9 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
     let descriptors = Arc::new(DescriptorRegistry::new());
     if device_origin == DeviceOrigin::Xbox {
         descriptors.set_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone());
+        if let Some(mode) = crate::heap::WriteTrackingMode::from_env() {
+            descriptors.set_write_tracking(nyxia_os::write_track::default_write_tracker(), mode);
+        }
     }
     deferred_buffer_reaper.attach_descriptors(&descriptors);
     let deferred_texture_reaper = Arc::new(DeferredTextureReaper::with_descriptors_and_timeline(

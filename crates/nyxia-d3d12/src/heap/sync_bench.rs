@@ -364,6 +364,7 @@ impl Bench {
             last_synced: vec![0; SLOTS as usize].into(),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
             com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
         });
         registry.try_insert(Arc::clone(&entry)).expect("insert");
         let usage = TextureUsage {

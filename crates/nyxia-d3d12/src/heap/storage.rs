@@ -466,6 +466,8 @@ pub struct HeapEntry {
     pub(crate) last_synced: super::SyncedWords,
     pub(crate) cpu_backing: HeapCpuBacking,
     pub(crate) com_ptr: AtomicUsize,
+    /// Which of a placed heap's pages were written, where that is tracked.
+    pub(crate) tracking: super::tracked::HeapTracking,
 }
 
 impl HeapEntry {
@@ -868,6 +870,7 @@ impl HeapEntry {
             last_synced: Default::default(),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(Box::new([]))),
             com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
         }
     }
 

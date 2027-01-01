@@ -7169,6 +7169,7 @@ fn shadow_arena_1096_graphics_root_uav_without_promotion_restores_indirect_chunk
             last_reconciled_shadow_gen: AtomicU64::new(0),
             last_synced: Default::default(),
             com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
         });
         let mut rec = cl.state.recording.lock().unwrap();
         rec.end_pass_if_active(&*host);

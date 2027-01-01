@@ -304,6 +304,10 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_148(
             None => Some(None),
         };
         if let Some(mut range_guard) = reserve_result {
+            // Without an importer there is no guard to keep write tracking off these pages.
+            if range_guard.is_none() {
+                nyxia_os::write_track::device_access(usable_base, usable_size_usize);
+            }
             // SAFETY: `[usable_base .. usable_base + usable_size_usize)` is owned by
             // `cpu_backing` (which remains committed and CPU-accessible until after GPU completion
             // and `destroy_buffer`, or leaked on quiesce failure), non-physical, reserved in

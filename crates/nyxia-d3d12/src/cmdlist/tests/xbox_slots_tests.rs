@@ -2918,6 +2918,7 @@ fn xbox_slot_148_reset_invalidates_and_scrubs_shader_visible_descriptors() {
             cpu_ptr,
         )),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     });
     let _heap_id = env
         .descriptors

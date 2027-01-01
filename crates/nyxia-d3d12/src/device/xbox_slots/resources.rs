@@ -545,6 +545,9 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                                 );
                                                 let mut range_guard = range_guard;
                                                 range_guard.mark_guest_import();
+                                                range_guard.used_as(
+                                                    nyxia_os::write_track::DeviceUse::PlacedBuffer,
+                                                );
                                                 dev.state.buffer_addrs.insert(
                                                     effective_va,
                                                     rd.width,
