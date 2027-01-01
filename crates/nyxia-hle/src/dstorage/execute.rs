@@ -16,6 +16,7 @@ use super::abi::{
     DSTORAGE_REQUEST_SOURCE_MEMORY, DStorageRequest, DStorageRequestSourceFileXbox, E_HANDLE_EOF,
     E_NOTIMPL, MAX_DSTORAGE_REQUEST_BYTES,
 };
+use super::notify::{notify_guest_write, notify_physical_write};
 use super::queue::{DStorageFileObject, DStorageRequestResult, QueuedRequestXbox};
 use super::telemetry::{DStorageDecompressKind, record_decompress_duration};
 
@@ -152,7 +153,10 @@ pub(super) fn execute_request(req: &DStorageRequest) -> i32 {
             let dst_slice =
                 unsafe { std::slice::from_raw_parts_mut(dst.buffer as *mut u8, read_len) };
             match file.vfs.read_at(&file.handle, src.offset, dst_slice) {
-                Ok(n) if n == read_len => S_OK,
+                Ok(n) if n == read_len => {
+                    notify_guest_write(dst.buffer as u64, read_len);
+                    S_OK
+                }
                 Ok(_) => E_HANDLE_EOF,
                 Err(_) => E_FAIL,
             }
@@ -176,6 +180,7 @@ pub(super) fn execute_request(req: &DStorageRequest) -> i32 {
             unsafe {
                 std::ptr::copy(src.source as *const u8, dst.buffer as *mut u8, copy_len);
             }
+            notify_guest_write(dst.buffer as u64, copy_len);
             S_OK
         }
         _ => E_INVALIDARG,
@@ -287,6 +292,7 @@ unsafe fn unpack_zlib_to_virtual(
             // SAFETY: `written <= dst_len`, the caller vouches for the destination, and `staging`
             // is host memory of its own.
             unsafe { std::ptr::copy_nonoverlapping(unpacked.as_ptr(), dst_ptr, written) };
+            notify_guest_write(dst_ptr as u64, written);
             DStorageRequestResult::OK
         }
         Err(hr) => {
@@ -668,7 +674,10 @@ fn execute_bcpack_request_xbox(
             return DStorageRequestResult::err(E_POINTER, "null_dst_page_array", 0);
         };
         match write_physical_pages(dst_pfns, queued.dst_page_offset, decompressed) {
-            Ok(()) => DStorageRequestResult::OK,
+            Ok(()) => {
+                notify_physical_write(dst_pfns, queued.dst_page_offset, decompressed.len());
+                DStorageRequestResult::OK
+            }
             Err(err) => map_physical_io_error(err, true),
         }
     } else {
@@ -676,6 +685,7 @@ fn execute_bcpack_request_xbox(
         // and pinned for this write (or verified host memory in untracked tests).
         let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
         dst_slice.copy_from_slice(decompressed);
+        notify_guest_write(dst_ptr as u64, dst_len);
         DStorageRequestResult::OK
     }
 }
@@ -802,7 +812,11 @@ pub(super) fn execute_request_xbox(
                     // writable, and pinned (`src_len <= dst_len`).
                     let dst_slice =
                         unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, src_len) };
-                    read_file_into_xbox(src, dst_slice)
+                    let res = read_file_into_xbox(src, dst_slice);
+                    if res.hr == S_OK {
+                        notify_guest_write(dst_ptr as u64, src_len);
+                    }
+                    res
                 }
                 1 => {
                     // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
@@ -831,6 +845,7 @@ pub(super) fn execute_request_xbox(
                         unsafe {
                             std::ptr::copy(src_ptr as *const u8, dst_ptr as *mut u8, src_len);
                         }
+                        notify_guest_write(dst_ptr as u64, src_len);
                     }
                     DStorageRequestResult::OK
                 }
@@ -857,7 +872,10 @@ pub(super) fn execute_request_xbox(
                     queued.src_page_offset,
                     &mut dst_slice[..src_len],
                 ) {
-                    Ok(()) => DStorageRequestResult::OK,
+                    Ok(()) => {
+                        notify_guest_write(dst_ptr as u64, src_len);
+                        DStorageRequestResult::OK
+                    }
                     Err(err) => map_physical_io_error(err, false),
                 };
             }
@@ -970,7 +988,10 @@ pub(super) fn execute_request_xbox(
 
     if !opts.zlib_decompress() {
         return match write_physical_pages(dst_pfns, queued.dst_page_offset, src_pinned.bytes) {
-            Ok(()) => DStorageRequestResult::OK,
+            Ok(()) => {
+                notify_physical_write(dst_pfns, queued.dst_page_offset, src_pinned.bytes.len());
+                DStorageRequestResult::OK
+            }
             Err(err) => map_physical_io_error(err, true),
         };
     }
@@ -981,7 +1002,10 @@ pub(super) fn execute_request_xbox(
         Err(hr) => return DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64),
     };
     match write_physical_pages(dst_pfns, queued.dst_page_offset, &decompressed[..written]) {
-        Ok(()) => DStorageRequestResult::OK,
+        Ok(()) => {
+            notify_physical_write(dst_pfns, queued.dst_page_offset, written);
+            DStorageRequestResult::OK
+        }
         Err(err) => map_physical_io_error(err, true),
     }
 }

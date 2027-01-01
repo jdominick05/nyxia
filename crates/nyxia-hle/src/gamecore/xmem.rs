@@ -230,6 +230,10 @@ pub(super) struct XMemState {
     active_physical_pages: u64,
     /// Non-empty disjoint mapped intervals (`base -> len`).
     pub(super) mappings: BTreeMap<usize, usize>,
+    /// Reverse index from 64 KiB-aligned guest VA to its currently mapped PFN.
+    va_to_pfn: HashMap<usize, u64>,
+    /// Reverse index from live PFN to every 64 KiB-aligned guest VA currently mapped to it.
+    pfn_to_vas: HashMap<u64, Vec<usize>>,
     next_page_id: u64,
     allocated_virtual_bytes: u64,
     allocated_physical_bytes: u64,
@@ -284,6 +288,71 @@ impl XMemState {
         Some((Arc::clone(&chunk.backing), page_idx))
     }
 
+    fn unmap_va_pfn_range(&mut self, start: usize, end: usize) {
+        if start >= end || self.va_to_pfn.is_empty() {
+            return;
+        }
+        let aligned_start = start & !(XMEM_PAGE_SIZE_DEFAULT - 1);
+        let aligned_end = end
+            .saturating_add(XMEM_PAGE_SIZE_DEFAULT - 1)
+            .checked_div(XMEM_PAGE_SIZE_DEFAULT)
+            .map_or(usize::MAX, |pages| {
+                pages.saturating_mul(XMEM_PAGE_SIZE_DEFAULT)
+            });
+        if aligned_end.saturating_sub(aligned_start) / XMEM_PAGE_SIZE_DEFAULT <= 64 {
+            let mut page = aligned_start;
+            while page < aligned_end {
+                if let Some(pfn) = self.va_to_pfn.remove(&page)
+                    && let Some(vas) = self.pfn_to_vas.get_mut(&pfn)
+                {
+                    vas.retain(|&v| v != page);
+                    if vas.is_empty() {
+                        self.pfn_to_vas.remove(&pfn);
+                    }
+                }
+                let Some(next) = page.checked_add(XMEM_PAGE_SIZE_DEFAULT) else {
+                    break;
+                };
+                page = next;
+            }
+        } else {
+            let removed: Vec<(usize, u64)> = self
+                .va_to_pfn
+                .iter()
+                .filter_map(|(&va, &pfn)| {
+                    (va >= aligned_start && va < aligned_end).then_some((va, pfn))
+                })
+                .collect();
+            for (va, pfn) in removed {
+                self.va_to_pfn.remove(&va);
+                if let Some(vas) = self.pfn_to_vas.get_mut(&pfn) {
+                    vas.retain(|&v| v != va);
+                    if vas.is_empty() {
+                        self.pfn_to_vas.remove(&pfn);
+                    }
+                }
+            }
+        }
+    }
+
+    fn bind_va_pfn(&mut self, page_va: usize, pfn: u64) {
+        if let Some(old_pfn) = self.va_to_pfn.insert(page_va, pfn) {
+            if old_pfn == pfn {
+                return;
+            }
+            if let Some(vas) = self.pfn_to_vas.get_mut(&old_pfn) {
+                vas.retain(|&v| v != page_va);
+                if vas.is_empty() {
+                    self.pfn_to_vas.remove(&old_pfn);
+                }
+            }
+        }
+        let vas = self.pfn_to_vas.entry(pfn).or_default();
+        if !vas.contains(&page_va) {
+            vas.push(page_va);
+        }
+    }
+
     fn free_pfn(&mut self, pfn: u64) -> bool {
         if pfn == 0 {
             return false;
@@ -296,6 +365,13 @@ impl XMemState {
         }
         if chunk.live_count == 0 {
             self.physical_chunks.remove(&start_pfn);
+        }
+        if let Some(vas) = self.pfn_to_vas.remove(&pfn) {
+            for va in vas {
+                if self.va_to_pfn.get(&va).copied() == Some(pfn) {
+                    self.va_to_pfn.remove(&va);
+                }
+            }
         }
         self.active_physical_pages = self.active_physical_pages.saturating_sub(1);
         self.allocated_physical_bytes = self
@@ -330,6 +406,73 @@ pub(crate) fn validate_physical_pages(
         }
     }
     Ok(())
+}
+
+/// Resolve all currently mapped guest virtual address ranges covered by a physical-page write
+/// of `byte_len` bytes starting at `byte_offset` across `pfns`.
+///
+/// Adjacent or overlapping resolved ranges are sorted and coalesced before returning. The
+/// `XMEM_STATE` mutex is released before returning so callers never invoke callbacks under the lock.
+pub(crate) fn mapped_ranges_for_physical_write(
+    pfns: &[u64],
+    byte_offset: usize,
+    byte_len: usize,
+) -> Vec<(u64, usize)> {
+    if byte_len == 0 {
+        return Vec::new();
+    }
+    let Some(end_off) = byte_offset.checked_add(byte_len) else {
+        return Vec::new();
+    };
+    let start_page = byte_offset / XMEM_PAGE_SIZE_DEFAULT;
+    let end_page = end_off.div_ceil(XMEM_PAGE_SIZE_DEFAULT);
+    if start_page >= end_page || end_page > pfns.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    {
+        let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pfn_to_vas.is_empty() {
+            return Vec::new();
+        }
+        let mut remaining = byte_len;
+        let mut cur_page_off = byte_offset % XMEM_PAGE_SIZE_DEFAULT;
+        for &pfn in &pfns[start_page..end_page] {
+            let take = (XMEM_PAGE_SIZE_DEFAULT - cur_page_off).min(remaining);
+            if let Some(vas) = guard.pfn_to_vas.get(&pfn) {
+                for &base_va in vas {
+                    if let Some(va) = (base_va as u64).checked_add(cur_page_off as u64)
+                        && va != 0
+                        && take > 0
+                    {
+                        out.push((va, take));
+                    }
+                }
+            }
+            remaining -= take;
+            cur_page_off = 0;
+        }
+    }
+    if out.len() <= 1 {
+        return out;
+    }
+    out.sort_unstable_by_key(|&(va, len)| (va, len));
+    let mut write = 0usize;
+    for read in 1..out.len() {
+        let (next_va, next_len) = out[read];
+        let (cur_va, cur_len) = out[write];
+        let cur_end = cur_va.saturating_add(cur_len as u64);
+        let next_end = next_va.saturating_add(next_len as u64);
+        if next_va <= cur_end {
+            out[write].1 =
+                usize::try_from(cur_end.max(next_end).saturating_sub(cur_va)).unwrap_or(cur_len);
+        } else {
+            write += 1;
+            out[write] = (next_va, next_len);
+        }
+    }
+    out.truncate(write + 1);
+    out
 }
 
 /// Write `src` across the 64 KiB physical pages listed in `pfns`, starting at `byte_offset`.
@@ -501,6 +644,12 @@ fn xmem_trace(render: impl FnOnce() -> String) {
     }
 }
 
+#[cfg(test)]
+pub(crate) enum XMemMappingOp {
+    Map { start: usize, len: usize },
+    Unmap { start: usize, end: usize },
+}
+#[cfg(not(test))]
 pub(super) enum XMemMappingOp {
     Map { start: usize, len: usize },
     Unmap { start: usize, end: usize },
@@ -541,8 +690,34 @@ pub(super) fn xmem_remove_mappings_in_range(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn xmem_apply_mapping_ops(ops: &[XMemMappingOp]) {
+    xmem_apply_mapping_ops_with_pfns(ops, &[]);
+}
+
+#[cfg(not(test))]
 pub(super) fn xmem_apply_mapping_ops(ops: &[XMemMappingOp]) {
-    if ops.is_empty() {
+    xmem_apply_mapping_ops_with_pfns(ops, &[]);
+}
+
+#[cfg(test)]
+pub(crate) fn xmem_apply_mapping_ops_with_pfns(
+    ops: &[XMemMappingOp],
+    pfn_bindings: &[(usize, u64)],
+) {
+    xmem_apply_mapping_ops_with_pfns_inner(ops, pfn_bindings);
+}
+
+#[cfg(not(test))]
+pub(super) fn xmem_apply_mapping_ops_with_pfns(
+    ops: &[XMemMappingOp],
+    pfn_bindings: &[(usize, u64)],
+) {
+    xmem_apply_mapping_ops_with_pfns_inner(ops, pfn_bindings);
+}
+
+fn xmem_apply_mapping_ops_with_pfns_inner(ops: &[XMemMappingOp], pfn_bindings: &[(usize, u64)]) {
+    if ops.is_empty() && pfn_bindings.is_empty() {
         return;
     }
     let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -550,14 +725,21 @@ pub(super) fn xmem_apply_mapping_ops(ops: &[XMemMappingOp]) {
         match *op {
             XMemMappingOp::Unmap { start, end } => {
                 xmem_remove_mappings_in_range(&mut guard.mappings, start, end);
+                guard.unmap_va_pfn_range(start, end);
             }
             XMemMappingOp::Map { start, len } => {
                 let end = start.saturating_add(len);
                 xmem_remove_mappings_in_range(&mut guard.mappings, start, end);
+                guard.unmap_va_pfn_range(start, end);
                 if len > 0 {
                     guard.mappings.insert(start, len);
                 }
             }
+        }
+    }
+    for &(page_va, pfn) in pfn_bindings {
+        if page_va != 0 && pfn != 0 {
+            guard.bind_va_pfn(page_va, pfn);
         }
     }
 }
@@ -1211,7 +1393,14 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
                         len: run.len,
                     });
                 }
-                xmem_apply_mapping_ops(&ops);
+                xmem_apply_mapping_ops_with_pfns(
+                    &ops,
+                    &pfns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &pfn)| (va + i * XMEM_PAGE_SIZE_DEFAULT, pfn))
+                        .collect::<Vec<_>>(),
+                );
                 trace_result(va);
                 return va as *mut c_void;
             }
@@ -1454,6 +1643,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
         trace_result(0);
         return 0;
     }
+    let physical_changes_applied = !failed && !changes.is_empty();
     if failed {
         ops.clear();
         others.clear();
@@ -1496,7 +1686,22 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
     }
     // Record what was carried out, also when a page outside physical reservations failed after
     // other pages, so that the tracked mappings stay consistent with the kernel's state.
-    xmem_apply_mapping_ops(&ops);
+    let pfn_bindings: Vec<(usize, u64)> = if physical_changes_applied {
+        if let Some(pfns) = pfns.as_ref() {
+            vas.iter()
+                .enumerate()
+                .filter_map(|(idx, &va)| {
+                    (target_kinds.get(idx) == Some(&Some(true)) && pfns[idx] != 0)
+                        .then_some((va, pfns[idx]))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    xmem_apply_mapping_ops_with_pfns(&ops, &pfn_bindings);
     if failed {
         if let Some((reason, index, va)) = fail_diag {
             emit_xmem_diag_warn(|t_ms| {

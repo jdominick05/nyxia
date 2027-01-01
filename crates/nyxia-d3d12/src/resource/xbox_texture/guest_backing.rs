@@ -182,6 +182,11 @@ pub(crate) struct XboxTextureGuestBacking {
     watch: OnceLock<super::super::upload_watch::Watch>,
     /// No descriptor refers to the texture.
     unreferred: AtomicBool,
+    /// A DirectStorage completion wrote into this backing's guest VA range since the last scan.
+    ///
+    /// Forces content hash/baseline re-verification on the next upload check even when the
+    /// committed readable prefix length did not grow.
+    dstorage_dirty: AtomicBool,
     tracker_binding: OnceLock<Arc<TrackerBinding>>,
     destroyed: AtomicBool,
     /// Coordinates [`super::TextureUploadBatch`] recording/submission against
@@ -266,6 +271,7 @@ impl XboxTextureGuestBacking {
             may_wait: AtomicBool::new(false),
             watch: OnceLock::new(),
             unreferred: AtomicBool::new(false),
+            dstorage_dirty: AtomicBool::new(false),
             tracker_binding: OnceLock::new(),
             destroyed: AtomicBool::new(false),
             batch_gate: (Mutex::new(BatchGateState::default()), Condvar::new()),
@@ -379,10 +385,27 @@ impl XboxTextureGuestBacking {
         );
     }
 
-    /// Never uploaded, or with subresources still to come. A descriptor reference lists such a
-    /// texture without comparing it first.
+    /// Never uploaded, with subresources still to come, or freshly written by DirectStorage.
+    /// A descriptor reference lists such a texture without comparing it first.
     pub(crate) fn awaits_content(&self) -> bool {
-        self.upload_count.load(Ordering::Acquire) == 0 || self.has_pending_unpopulated()
+        self.upload_count.load(Ordering::Acquire) == 0
+            || self.has_pending_unpopulated()
+            || self.dstorage_dirty.load(Ordering::Acquire)
+    }
+
+    /// Mark this backing as having received a DirectStorage write overlapping its guest VA range.
+    ///
+    /// Resets `clean_submit_streak` so it leaves cold queues immediately.
+    #[inline]
+    pub(crate) fn mark_dstorage_dirty(&self) {
+        self.dstorage_dirty.store(true, Ordering::Release);
+        self.record_dirty_upload();
+    }
+
+    /// Return `true` when DirectStorage reported a write into this backing since its last scan.
+    #[inline]
+    pub(crate) fn is_dstorage_dirty(&self) -> bool {
+        self.dstorage_dirty.load(Ordering::Acquire)
     }
 
     /// [`Self::upload_dirty_subresources`] for a backing on the list.
@@ -1819,6 +1842,7 @@ impl XboxTextureGuestBacking {
         if !self.layout.is_tiled()
             || self.ever_mapped.load(Ordering::Acquire)
             || self.map_count.load(Ordering::Acquire) > 0
+            || self.dstorage_dirty.load(Ordering::Acquire)
         {
             return self.prepare_dirty_upload(host, inline_trace, owner_resource);
         }
@@ -1829,6 +1853,9 @@ impl XboxTextureGuestBacking {
             self.record_clean_scan();
             return Ok(None);
         };
+        // Clear strictly before reading `guest_bytes` so a concurrent DirectStorage completion
+        // either precedes this read (and is observed below) or follows it (and re-arms the flag).
+        self.dstorage_dirty.store(false, Ordering::Release);
         // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
         // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
         let guest_bytes =
@@ -2098,6 +2125,9 @@ impl XboxTextureGuestBacking {
             self.record_clean_scan();
             return Ok(None);
         };
+        // Clear strictly before reading `guest_bytes` so a concurrent DirectStorage completion
+        // either precedes this read (and is observed below) or follows it (and re-arms the flag).
+        self.dstorage_dirty.store(false, Ordering::Release);
         // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
         // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
         let guest_bytes =
@@ -2202,6 +2232,7 @@ impl XboxTextureGuestBacking {
         if !self.layout.is_tiled()
             || self.ever_mapped.load(Ordering::Acquire)
             || self.map_count.load(Ordering::Acquire) > 0
+            || self.dstorage_dirty.load(Ordering::Acquire)
         {
             return self.upload_dirty_subresources(host);
         }
@@ -2275,6 +2306,9 @@ impl XboxTextureGuestBacking {
             }
             return Ok(0);
         };
+        // Clear strictly before reading `guest_bytes` so a concurrent DirectStorage completion
+        // either precedes this read (and is observed below) or follows it (and re-arms the flag).
+        self.dstorage_dirty.store(false, Ordering::Release);
         // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
         // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
         let guest_bytes =

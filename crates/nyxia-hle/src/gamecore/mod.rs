@@ -27,8 +27,13 @@ pub use self::xmem::{
     xmem_alloc_through_title_hooks, xmem_free_guest,
 };
 pub(crate) use self::xmem::{
-    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, validate_physical_pages,
-    win64_xmem_allocate_physical_pages, win64_xmem_free_physical_pages, write_physical_pages,
+    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, mapped_ranges_for_physical_write,
+    read_physical_pages, validate_physical_pages, win64_xmem_allocate_physical_pages,
+    win64_xmem_free_physical_pages, write_physical_pages,
+};
+#[cfg(test)]
+pub(crate) use self::xmem::{
+    XMemMappingOp, xmem_apply_mapping_ops, xmem_apply_mapping_ops_with_pfns,
 };
 
 use self::d3d12_xs::{

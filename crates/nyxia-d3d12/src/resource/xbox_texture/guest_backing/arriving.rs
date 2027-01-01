@@ -135,7 +135,7 @@ impl XboxTextureGuestBacking {
 
     /// Something of the texture was just sent, or it is referred to again: its turn should come
     /// soon.
-    fn note_send(&self) {
+    pub(crate) fn note_send(&self) {
         if let Some(watch) = self.watch.get() {
             // A mapped texture is compared as it is unmapped and at submissions.
             watch.join(|| {
@@ -158,8 +158,9 @@ impl XboxTextureGuestBacking {
             return;
         }
         if referred {
-            // It aged while it was passed over: what still waits is due on the hot list again.
-            if self.has_pending_unpopulated() {
+            // It aged while it was passed over: what still waits (or received a DirectStorage write)
+            // is due on the hot list again.
+            if self.has_pending_unpopulated() || self.is_dstorage_dirty() {
                 self.record_dirty_upload();
                 self.notify_tracker_reclassify();
             }

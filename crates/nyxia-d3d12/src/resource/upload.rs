@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
+use gantry_host_api::resource::MemoryClass;
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
 use super::upload_buckets::{
@@ -17,6 +18,7 @@ use super::upload_buckets::{
 };
 use super::upload_pool::UploadPreparePool;
 use super::upload_watch::{WatchList, presented_frames};
+use super::va_index::{VaRangeIndex, coalesce_write_ranges};
 use super::xbox_texture::{
     BATCH_STAGING_CHUNK_BYTES, PreparedTextureUpload, TextureUploadBatch, XboxTextureGuestBacking,
     XboxTextureStagingReaper, report_upload_failure,
@@ -1033,6 +1035,16 @@ pub struct UploadTracker {
     recheck_order: Mutex<()>,
     /// The textures compared with what was sent of them, turn by turn.
     watched: WatchList,
+    /// Size-classed interval index over live tracked textures and `GuestVaSync` buffers for
+    /// O(log N + K) DirectStorage write-completion invalidation.
+    va_index: Mutex<VaRangeIndex>,
+    /// Fast flag set when DirectStorage pushed one or more `(guest_va, len)` completions.
+    guest_write_dirty: AtomicBool,
+    /// Coalesced-on-drain queue of `(guest_va, byte_len)` spans written by DirectStorage workers.
+    ///
+    /// Leaf mutex: never acquired while holding `buckets` or `va_index`, so DirectStorage workers
+    /// never block on GPU submission or recording locks.
+    pending_guest_writes: Mutex<Vec<(u64, usize)>>,
     /// New inline textures whose content the next batch reads and uploads.
     first_uploads: Mutex<FirstUploads>,
     /// Stops the next queueing between the mark and the list until the test lets it go.
@@ -1076,6 +1088,9 @@ impl UploadTracker {
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
             watched: WatchList::default(),
+            va_index: Mutex::default(),
+            guest_write_dirty: AtomicBool::new(false),
+            pending_guest_writes: Mutex::default(),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1129,6 +1144,9 @@ impl UploadTracker {
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
             watched: WatchList::default(),
+            va_index: Mutex::default(),
+            guest_write_dirty: AtomicBool::new(false),
+            pending_guest_writes: Mutex::default(),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1354,6 +1372,109 @@ impl UploadTracker {
         self.force_full_flush.store(force, Ordering::Relaxed);
     }
 
+    /// Record that DirectStorage committed `byte_len` bytes into guest virtual memory starting
+    /// at `guest_va`.
+    ///
+    /// Safe to call from DirectStorage worker threads: only acquires the leaf
+    /// `pending_guest_writes` mutex and never locks `buckets`, `va_index`, or `ShadowArenaOwner`.
+    pub fn notify_guest_write(&self, guest_va: u64, byte_len: usize) {
+        if guest_va == 0 || byte_len == 0 || guest_va.checked_add(byte_len as u64).is_none() {
+            return;
+        }
+        const COALESCE_CAP: usize = 1024;
+        {
+            let mut pending = self
+                .pending_guest_writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            pending.push((guest_va, byte_len));
+            if pending.len() >= COALESCE_CAP {
+                coalesce_write_ranges(&mut pending);
+            }
+        }
+        self.guest_write_dirty.store(true, Ordering::Release);
+    }
+
+    /// Drain queued DirectStorage write completions, invalidate overlapping `ShadowArena` ranges,
+    /// reset cold streaks on overlapping `GuestVaSync` buffers, and prioritize overlapping
+    /// textures for immediate re-verification on this submission.
+    fn drain_guest_write_notifications(
+        &self,
+        tracker_host: Option<&Arc<dyn HostGpu>>,
+    ) -> (
+        Vec<Arc<ResourceInner>>,
+        Vec<Arc<XboxTextureGuestBacking>>,
+        HashSet<*const XboxTextureGuestBacking>,
+    ) {
+        if !self.guest_write_dirty.load(Ordering::Acquire) {
+            return (Vec::new(), Vec::new(), HashSet::new());
+        }
+        let mut ranges = {
+            let mut pending = self
+                .pending_guest_writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.guest_write_dirty.store(false, Ordering::Release);
+            std::mem::take(&mut *pending)
+        };
+        coalesce_write_ranges(&mut ranges);
+        if ranges.is_empty() {
+            return (Vec::new(), Vec::new(), HashSet::new());
+        }
+        if let Some(sa) = self.shadow_arena.get().and_then(Weak::upgrade) {
+            for &(va, len) in &ranges {
+                let _ = sa.invalidate_cpu_va_range(va, len as u64);
+            }
+        }
+        let overlapping = self
+            .va_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .collect_overlapping_all(&ranges);
+        for buf in overlapping.buffers {
+            if let Some(sync) = buf.guest_va_sync.as_ref() {
+                sync.record_dirty_upload();
+                buf.notify_tracker_reclassify();
+            }
+        }
+        let mut priority_placed = Vec::new();
+        let mut priority_inline_no_host = Vec::new();
+        let mut prioritized_ptrs = HashSet::new();
+        for backing in overlapping.inline_textures {
+            if backing.is_destroyed() {
+                continue;
+            }
+            backing.mark_dstorage_dirty();
+            backing.notify_tracker_reclassify();
+            if backing.is_referred() {
+                backing.note_send();
+                prioritized_ptrs.insert(Arc::as_ptr(&backing));
+                if tracker_host.is_some() {
+                    if !backing.first_upload_queued() {
+                        let _ = self.list_upload(Self::late_upload(&backing));
+                    }
+                } else {
+                    priority_inline_no_host.push(backing);
+                }
+            }
+        }
+        for res in overlapping.placed_textures {
+            if let Some(backing) = res.xbox_texture_backing.as_ref() {
+                if backing.is_destroyed() {
+                    continue;
+                }
+                backing.mark_dstorage_dirty();
+                backing.notify_tracker_reclassify();
+                if backing.is_referred() {
+                    backing.note_send();
+                    prioritized_ptrs.insert(Arc::as_ptr(backing));
+                    priority_placed.push(res);
+                }
+            }
+        }
+        (priority_placed, priority_inline_no_host, prioritized_ptrs)
+    }
+
     /// Register a non-imported Upload resource or an Xbox UMA placed texture with guest backing
     /// directly into its initial persistent bucket.
     ///
@@ -1363,6 +1484,20 @@ impl UploadTracker {
     pub fn register(&self, res: &Arc<ResourceInner>) {
         if let Some(backing) = res.xbox_texture_backing.as_ref() {
             self.watch(backing);
+        }
+        if let Some(sync) = res.guest_va_sync.as_ref()
+            && res.memory_class == MemoryClass::Upload
+            && !res.is_imported()
+        {
+            self.va_index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert_buffer(res, sync.addr, sync.size);
+        } else if res.xbox_texture_backing.is_some() {
+            self.va_index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert_placed_texture(res);
         }
         let Some(initial_bucket) = classify_placed(res) else {
             return;
@@ -1410,6 +1545,10 @@ impl UploadTracker {
         backing: &Arc<XboxTextureGuestBacking>,
     ) {
         self.watch(backing);
+        self.va_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert_inline_texture(backing);
         let Some(initial_bucket) = classify_inline(backing) else {
             return;
         };
@@ -1648,6 +1787,12 @@ impl UploadTracker {
             let backing = &entry.backing;
             backing.first_upload_done();
             self.watch(backing);
+            if !backing.is_destroyed() {
+                self.va_index
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert_inline_texture(backing);
+            }
             if entry.late && backing.may_wait() && backing.has_pending_unpopulated() {
                 self.register_inline_xbox_texture(host, backing);
             }
@@ -1761,6 +1906,10 @@ impl UploadTracker {
         &self,
         backing: &Arc<XboxTextureGuestBacking>,
     ) -> usize {
+        self.va_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove_inline_texture(backing);
         let mut deferred_drops = Vec::new();
         let removed = {
             let mut buckets = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
@@ -1775,6 +1924,12 @@ impl UploadTracker {
         &self,
         backings: &[&Arc<XboxTextureGuestBacking>],
     ) {
+        if !backings.is_empty() {
+            let mut idx = self.va_index.lock().unwrap_or_else(|p| p.into_inner());
+            for backing in backings {
+                idx.remove_inline_texture(backing);
+            }
+        }
         let mut deferred_drops = Vec::new();
         {
             let mut buckets = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
@@ -1823,6 +1978,10 @@ impl UploadTracker {
         // Reap completed staging buffers from prior one-shot static uploads even when no new
         // textures upload during this submission.
         self.staging_reaper.reap_completed();
+        // Drain any DirectStorage guest-write notifications before rechecks/turns/bucket scans so
+        // overlapping textures re-verify immediately and overlapping cold buffers promote to hot.
+        let (priority_placed, priority_inline_no_host, prioritized_ptrs) =
+            self.drain_guest_write_notifications(tracker_host.as_ref());
         // First the comparisons put off, which may add to the list.
         self.run_rechecks();
         let mut failed = KeptBack::new();
@@ -1844,9 +2003,14 @@ impl UploadTracker {
         let mut walk_stats = UploadWalkStats::default();
         let mut hot_buffers: Vec<(SlotHandle, Arc<ResourceInner>)> = Vec::new();
         let mut cold_buffers: Vec<(SlotHandle, Arc<ResourceInner>)> = Vec::new();
-        let mut texture_candidates: Vec<DeferredXboxEntry> = Vec::new();
+        let mut texture_candidates: Vec<DeferredXboxEntry> =
+            Vec::with_capacity(priority_placed.len() + priority_inline_no_host.len());
+        for res in priority_placed {
+            texture_candidates.push(DeferredXboxEntry::Placed(res));
+        }
         let mut texture_handles: Vec<SlotHandle> = Vec::new();
         let mut deferred_drops: Vec<DeferredDrop> = Vec::new();
+        let has_priority_inline_no_host = !priority_inline_no_host.is_empty();
 
         let nothing_scanned = {
             let mut buckets = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
@@ -1854,6 +2018,15 @@ impl UploadTracker {
                 buckets.drain_events(&self.wake, tracker_host.as_ref(), &mut deferred_drops);
             walk_stats.events_drained = events_drained;
             walk_stats.dead_pruned = walk_stats.dead_pruned.saturating_add(events_pruned);
+            if has_priority_inline_no_host {
+                for backing in priority_inline_no_host {
+                    if let Some(host) = buckets.inline_host_for(&backing) {
+                        texture_candidates.push(DeferredXboxEntry::Inline(backing, host));
+                    } else {
+                        deferred_drops.push(DeferredDrop::Backing(backing));
+                    }
+                }
+            }
 
             walk_stats.hot_buffers_visited = buckets.collect_all_buffers(
                 Bucket::HotBuffers,
@@ -1943,8 +2116,10 @@ impl UploadTracker {
                     &mut walk_stats.dead_pruned,
                 );
             }
-            let empty =
-                hot_buffers.is_empty() && cold_buffers.is_empty() && texture_handles.is_empty();
+            let empty = hot_buffers.is_empty()
+                && cold_buffers.is_empty()
+                && texture_handles.is_empty()
+                && texture_candidates.is_empty();
             if empty {
                 buckets.record_walk_stats(walk_stats);
             }
@@ -2031,14 +2206,30 @@ impl UploadTracker {
             }
         }
 
-        // Once per submission: what the list just failed to send is not tried again here.
-        if !failed.is_empty() {
+        // Once per submission: what the list just failed to send is not tried again here, and
+        // entries already prioritized/sent for DirectStorage notifications are not scanned twice.
+        if !failed.is_empty() || !prioritized_ptrs.is_empty() {
+            let skip_from = texture_candidates
+                .len()
+                .saturating_sub(texture_handles.len());
+            let mut idx = 0usize;
             texture_candidates.retain(|entry| {
+                let current_idx = idx;
+                idx += 1;
                 let backing = match entry {
                     DeferredXboxEntry::Inline(backing, _) => Some(backing),
                     DeferredXboxEntry::Placed(res) => res.xbox_texture_backing.as_ref(),
                 };
-                backing.is_none_or(|backing| !failed.contains_key(&Arc::as_ptr(backing)))
+                if let Some(backing) = backing {
+                    let ptr = Arc::as_ptr(backing);
+                    if failed.contains_key(&ptr) {
+                        return false;
+                    }
+                    if current_idx >= skip_from && prioritized_ptrs.contains(&ptr) {
+                        return false;
+                    }
+                }
+                true
             });
         }
 

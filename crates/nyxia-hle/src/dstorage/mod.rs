@@ -6,6 +6,7 @@ mod abi;
 mod execute;
 mod exports;
 mod failures;
+mod notify;
 mod observe;
 mod page_lists;
 mod queue;
@@ -39,6 +40,10 @@ pub use self::exports::{
     win64_xcrdapi_dstorage_get_factory,
 };
 pub use self::failures::DStorageFailedRequests;
+pub use self::notify::{
+    DStorageGuestWriteNotifier, clear_dstorage_guest_write_notifier_if_generation,
+    set_dstorage_guest_write_notifier,
+};
 pub use self::observe::{DStorageWorkObserver, set_dstorage_work_observer};
 pub use self::page_lists::DStoragePageListCounts;
 pub use self::telemetry::{
