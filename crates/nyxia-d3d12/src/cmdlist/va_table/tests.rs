@@ -1701,3 +1701,260 @@ fn va_table_build_counts_track_fresh_cached_repeat_unsubmitted_and_independent_s
     host.destroy_command_list(cmd2);
     host.destroy_command_list(cmd_hit);
 }
+
+#[test]
+fn clear_sparse_aliases_for_ranges_trims_dest_and_backing_and_bumps_generation() {
+    const PAGE: u64 = 64 * 1024;
+    let host = VaTestHost::new(256 * 1024 * 1024, true);
+    let reg = BufferAddressRegistry::default();
+
+    // Backing pool at 0x1_0000_0000 (8 pages = 512 KiB).
+    let pool_id = host.alloc_virtual(8 * PAGE, 0x7000_0000);
+    reg.insert_uma_slab(0x1_0000_0000, 8 * PAGE, pool_id);
+
+    // Alias A: dest [0x2_0000_0000 .. +4P) -> backing [0x1_0000_0000 .. +4P)
+    // Alias B: dest [0x3_0000_0000 .. +4P) -> backing [0x1_0004_0000 .. +4P)
+    reg.apply_page_mapping_ops(&[
+        XboxPageMappingOp::Map {
+            dest_va: 0x2_0000_0000,
+            backing_va: 0x1_0000_0000,
+            byte_len: 4 * PAGE,
+        },
+        XboxPageMappingOp::Map {
+            dest_va: 0x3_0000_0000,
+            backing_va: 0x1_0004_0000,
+            byte_len: 4 * PAGE,
+        },
+    ]);
+    assert_eq!(reg.active_sparse_alias_count(), 2);
+    let gen0 = reg.mutation_generation();
+
+    // Empty, inverted, and non-overlapping ranges are no-ops and must NOT bump mutation_gen.
+    assert_eq!(reg.clear_sparse_aliases_for_ranges(&[]), 0);
+    assert_eq!(
+        reg.clear_sparse_aliases_for_ranges(&[(0x5_0000_0000, 0x5_0000_0000)]),
+        0
+    );
+    assert_eq!(
+        reg.clear_sparse_aliases_for_ranges(&[(0x5_0001_0000, 0x5_0000_0000)]),
+        0
+    );
+    assert_eq!(
+        reg.clear_sparse_aliases_for_ranges(&[(0x5_0000_0000, 0x5_0002_0000)]),
+        0
+    );
+    assert_eq!(reg.mutation_generation(), gen0);
+    assert_eq!(reg.active_sparse_alias_count(), 2);
+
+    // 1. Middle split on Alias A by dest_va: punch dest page 1 -> [0..1P) and [2P..4P) survive.
+    assert_eq!(
+        reg.clear_sparse_aliases_for_ranges(&[(0x2_0001_0000, 0x2_0002_0000)]),
+        1
+    );
+    let gen1 = reg.mutation_generation();
+    assert!(gen1 > gen0);
+    assert_eq!(reg.active_sparse_alias_count(), 3);
+
+    // 2. Prefix trim on Alias A's right piece [2P..4P): punch dest page 2 -> [3P..4P) survives.
+    assert_eq!(
+        reg.clear_sparse_aliases_for_ranges(&[(0x2_0001_8000, 0x2_0003_0000)]),
+        1
+    );
+    let gen2 = reg.mutation_generation();
+    assert!(gen2 > gen1);
+
+    // 3. Suffix trim on Alias A's left piece [0..1P): punch second half of page 0.
+    assert_eq!(
+        reg.clear_sparse_aliases_for_ranges(&[(0x2_0000_8000, 0x2_0001_0000)]),
+        1
+    );
+    let gen3 = reg.mutation_generation();
+    assert!(gen3 > gen2);
+
+    // 4. Middle split on Alias B by backing_va: punch backing page 5 (0x1_0005_0000..+1P).
+    assert_eq!(
+        reg.clear_sparse_aliases_for_ranges(&[(0x1_0005_0000, 0x1_0006_0000)]),
+        1
+    );
+    let gen4 = reg.mutation_generation();
+    assert!(gen4 > gen3);
+
+    // 5. Prefix trim on Alias B's right piece (backing [6P..8P)): punch backing [6P..7P).
+    assert_eq!(
+        reg.clear_sparse_aliases_for_ranges(&[(0x1_0005_8000, 0x1_0007_0000)]),
+        1
+    );
+    let gen5 = reg.mutation_generation();
+    assert!(gen5 > gen4);
+
+    // 6. Suffix trim on Alias B's left piece (backing [4P..5P)): punch second half of backing page 4.
+    assert_eq!(
+        reg.clear_sparse_aliases_for_ranges(&[(0x1_0004_8000, 0x1_0005_0000)]),
+        1
+    );
+    let gen6 = reg.mutation_generation();
+    assert!(gen6 > gen5);
+
+    let snap = build_va_table_snapshot(&reg, &host, 1);
+    // Alias A: [0x2_0000_0000..+0x8000) -> 0x7000_0000, [0x2_0003_0000..+1P) -> 0x7003_0000.
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0000_0010, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x7000_0010 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0000_8000, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0001_0000, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0002_0000, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0003_0100, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x7003_0100 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+
+    // Alias B: [0x3_0000_0000..+0x8000) -> 0x7004_0000, [0x3_0003_0000..+1P) -> 0x7007_0000.
+    assert!(matches!(
+        snap.lookup_guest_va(0x3_0000_0020, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x7004_0020 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x3_0000_8000, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x3_0001_0000, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x3_0002_0000, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x3_0003_0200, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x7007_0200 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+}
+
+#[test]
+fn apply_page_mapping_ops_map_clears_aliases_whose_backing_overlaps_dest() {
+    const PAGE: u64 = 64 * 1024;
+    let host = VaTestHost::new(256 * 1024 * 1024, true);
+    let reg = BufferAddressRegistry::default();
+
+    let pool_a = host.alloc_virtual(2 * PAGE, 0x7000_0000);
+    let pool_b = host.alloc_virtual(2 * PAGE, 0x8000_0000);
+    reg.insert_uma_slab(0x1_0000_0000, 2 * PAGE, pool_a);
+    reg.insert_uma_slab(0x3_0000_0000, 2 * PAGE, pool_b);
+
+    // dest 0x2_0000_0000..+2P aliases pool_a 0x1_0000_0000..+2P.
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: 0x2_0000_0000,
+        backing_va: 0x1_0000_0000,
+        byte_len: 2 * PAGE,
+    }]);
+
+    // Invalid map (backing_va == 0) must not disturb existing aliases.
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: 0x1_0000_0000,
+        backing_va: 0,
+        byte_len: PAGE,
+    }]);
+    assert_eq!(reg.active_sparse_alias_count(), 1);
+
+    // Remap pool_a page 0 -> pool_b page 0. The prior alias whose backing_va was pool_a page 0
+    // MUST be removed while pool_a page 1's alias survives.
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: 0x1_0000_0000,
+        backing_va: 0x3_0000_0000,
+        byte_len: PAGE,
+    }]);
+
+    let snap = build_va_table_snapshot(&reg, &host, 1);
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0000_0040, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0001_0040, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x7001_0040 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x1_0000_0040, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x8000_0040 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+}
+
+#[test]
+fn pin_releaser_clears_stale_sparse_aliases_so_new_direct_buffer_wins() {
+    const PAGE: u64 = 64 * 1024;
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let uma = Arc::new(crate::cmdlist::uma::UmaAutoImporter::new(
+        host.clone(),
+        Arc::clone(&reg),
+        None,
+        None,
+        true,
+    ));
+    let releaser = uma.pin_releaser();
+
+    let old_backing = host.alloc_virtual(2 * PAGE, 0x7100_0000);
+    reg.insert_uma_slab(0x1_0000_0000, 2 * PAGE, old_backing);
+    reg.apply_page_mapping_ops(&[
+        XboxPageMappingOp::Map {
+            dest_va: 0x2_0000_0000,
+            backing_va: 0x1_0000_0000,
+            byte_len: PAGE,
+        },
+        XboxPageMappingOp::Map {
+            dest_va: 0x3_0000_0000,
+            backing_va: 0x1_0001_0000,
+            byte_len: PAGE,
+        },
+    ]);
+
+    let snap_before = build_va_table_snapshot(&reg, host.as_ref(), 1);
+    assert!(matches!(
+        snap_before.lookup_guest_va(0x2_0000_0100, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x7100_0100 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+
+    // Even with zero slabs evicted, pin_releaser must clear stale aliases on dest_va and
+    // backing_va ranges and bump mutation_generation.
+    let gen_before = reg.mutation_generation();
+    let evicted = releaser(&[
+        (0x2_0000_0000, 0x2_0001_0000),
+        (0x1_0001_0000, 0x1_0002_0000),
+    ]);
+    assert!(evicted.is_empty());
+    assert_eq!(reg.active_sparse_alias_count(), 0);
+    assert!(reg.mutation_generation() > gen_before);
+
+    // Register a new direct buffer at the previously aliased dest_va and verify it is NOT
+    // shadowed by the stale sparse alias.
+    let new_buf = host.alloc_virtual(PAGE, 0x9200_0000);
+    reg.insert(0x2_0000_0000, PAGE, new_buf);
+    let snap_after = build_va_table_snapshot(&reg, host.as_ref(), 2);
+    assert!(matches!(
+        snap_after.lookup_guest_va(0x2_0000_0100, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x9200_0100 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS == 0)
+    ));
+    assert!(matches!(
+        snap_after.lookup_guest_va(0x3_0000_0100, 4),
+        VaLookupResult::Miss { .. }
+    ));
+}

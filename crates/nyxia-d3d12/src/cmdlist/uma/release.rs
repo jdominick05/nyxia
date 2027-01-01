@@ -299,10 +299,18 @@ impl UmaAutoImporter {
     pub(crate) fn pin_releaser(self: &Arc<Self>) -> PinReleaser {
         let importer = Arc::downgrade(self);
         Arc::new(move |ranges| {
+            let Some(importer) = importer.upgrade() else {
+                return Vec::new();
+            };
+            let evicted = importer.evict_overlapping_slabs_detailed(ranges);
+            // Keep `sparse_aliases` coherent with `nyxia-hle`'s `BackingAliasTable` across
+            // unmap/decommit/remap even when no UMA slab was evicted. Runs outside
+            // `evict_overlapping_slabs_detailed` so `UpdatePageMappingsX`'s own pre-apply retry
+            // path is untouched.
             importer
-                .upgrade()
-                .map(|importer| importer.evict_overlapping_slabs_detailed(ranges))
-                .unwrap_or_default()
+                .buffer_addrs
+                .clear_sparse_aliases_for_ranges(ranges);
+            evicted
         })
     }
 
