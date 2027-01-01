@@ -309,7 +309,7 @@ impl Env {
             assert!(
                 ops.iter().any(|op| matches!(
                     op,
-                    ReplayOpRef::SetRootDescriptor(RootDescriptor { parameter: 1, address, .. })
+                    ReplayOpRef::SetRootDescriptor { desc: RootDescriptor { parameter: 1, address, .. }, .. }
                         if address == self.cbv
                 )),
                 "the root view is missing from the new segment"

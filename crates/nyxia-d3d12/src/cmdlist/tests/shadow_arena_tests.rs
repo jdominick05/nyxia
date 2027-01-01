@@ -1083,8 +1083,8 @@ fn shadow_arena_replay_resolves_original_descriptor_across_refresh_evict_and_fir
                 !matches!(op, ReplayOpRef::CopyBuffer(_)),
                 "initial fill must not live in command-list replay ops"
             );
-            if let ReplayOpRef::SetRootDescriptor(desc)
-            | ReplayOpRef::SetMutatingRootDescriptor(desc) = op
+            if let ReplayOpRef::SetRootDescriptor { desc, .. }
+            | ReplayOpRef::SetMutatingRootDescriptor { desc, .. } = op
             {
                 assert_eq!(desc.address, slab_bda + 256);
                 assert_ne!(desc.address, first_shadow_bda + 256);
@@ -16872,7 +16872,7 @@ fn a_replayed_root_view_keeps_the_recorded_size_under_the_shadow_arena() {
         assert_eq!(live.last().expect("a live bind").size, 48 * 1024);
         let rec = cl.state.recording.lock().unwrap();
         let replayed = rec.replay_log.iter().find_map(|op| match op {
-            ReplayOpRef::SetRootDescriptor(view) => Some(view.size),
+            ReplayOpRef::SetRootDescriptor { desc: view, .. } => Some(view.size),
             _ => None,
         });
         assert_eq!(replayed, Some(replayed_size), "{mode:?}");

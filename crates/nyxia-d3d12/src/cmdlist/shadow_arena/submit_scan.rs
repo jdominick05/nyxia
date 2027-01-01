@@ -418,9 +418,8 @@ fn list_touches(list: &ID3D12GraphicsCommandList, spans: &[PromotedSpan]) -> boo
         .unwrap_or_else(|p| p.into_inner());
     rec.replay_log.iter().any(|op| match op {
         ReplayOpRef::SetVaTableRootConstants { .. } => true,
-        ReplayOpRef::SetRootDescriptor(d) | ReplayOpRef::SetMutatingRootDescriptor(d) => {
-            address(d.address, d.size)
-        }
+        ReplayOpRef::SetRootDescriptor { desc: d, .. }
+        | ReplayOpRef::SetMutatingRootDescriptor { desc: d, .. } => address(d.address, d.size),
         ReplayOpRef::CopyBuffer(c) => {
             buffer(c.src.buffer, c.src.offset, c.src.size)
                 || buffer(c.dst_buffer, c.dst_offset, c.src.size)

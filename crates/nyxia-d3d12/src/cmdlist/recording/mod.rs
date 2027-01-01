@@ -972,10 +972,22 @@ impl PhaseRootState {
                         params.insert(param);
                     }
                     if let Some(log) = replay_ops.as_deref_mut() {
+                        // Only entries backed by `BufferAddressRegistry` carry a re-resolvable
+                        // guest VA; null root pages and untranslated Windows passthrough addresses
+                        // store `0` so replay keeps them as-is.
+                        let guest_va = buffer_id
+                            .and_then(|_| self.descriptor_guest_vas.get(&param).copied())
+                            .unwrap_or(0);
                         log.push(if is_mutating_param {
-                            ReplayOpRef::SetMutatingRootDescriptor(replay_desc)
+                            ReplayOpRef::SetMutatingRootDescriptor {
+                                desc: replay_desc,
+                                guest_va,
+                            }
                         } else {
-                            ReplayOpRef::SetRootDescriptor(replay_desc)
+                            ReplayOpRef::SetRootDescriptor {
+                                desc: replay_desc,
+                                guest_va,
+                            }
                         });
                     }
                 }
