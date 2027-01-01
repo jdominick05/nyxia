@@ -62,7 +62,30 @@ pub extern "win64" fn win64_virtual_free(
         let Some(ctx) = active_ctx() else {
             return 0;
         };
-        let result = i32::from(ctx.virtual_free(lp_address, dw_size, dw_free_type));
+        // Capture extent before `virtual_free` removes the allocation (never holding `XMEM_STATE`
+        // across `virtual_free`).
+        let prune_span = if dw_free_type == MEM_DECOMMIT && dw_size > 0 {
+            lp_address
+                .checked_add(dw_size)
+                .map(|end| (lp_address, end))
+        } else if (dw_free_type == MEM_RELEASE
+            || dw_free_type == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER))
+            && dw_size == 0
+        {
+            ctx.query_virtual_allocation(lp_address).and_then(|info| {
+                (info.allocation_base == lp_address)
+                    .then(|| info.allocation_base.checked_add(info.allocation_size))
+                    .flatten()
+                    .map(|end| (info.allocation_base, end))
+            })
+        } else {
+            None
+        };
+        let freed = ctx.virtual_free(lp_address, dw_size, dw_free_type);
+        if freed && let Some((start, end)) = prune_span {
+            crate::gamecore::xmem_prune_va_pfn_range(start, end);
+        }
+        let result = i32::from(freed);
         if crate::trace::hle_trace_stderr_enabled() {
             crate::trace::record_hle_call(format!(
                 "VirtualFree(addr={lp_address:#x}, size={dw_size:#x}, type={dw_free_type:#x}) -> {result}"

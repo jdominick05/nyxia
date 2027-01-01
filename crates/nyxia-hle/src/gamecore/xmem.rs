@@ -708,6 +708,17 @@ pub(crate) fn xmem_apply_mapping_ops_with_pfns(
     xmem_apply_mapping_ops_with_pfns_inner(ops, pfn_bindings);
 }
 
+/// Remove reverse PFN-to-VA mappings overlapping `[start, end)`.
+///
+/// Idempotent with respect to explicit `XMemMapPhysicalPages` unmaps.
+pub(crate) fn xmem_prune_va_pfn_range(start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.unmap_va_pfn_range(start, end);
+}
+
 #[cfg(not(test))]
 pub(super) fn xmem_apply_mapping_ops_with_pfns(
     ops: &[XMemMappingOp],
@@ -1270,7 +1281,7 @@ pub(crate) unsafe extern "win64" fn win64_xmem_free_physical_pages(
 }
 
 nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
+pub(crate) unsafe extern "win64" fn win64_xmem_map_physical_pages(
     virtual_address: *mut c_void,
     num_pages: usize,
     page_numbers: *const u64,

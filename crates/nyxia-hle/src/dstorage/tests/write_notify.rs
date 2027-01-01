@@ -312,3 +312,92 @@ fn mapped_physical_page_write_notifies_coalesced_virtual_range() {
     }]);
     assert!(mapped_ranges_for_physical_write(&[pfn_a, pfn_b], 0, 1024).is_empty());
 }
+
+#[test]
+fn virtual_free_decommit_release_and_failure_manage_pfn_va_mappings() {
+    use crate::gamecore::{
+        XMEM_PAGE_SIZE_DEFAULT, mapped_ranges_for_physical_write,
+        win64_xmem_allocate_physical_pages, win64_xmem_free_physical_pages,
+        win64_xmem_map_physical_pages,
+    };
+    use crate::kernel::abi::win64_virtual_free;
+    use crate::kernel::{KernelContext, MEM_DECOMMIT, MEM_PHYSICAL, MEM_RELEASE};
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "nyxia-dstorage-vf-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _temp_guard = TempDirGuard(temp_dir.clone());
+    let vfs: Arc<dyn TitleVfs> = Arc::new(nyxia_vfs::LooseDirVfs::open(&temp_dir).unwrap());
+    let ctx = KernelContext::new(
+        vfs,
+        Arc::from(nyxia_os::default_memory()),
+        Arc::from(nyxia_os::default_clock()),
+    );
+    let _guard = KernelContext::enter(&ctx);
+
+    let mut wanted = 2u64;
+    let mut pfns = [0u64; 2];
+    // SAFETY: valid writable pointers for 2 PFNs.
+    assert_eq!(
+        unsafe { win64_xmem_allocate_physical_pages(0, &mut wanted, pfns.as_mut_ptr()) },
+        1
+    );
+    struct PfnGuard([u64; 2]);
+    impl Drop for PfnGuard {
+        fn drop(&mut self) {
+            // SAFETY: live PFNs allocated above.
+            let _ = unsafe { win64_xmem_free_physical_pages(self.0.len(), self.0.as_ptr()) };
+        }
+    }
+    let _pfn_guard = PfnGuard(pfns);
+
+    // 1. Reserve 2 physical 64 KiB pages and map both PFNs.
+    let va_decommit =
+        ctx.virtual_alloc_physical(0, 2 * XMEM_PAGE_SIZE_DEFAULT, MEM_PHYSICAL as u64);
+    assert_ne!(va_decommit, 0);
+    // SAFETY: valid mapped placeholder and PFN slice.
+    let mapped =
+        unsafe { win64_xmem_map_physical_pages(va_decommit as *mut c_void, 2, pfns.as_ptr()) };
+    assert_eq!(mapped as usize, va_decommit);
+    assert_eq!(
+        mapped_ranges_for_physical_write(&[pfns[0]], 0, 256),
+        vec![(va_decommit as u64, 256)]
+    );
+
+    // 2. Failed `VirtualFree(MEM_RELEASE, size != 0)` must leave the reverse mapping intact.
+    assert_eq!(
+        win64_virtual_free(va_decommit, XMEM_PAGE_SIZE_DEFAULT, MEM_RELEASE),
+        0
+    );
+    assert_eq!(
+        mapped_ranges_for_physical_write(&[pfns[0]], 0, 256),
+        vec![(va_decommit as u64, 256)]
+    );
+
+    // 3. `VirtualFree(MEM_DECOMMIT)` on page 0 prunes page 0 while preserving page 1.
+    assert_eq!(
+        win64_virtual_free(va_decommit, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT),
+        1
+    );
+    assert!(mapped_ranges_for_physical_write(&[pfns[0]], 0, 256).is_empty());
+    assert_eq!(
+        mapped_ranges_for_physical_write(&[pfns[1]], 0, 256),
+        vec![((va_decommit + XMEM_PAGE_SIZE_DEFAULT) as u64, 256)]
+    );
+
+    // 4. `VirtualFree(MEM_RELEASE, size = 0)` releases the entire allocation and prunes page 1.
+    assert_eq!(win64_virtual_free(va_decommit, 0, MEM_RELEASE), 1);
+    assert!(mapped_ranges_for_physical_write(&[pfns[1]], 0, 256).is_empty());
+}
