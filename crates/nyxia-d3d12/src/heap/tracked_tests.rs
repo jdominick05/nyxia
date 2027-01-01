@@ -793,3 +793,364 @@ fn an_import_guard_keeps_its_pages_unwatched_while_it_lives() {
     drop(tracked);
     memory.free(region).expect("free");
 }
+
+#[test]
+fn copy_source_fast_path_skips_unchanged_owned_and_clean_tracked_placed_slots() {
+    struct CountingPin;
+    impl GuestMemoryPin for CountingPin {}
+    struct CountingPinner {
+        pins: Arc<AtomicUsize>,
+        batched_calls: Arc<AtomicUsize>,
+    }
+    impl GuestMemoryPinner for CountingPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.pins.fetch_add(1, Ordering::SeqCst);
+            Some(Box::new(CountingPin))
+        }
+        fn query_and_pin_readable_runs(
+            &self,
+            _start: usize,
+            _end: usize,
+            _base: usize,
+            _align: usize,
+            _max_steps: usize,
+        ) -> Option<Vec<(usize, usize, Box<dyn GuestMemoryPin>)>> {
+            self.batched_calls.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    }
+
+    // 1. Placed heap with WriteTrackingMode::On: clean tracked slot skips pins entirely.
+    let heap = Heap::new(WriteTrackingMode::On);
+    heap.store(2);
+    heap.sync();
+    assert!(heap.mirrored(2));
+
+    let pins = Arc::new(AtomicUsize::new(0));
+    let batched = Arc::new(AtomicUsize::new(0));
+    heap.registry.set_memory_hooks(
+        None,
+        Some(Arc::new(CountingPinner {
+            pins: Arc::clone(&pins),
+            batched_calls: Arc::clone(&batched),
+        })),
+    );
+    assert!(
+        heap.registry
+            .sync_copy_source_range(&*heap.host, &heap.entry, 2, 1)
+    );
+    assert_eq!(pins.load(Ordering::SeqCst), 0);
+    assert_eq!(batched.load(Ordering::SeqCst), 0);
+
+    // Dirty slot in tracker falls through and mirrors without false negatives.
+    heap.store(3);
+    heap.told.written(3);
+    assert!(
+        heap.registry
+            .sync_copy_source_range(&*heap.host, &heap.entry, 3, 1)
+    );
+    assert!(heap.mirrored(3));
+
+    // Stale slot forces sync even when the tracker reports the page clean.
+    heap.entry.set_last_synced_word(4, 0);
+    heap.entry.slots.write().unwrap()[4] = CpuDescriptorSlot::Empty;
+    heap.store(4);
+    heap.entry.tracking.note_stale(4..5);
+    assert!(
+        heap.registry
+            .sync_copy_source_range(&*heap.host, &heap.entry, 4, 1)
+    );
+    assert!(heap.mirrored(4));
+
+    // 2. Untracked Placed heap, count == 1: single-slot inline slot_diff skips batched run query.
+    let untracked = Heap::with(None);
+    untracked.store(1);
+    untracked.sync();
+    assert!(untracked.mirrored(1));
+    let pins_u = Arc::new(AtomicUsize::new(0));
+    let batched_u = Arc::new(AtomicUsize::new(0));
+    untracked.registry.set_memory_hooks(
+        None,
+        Some(Arc::new(CountingPinner {
+            pins: Arc::clone(&pins_u),
+            batched_calls: Arc::clone(&batched_u),
+        })),
+    );
+    assert!(
+        untracked
+            .registry
+            .sync_copy_source_range(&*untracked.host, &untracked.entry, 1, 1)
+    );
+    assert_eq!(pins_u.load(Ordering::SeqCst), 1);
+    assert_eq!(batched_u.load(Ordering::SeqCst), 0);
+
+    // 3. Owned shader-visible heap with last_synced: unchanged small range skips sync_heap_range
+    // while changed slot mirrors properly.
+    let (owned_storage, owned_slots) = try_alloc_descriptor_heap_storage(8).expect("storage");
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let host_heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc {
+            kind: DescriptorKind::Sampler,
+            count: 8,
+            shader_visible: true,
+        })
+        .expect("host heap");
+    let owned_entry = Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            num_descriptors: 8,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        host_heap: Some(Arc::new(OwnedDescriptorHeap::new_detached(
+            Arc::clone(&host),
+            host_heap,
+        ))),
+        slots: RwLock::new(owned_slots),
+        texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
+        uav_subresources: Default::default(),
+        buffer_view_meta: Default::default(),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
+        last_synced: vec![0; 8].into(),
+        cpu_backing: HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(owned_storage)),
+        com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
+    });
+    let owned_reg = DescriptorRegistry::new();
+    let token = owned_reg
+        .intern_xbox_token(
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            Descriptor::Sampler(SamplerDesc::default()),
+            None,
+        )
+        .expect("token");
+    if let HeapCpuBacking::Owned(ref backing) = owned_entry.cpu_backing {
+        backing.get(2).unwrap().write_words(token);
+    }
+    assert!(owned_reg.sync_copy_source_range(&*host, &owned_entry, 2, 1));
+    assert!(matches!(
+        owned_entry.slots.read().unwrap()[2],
+        CpuDescriptorSlot::Shader(Descriptor::Sampler(_))
+    ));
+    // Repeat unchanged: fast path succeeds and keeps mirrored slot intact.
+    assert!(owned_reg.sync_copy_source_range(&*host, &owned_entry, 0, 8));
+    assert!(matches!(
+        owned_entry.slots.read().unwrap()[2],
+        CpuDescriptorSlot::Shader(Descriptor::Sampler(_))
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn write_track_is_range_clean_tracks_writes_holds_and_exclusions() {
+    const VIEW: usize = 64 * 1024;
+    const SIZE: usize = 4 * VIEW;
+    nyxia_os::write_track::enable();
+    let memory = nyxia_os::default_memory();
+    let section = Arc::new(nyxia_os::PhysicalSection::allocate(SIZE).expect("section"));
+    let region = memory
+        .reserve_physical_at(None, SIZE, VIEW)
+        .expect("reserve");
+    memory
+        .map_physical_runs(
+            &region,
+            0,
+            SIZE,
+            &[nyxia_os::PhysicalMapping {
+                va_offset: 0,
+                len: SIZE,
+                section,
+                section_offset: 0,
+            }],
+        )
+        .expect("map");
+    let tracked = nyxia_os::write_track::default_write_tracker()
+        .track(region.base(), SIZE)
+        .expect("tracked");
+    assert!(tracked.is_range_clean(0, 32));
+    assert!(tracked.is_range_clean(VIEW, 32));
+    // Write to chunk 0 triggers fault -> chunk 0 dirty, chunk 1 still clean.
+    unsafe {
+        std::ptr::write_volatile(region.base() as *mut u8, 0xAB);
+    }
+    assert!(!tracked.is_range_clean(0, 32));
+    assert!(tracked.is_range_clean(VIEW, 32));
+    // Active host_write hold marks its page not clean.
+    let hold = nyxia_os::write_track::host_write(region.base() + VIEW, 64);
+    assert!(!tracked.is_range_clean(VIEW, 32));
+    drop(hold);
+    // Take clears dirty bits and re-arms.
+    let _ = tracked.take().expect("live");
+    assert!(tracked.is_range_clean(0, 32));
+    assert!(tracked.is_range_clean(VIEW, 32));
+    drop(tracked);
+    memory.free(region).expect("free");
+}
+
+#[test]
+fn filtered_heap_sync_scans_only_requested_heaps() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let reg = DescriptorRegistry::new();
+    let make_placed = |slots: u32| {
+        let (memory, mirror) = try_alloc_descriptor_heap_storage(slots).expect("storage");
+        let host_heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::Sampler,
+                count: slots,
+                shader_visible: true,
+            })
+            .expect("host heap");
+        let address = memory.as_ptr() as usize;
+        let byte_len = slots as usize * DESCRIPTOR_HANDLE_INCREMENT;
+        let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                num_descriptors: slots,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(OwnedDescriptorHeap::new_detached(
+                Arc::clone(&host),
+                host_heap,
+            ))),
+            slots: RwLock::new(mirror),
+            texture_view_slots: Default::default(),
+            buffer_bda_slots: Default::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: vec![0; slots as usize].into(),
+            cpu_backing: HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(memory)),
+            com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
+        });
+        let _ = (address, byte_len);
+        reg.try_insert(Arc::clone(&entry)).expect("insert");
+        entry
+    };
+    let a = make_placed(4);
+    let b = make_placed(4);
+    let token = reg
+        .intern_xbox_token(
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            Descriptor::Sampler(SamplerDesc::default()),
+            None,
+        )
+        .expect("token");
+    if let HeapCpuBacking::Owned(ref backing) = a.cpu_backing {
+        backing.get(0).unwrap().write_words(token);
+    }
+    if let HeapCpuBacking::Owned(ref backing) = b.cpu_backing {
+        backing.get(0).unwrap().write_words(token);
+    }
+    let only_a: std::collections::HashSet<_> = a.host_heap_id().into_iter().collect();
+    let covered = reg.sync_shader_visible_heaps_filtered(&*host, Some(&only_a));
+    assert!(covered.contains(&(Arc::as_ptr(&a) as usize)));
+    assert!(!covered.contains(&(Arc::as_ptr(&b) as usize)));
+    assert!(matches!(
+        a.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Shader(Descriptor::Sampler(_))
+    ));
+    assert!(matches!(
+        b.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Empty
+    ));
+    // Passing None falls back to scanning all shader-visible heaps.
+    let covered_all = reg.sync_shader_visible_heaps_filtered(&*host, None);
+    assert!(covered_all.contains(&(Arc::as_ptr(&a) as usize)));
+    assert!(covered_all.contains(&(Arc::as_ptr(&b) as usize)));
+    assert!(matches!(
+        b.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Shader(Descriptor::Sampler(_))
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn evicting_overlapping_placed_import_unblocks_write_tracking_without_protecting_live_import() {
+    use crate::cmdlist::{BufferAddressRegistry, EvictSlabScope, UmaAutoImporter};
+    use crate::resource::{
+        ActiveHostImportRegistry, EvictableExternalHostImport, ExternalHostImportBacking,
+    };
+    use gantry_host_api::resource::{BufferDesc, BufferUsage};
+    use std::sync::atomic::AtomicBool;
+
+    const VIEW: usize = 64 * 1024;
+    const SIZE: usize = 4 * VIEW;
+    struct DummyPin;
+    impl GuestMemoryPin for DummyPin {}
+
+    nyxia_os::write_track::enable();
+    let memory = nyxia_os::default_memory();
+    let section = Arc::new(nyxia_os::PhysicalSection::allocate(SIZE).expect("section"));
+    let region = memory
+        .reserve_physical_at(None, SIZE, VIEW)
+        .expect("reserve");
+    memory
+        .map_physical_runs(
+            &region,
+            0,
+            SIZE,
+            &[nyxia_os::PhysicalMapping {
+                va_offset: 0,
+                len: SIZE,
+                section,
+                section_offset: 0,
+            }],
+        )
+        .expect("map");
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let imports = Arc::new(ActiveHostImportRegistry::default());
+    let buf_addrs = Arc::new(BufferAddressRegistry::default());
+    let uma = UmaAutoImporter::new(Arc::clone(&host), Arc::clone(&buf_addrs), None, None, true)
+        .with_active_host_imports(Arc::clone(&imports));
+
+    // A placed buffer imports all 4 views (holding device_hold over the full range).
+    let buf_id = host
+        .create_buffer(&BufferDesc::new(SIZE as u64, BufferUsage::CONSTANT))
+        .expect("buf");
+    let range_guard = imports.try_reserve(region.base(), SIZE).expect("reserve");
+    range_guard.used_as(nyxia_os::write_track::DeviceUse::PlacedBuffer);
+    let evictable: EvictableExternalHostImport =
+        Arc::new(Mutex::new(Some(ExternalHostImportBacking {
+            base: region.base() as u64,
+            size: SIZE as u64,
+            buf_id,
+            pin: Box::new(DummyPin),
+            range_guard,
+            evicted: Arc::new(AtomicBool::new(false)),
+        })));
+    uma.register_evictable_placed_import(Arc::downgrade(&evictable));
+
+    // Write tracking starts on the middle 2 views (simulating a placed descriptor heap overlapping
+    // the larger placed buffer): pages MUST remain unwatched while the import is live!
+    let heap_base = region.base() + VIEW;
+    let heap_len = 2 * VIEW;
+    let tracked = nyxia_os::write_track::default_write_tracker()
+        .track(heap_base, heap_len)
+        .expect("tracked");
+    let _ = tracked.take().expect("live");
+    assert_eq!(tracked.unwatched_pages(), (0, heap_len / 4096));
+
+    // Exclude the descriptor heap range and evict the overlapping import: once evicted and its
+    // `range_guard` drops, write tracking frees those pages and watches 100% of the heap.
+    let guard = imports.exclude_range(heap_base, heap_len).expect("exclude");
+    let (cs, ce) = guard.range();
+    assert_eq!((cs, ce), (heap_base, heap_base + heap_len));
+    let evicted =
+        uma.evict_overlapping_slabs_detailed(&[(cs as u64, ce as u64)], EvictSlabScope::All);
+    assert_eq!(evicted, vec![(region.base() as u64, SIZE as u64)]);
+    // Final report of newly-freed pages, then fully watched.
+    assert_eq!(tracked.take().expect("live").ranges, [0..heap_len]);
+    assert_eq!(tracked.unwatched_pages(), (0, 0));
+    assert!(tracked.is_range_clean(0, 32));
+    // Re-importing the descriptor heap range is blocked while the guard lives.
+    assert!(imports.try_reserve(heap_base, heap_len).is_none());
+
+    drop(guard);
+    drop(tracked);
+    memory.free(region).expect("free");
+}

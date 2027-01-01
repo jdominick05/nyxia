@@ -353,6 +353,14 @@ impl UploadFlushOutcome {
     }
 }
 
+/// Chunk-aligned virtual address ranges excluded from host buffer imports (e.g. live placed
+/// shader-visible descriptor heaps whose pages must be watchable by `write_track`).
+#[derive(Default)]
+struct ExcludedRanges {
+    next_id: u64,
+    entries: Vec<(u64, usize, usize)>,
+}
+
 /// Device-wide registry tracking live host-imported virtual address ranges `[base, end)`.
 ///
 /// Enforces Gantry's `import_host_buffer` non-overlap precondition across committed buffer
@@ -360,19 +368,74 @@ impl UploadFlushOutcome {
 #[derive(Clone, Default)]
 pub struct ActiveHostImportRegistry {
     ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
+    /// Chunk-aligned ranges barred from new host imports without holding `device_hold` or
+    /// inflating `covered_bytes`/`end_at_or_below`/`next_start_above`.
+    ///
+    /// Lock order: `excluded` -> `ranges`.
+    excluded: Arc<Mutex<ExcludedRanges>>,
     /// Bytes of live reservations marked as importing guest memory (diagnostics only).
     guest_bytes: Arc<AtomicU64>,
 }
 
 impl ActiveHostImportRegistry {
+    /// Exclude the allocation-granularity-aligned chunk range covering `[base, base + size)`
+    /// from future host buffer imports without taking a `device_hold`.
+    #[must_use]
+    pub fn exclude_range(&self, base: usize, size: usize) -> Option<NoImportRangeGuard> {
+        if base == 0 || size == 0 {
+            return None;
+        }
+        let end = base.checked_add(size)?;
+        let chunk = nyxia_os::ALLOCATION_GRANULARITY;
+        let start = base & !(chunk - 1);
+        let aligned_end = end.checked_next_multiple_of(chunk)?;
+        if start == 0 || start >= aligned_end {
+            return None;
+        }
+        let mut excluded = self.excluded.lock().unwrap_or_else(|p| p.into_inner());
+        excluded.next_id = excluded.next_id.wrapping_add(1);
+        let id = excluded.next_id;
+        excluded.entries.push((id, start, aligned_end));
+        Some(NoImportRangeGuard {
+            excluded: Arc::clone(&self.excluded),
+            id,
+            start,
+            end: aligned_end,
+        })
+    }
+
+    /// Return `true` if `[base, base + size)` overlaps any active excluded range.
+    #[must_use]
+    pub fn overlaps_excluded(&self, base: usize, size: usize) -> bool {
+        if base == 0 || size == 0 {
+            return false;
+        }
+        let Some(end) = base.checked_add(size) else {
+            return true;
+        };
+        let excluded = self.excluded.lock().unwrap_or_else(|p| p.into_inner());
+        excluded
+            .entries
+            .iter()
+            .any(|&(_, s, e)| s < end && base < e)
+    }
+
     /// Atomically reserve `[base .. base + size)` if it is non-empty, does not overflow, and
-    /// does not overlap any currently live imported host buffer range.
+    /// does not overlap any currently live imported host buffer range or excluded chunk range.
     #[must_use]
     pub fn try_reserve(&self, base: usize, size: usize) -> Option<HostImportRangeGuard> {
         if base == 0 || size == 0 {
             return None;
         }
         let end = base.checked_add(size)?;
+        let excluded = self.excluded.lock().unwrap_or_else(|p| p.into_inner());
+        if excluded
+            .entries
+            .iter()
+            .any(|&(_, s, e)| s < end && base < e)
+        {
+            return None;
+        }
         let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((_, &prev_end)) = ranges.range(..end).next_back()
             && prev_end > base
@@ -381,6 +444,7 @@ impl ActiveHostImportRegistry {
         }
         ranges.insert(base, end);
         drop(ranges);
+        drop(excluded);
         Some(HostImportRangeGuard {
             ranges: Arc::clone(&self.ranges),
             base,
@@ -392,7 +456,7 @@ impl ActiveHostImportRegistry {
 
     /// Atomically reserve the maximal `align`-rounded free interval `[clamped_start, clamped_end)`
     /// inside `[desired_start, desired_end)` that fully covers `[va, va + min_len)` without
-    /// overlapping any currently live imported host buffer range.
+    /// overlapping any currently live imported host buffer range or excluded chunk range.
     #[must_use]
     pub fn try_reserve_clamped(
         &self,
@@ -414,8 +478,9 @@ impl ActiveHostImportRegistry {
         {
             return None;
         }
+        let excluded = self.excluded.lock().unwrap_or_else(|p| p.into_inner());
         let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
-        let start = if let Some((_, &prev_end)) = ranges.range(..=va).next_back() {
+        let mut start = if let Some((_, &prev_end)) = ranges.range(..=va).next_back() {
             if prev_end > va {
                 return None;
             }
@@ -423,7 +488,7 @@ impl ActiveHostImportRegistry {
         } else {
             desired_start
         };
-        let end = if let Some((&next_start, _)) = ranges
+        let mut end = if let Some((&next_start, _)) = ranges
             .range((std::ops::Bound::Excluded(va), std::ops::Bound::Unbounded))
             .next()
         {
@@ -434,6 +499,16 @@ impl ActiveHostImportRegistry {
         } else {
             desired_end
         };
+        for &(_, s, e) in &excluded.entries {
+            if s < va_end && va < e {
+                return None;
+            }
+            if e <= va {
+                start = start.max(e.checked_next_multiple_of(align)?);
+            } else {
+                end = end.min(s & !(align - 1));
+            }
+        }
         if start > va
             || va_end > end
             || start >= end
@@ -444,6 +519,7 @@ impl ActiveHostImportRegistry {
         }
         ranges.insert(start, end);
         drop(ranges);
+        drop(excluded);
         Some((
             start,
             end,
@@ -497,6 +573,35 @@ impl ActiveHostImportRegistry {
     /// Weak handle to the live imported guest byte counter for the memory ledger.
     pub(crate) fn guest_import_counter(&self) -> Weak<AtomicU64> {
         Arc::downgrade(&self.guest_bytes)
+    }
+}
+
+/// RAII guard releasing an [`ActiveHostImportRegistry`] no-import exclusion when dropped.
+pub struct NoImportRangeGuard {
+    excluded: Arc<Mutex<ExcludedRanges>>,
+    id: u64,
+    start: usize,
+    end: usize,
+}
+
+impl NoImportRangeGuard {
+    /// Chunk-aligned excluded interval `[start, end)`.
+    #[must_use]
+    pub const fn range(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+}
+
+impl Drop for NoImportRangeGuard {
+    fn drop(&mut self) {
+        let mut excluded = self.excluded.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = excluded
+            .entries
+            .iter()
+            .position(|&(id, _, _)| id == self.id)
+        {
+            excluded.entries.swap_remove(pos);
+        }
     }
 }
 

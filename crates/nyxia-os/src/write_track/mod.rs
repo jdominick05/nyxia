@@ -105,6 +105,19 @@ pub trait TrackedWrites: Send + Sync {
     /// What the next [`Self::take`] would report, leaving it to be reported.
     fn peek(&self) -> Option<Vec<Range<usize>>>;
 
+    /// Return `true` when `[start, start + len)` is entirely watched and has no unconsumed
+    /// writes, hot/excluded pages, or active host-write holds. Defaults to scanning [`Self::peek`].
+    fn is_range_clean(&self, start: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        self.peek()
+            .is_some_and(|ranges| !ranges.iter().any(|r| r.start < end && start < r.end))
+    }
+
     /// Pages reported every time: those written too often to protect, and those whose writes
     /// cannot all be seen.
     fn unwatched_pages(&self) -> (usize, usize);
@@ -497,6 +510,46 @@ impl Tracked {
             })
             .collect();
         Some(self.byte_ranges(&report))
+    }
+
+    fn is_range_clean(&self, holds: &[(u64, usize, usize)], start: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if self.lost {
+            return false;
+        }
+        let Some(req_end) = start.checked_add(len) else {
+            return false;
+        };
+        let head = self.first - self.addr;
+        let tail = head + self.pages * self.page();
+        if start < head || req_end > tail {
+            return false;
+        }
+        let Some(abs_start) = self.addr.checked_add(start) else {
+            return false;
+        };
+        let Some(abs_end) = abs_start.checked_add(len) else {
+            return false;
+        };
+        if holds
+            .iter()
+            .any(|&(_, from, held)| from < abs_end && abs_start < from.saturating_add(held))
+        {
+            return false;
+        }
+        for page in self.pages_of(abs_start, len) {
+            let word = page / 64;
+            let mask = 1u64 << (page % 64);
+            if self.written[word].load(Ordering::SeqCst) & mask != 0
+                || self.hot[word] & mask != 0
+                || self.excluded[word] & mask != 0
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -952,6 +1005,17 @@ impl TrackedWrites for Handle {
 
     fn peek(&self) -> Option<Vec<Range<usize>>> {
         self.with(|state| state.ranges[self.index].as_ref()?.peek(&state.holds))
+    }
+
+    fn is_range_clean(&self, start: usize, len: usize) -> bool {
+        self.with(|state| {
+            Some(
+                state.ranges[self.index]
+                    .as_ref()?
+                    .is_range_clean(&state.holds, start, len),
+            )
+        })
+        .unwrap_or(false)
     }
 
     fn pages(&self) -> usize {

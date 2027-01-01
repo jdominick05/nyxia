@@ -390,7 +390,13 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     // - `NotAliased`: alias a non-physical slab directly, or for static `MEM_PHYSICAL`
                     //   reuse any covering slab first, then prefer evictable direct import (falling
                     //   back to `resolve_or_import_slab` for unaligned/overlapping static physical).
-                    let initial_slab = if is_non_contiguous_alias {
+                    let overlaps_desc_heap = usize::try_from(effective_va)
+                        .ok()
+                        .zip(usize::try_from(rd.width).ok())
+                        .is_some_and(|(va, len)| {
+                            dev.state.active_host_imports.overlaps_excluded(va, len)
+                        });
+                    let initial_slab = if is_non_contiguous_alias || overlaps_desc_heap {
                         None
                     } else if is_contiguous_alias || !req_touches_physical {
                         dev.state
@@ -654,6 +660,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             }
                         } else if !is_non_contiguous_alias
                             && !is_contiguous_alias
+                            && !overlaps_desc_heap
                             && req_touches_physical
                             && let Ok(lease) = dev
                                 .state

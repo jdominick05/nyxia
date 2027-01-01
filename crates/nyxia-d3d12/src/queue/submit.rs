@@ -311,8 +311,48 @@ fn reads_descriptor_heaps(obj: &ID3D12CommandQueue, lists: &[*mut c_void]) -> bo
         })
 }
 
+/// Collect host descriptor heap IDs that need full submit-time scanning across `lists`.
+///
+/// Returns `None` when any directly-indexed list has unknown bound heaps so callers fall back
+/// to scanning all shader-visible heaps on the device.
+fn collect_full_scan_heap_ids(
+    lists: &[&ID3D12GraphicsCommandList],
+) -> Option<std::collections::HashSet<gantry_host_api::DescriptorHeapId>> {
+    let mut ids = std::collections::HashSet::new();
+    let mut saw_direct = false;
+    for cl in lists {
+        if !cl.state.uses_directly_indexed_heap() {
+            continue;
+        }
+        saw_direct = true;
+        ids.extend(cl.state.snapshot_bound_shader_visible_heap_ids()?);
+    }
+    (saw_direct && !ids.is_empty()).then_some(ids)
+}
+
+/// Raw-pointer counterpart to [`collect_full_scan_heap_ids`] for the upload-overlap path.
+fn collect_full_scan_heap_ids_raw(
+    lists: &[*mut c_void],
+) -> Option<std::collections::HashSet<gantry_host_api::DescriptorHeapId>> {
+    let mut ids = std::collections::HashSet::new();
+    let mut saw_direct = false;
+    for &ptr in lists {
+        // SAFETY: As in `is_shadow_arena_list`.
+        let Some(cl) = (unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }) else {
+            continue;
+        };
+        if !cl.state.uses_directly_indexed_heap() {
+            continue;
+        }
+        saw_direct = true;
+        ids.extend(cl.state.snapshot_bound_shader_visible_heap_ids()?);
+    }
+    (saw_direct && !ids.is_empty()).then_some(ids)
+}
+
 /// Mirror descriptor heaps needed by `lists`: run a full shader-visible heap scan only when at
-/// least one list can directly index a heap; otherwise sync only the bound table ranges.
+/// least one list can directly index a heap (filtered to heaps actually bound by the submitted
+/// lists when all such lists report known bindings); otherwise sync only the bound table ranges.
 fn sync_submission_descriptor_heaps(
     obj: &ID3D12CommandQueue,
     lists: &[&ID3D12GraphicsCommandList],
@@ -324,9 +364,10 @@ fn sync_submission_descriptor_heaps(
     if needs_full || needs_tables {
         let covered = if needs_full {
             synced_heaps.take().unwrap_or_else(|| {
+                let only_ids = collect_full_scan_heap_ids(lists);
                 obj.state
                     .descriptors
-                    .sync_all_shader_visible_heaps(&*obj.state.host)
+                    .sync_shader_visible_heaps_filtered(&*obj.state.host, only_ids.as_ref())
             })
         } else {
             std::collections::HashSet::new()
@@ -513,10 +554,11 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         None
     };
     let (flushed, mut synced_heaps) = if !shadows && needs_full_descriptor_heap_scan(obj, slice) {
+        let only_ids = collect_full_scan_heap_ids_raw(slice);
         let sync = || {
             let _cost = frame_cost::scope(Category::Descriptors);
             let descriptors = &obj.state.descriptors;
-            Some(descriptors.sync_all_shader_visible_heaps(&*obj.state.host))
+            Some(descriptors.sync_shader_visible_heaps_filtered(&*obj.state.host, only_ids.as_ref()))
         };
         obj.state.upload_tracker.flush_all_mapped_beside(sync)
     } else {

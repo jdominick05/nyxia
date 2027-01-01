@@ -16,6 +16,8 @@ const FIRST_WAIT: u32 = 64;
 const LONGEST_WAIT: u32 = 1024;
 /// Tracked syncs in a row after which the next wait is the first one again.
 const SETTLED: u32 = 256;
+/// Consecutive over-budget syncs required before giving up when watched coverage is high.
+const BURST_TOLERANCE: u32 = 4;
 
 #[derive(Default)]
 pub(super) struct Budget {
@@ -25,6 +27,7 @@ pub(super) struct Budget {
     average: Option<Duration>,
     wait: u32,
     kept: u32,
+    over_budget: u32,
 }
 
 impl Budget {
@@ -48,7 +51,21 @@ impl Budget {
     /// `written_pages` pages had been written since the one before. Where tracking costs more than
     /// full scan-only reads, returns how many syncs to read the whole heap for, with its pages
     /// left writable.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn tracked(&mut self, took: Duration, written_pages: usize) -> Option<u32> {
+        self.tracked_with_coverage(took, written_pages, 0, 0)
+    }
+
+    /// Like [`Self::tracked`], tolerating transient single-frame burst spikes when at least 80%
+    /// of the heap's pages are actively watched so a short spike does not disable tracking for
+    /// long stretches while sustained high fault rates still back off automatically.
+    pub(super) fn tracked_with_coverage(
+        &mut self,
+        took: Duration,
+        written_pages: usize,
+        watched_pages: usize,
+        total_pages: usize,
+    ) -> Option<u32> {
         let faults = FAULT_COST.saturating_mul(u32::try_from(written_pages).unwrap_or(u32::MAX));
         let cost = took.saturating_add(faults);
         let average = self
@@ -57,16 +74,39 @@ impl Budget {
         // Nothing to compare with yet.
         if self.full().is_none_or(|full| average <= full) {
             self.average = Some(average);
+            self.over_budget = 0;
             self.kept = self.kept.saturating_add(1);
             if self.kept >= SETTLED {
                 self.wait = 0;
             }
             return None;
         }
+        let high_coverage = total_pages > 0
+            && (watched_pages as u128).saturating_mul(5) >= (total_pages as u128).saturating_mul(4);
+        if high_coverage {
+            if self.full().is_some_and(|full| cost <= full) {
+                // This sync itself is already back under budget; let the EWMA decay without
+                // counting the recovering sync against burst tolerance.
+                self.average = Some(average);
+                self.over_budget = 0;
+                self.kept = self.kept.saturating_add(1);
+                if self.kept >= SETTLED {
+                    self.wait = 0;
+                }
+                return None;
+            }
+            self.over_budget = self.over_budget.saturating_add(1);
+            if self.over_budget < BURST_TOLERANCE {
+                self.average = Some(average);
+                self.kept = 0;
+                return None;
+            }
+        }
         let wait = self.wait.clamp(FIRST_WAIT, LONGEST_WAIT);
-        self.wait = wait * 2;
+        self.wait = (wait * 2).min(LONGEST_WAIT);
         self.average = None;
         self.kept = 0;
+        self.over_budget = 0;
         Some(wait)
     }
 }
@@ -113,5 +153,34 @@ mod tests {
         }
         assert_eq!(budget.full(), Some(MS));
         assert_eq!(budget.tracked(2 * MS, 0), Some(FIRST_WAIT));
+    }
+
+    #[test]
+    fn high_coverage_tolerates_transient_bursts_and_backs_off_on_sustained_cost() {
+        let mut budget = Budget::default();
+        for _ in 0..SAMPLES {
+            budget.full_read(MS);
+        }
+        // 80%+ watched: 1..BURST_TOLERANCE-1 spikes do not disable tracking.
+        for _ in 0..(BURST_TOLERANCE - 1) {
+            assert_eq!(budget.tracked_with_coverage(MS, 4_000, 80, 100), None);
+        }
+        // Recovering to a cheap sync resets the burst streak.
+        for _ in 0..8 {
+            assert_eq!(budget.tracked_with_coverage(MS / 10, 0, 80, 100), None);
+        }
+        // Sustained over-budget fault rate across BURST_TOLERANCE syncs backs off.
+        for _ in 0..(BURST_TOLERANCE - 1) {
+            assert_eq!(budget.tracked_with_coverage(2 * MS, 4_000, 80, 100), None);
+        }
+        assert_eq!(
+            budget.tracked_with_coverage(2 * MS, 4_000, 80, 100),
+            Some(FIRST_WAIT)
+        );
+        // Below 80% watched: immediate backoff is preserved.
+        assert_eq!(
+            budget.tracked_with_coverage(2 * MS, 4_000, 79, 100),
+            Some(FIRST_WAIT * 2)
+        );
     }
 }

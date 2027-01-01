@@ -391,10 +391,18 @@ impl DescriptorRegistry {
             }
         };
         let tracked_took = take_took.saturating_add(scan_took);
+        let (_, unwatched) = writes.unwatched_pages();
+        let total_pages = writes.pages();
+        let watched_pages = total_pages.saturating_sub(unwatched);
         tracking.report(Some(&**writes));
         state.describe_cover(count);
         if tracking.mode == WriteTrackingMode::On
-            && let Some(wait) = state.budget.tracked(tracked_took, taken.written_pages)
+            && let Some(wait) = state.budget.tracked_with_coverage(
+                tracked_took,
+                taken.written_pages,
+                watched_pages,
+                total_pages,
+            )
         {
             // Dropping the tracked range gives every page its protection back.
             state.writes = None;
@@ -445,8 +453,54 @@ impl DescriptorRegistry {
         }
     }
 
-    pub(super) fn tracks_writes(&self) -> bool {
+    pub(crate) fn tracks_writes(&self) -> bool {
         self.write_tracking.get().is_some()
+    }
+
+    /// Return `true` when `On`-mode write tracking covers `[start_slot, start_slot + count)` on
+    /// `entry` and reports it clean (no unconsumed write, hot/excluded/held page, or pending stale
+    /// mark). Non-blocking: returns `false` whenever tracking state is contended.
+    pub(super) fn is_range_clean_tracked(
+        &self,
+        entry: &HeapEntry,
+        start_slot: u32,
+        count: u32,
+    ) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let Some(tracking) = self.write_tracking.get() else {
+            return false;
+        };
+        if tracking.mode != WriteTrackingMode::On || !entry.tracking.tracked.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some(end_slot) = start_slot.checked_add(count) else {
+            return false;
+        };
+        let (Some(byte_start), Some(byte_len)) = (
+            (start_slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT),
+            (count as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT),
+        ) else {
+            return false;
+        };
+        let Ok(state) = entry.tracking.state.try_lock() else {
+            return false;
+        };
+        let Some(writes) = state.writes.as_ref() else {
+            return false;
+        };
+        let Ok(stale) = entry.tracking.stale.try_lock() else {
+            return false;
+        };
+        if stale
+            .iter()
+            .any(|run| run.start < end_slot && start_slot < run.end)
+        {
+            return false;
+        }
+        writes.is_range_clean(byte_start, byte_len)
     }
 }
 

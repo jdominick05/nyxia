@@ -23,6 +23,7 @@ mod lease;
 mod reach;
 mod release;
 pub(crate) use reach::{committed_slice, past_window};
+pub(crate) use release::EvictSlabScope;
 
 /// Entries with `size > BUFFER_ADDR_LARGE_THRESHOLD` are stored in a side list so giant UMA slabs
 /// (e.g. 4 GiB) never widen the `BTreeMap` predecessor search window for small buffers.
