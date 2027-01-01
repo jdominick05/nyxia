@@ -1435,9 +1435,23 @@ fn direct_first_submit_on_value_sync_skips_replay_and_resubmit_replays() {
         cl.state.sync_segments_summary_for_test().1,
         vec![(0, 0), (1, 1)]
     );
-    for id in &orig_ids {
-        assert!(raw_host.destroyed_cmdlists().contains(id));
+    // Taken recorded segments are retired into the ticket-aware command-list pool (not destroyed
+    // immediately) until their submission ticket completes or the pool drops.
+    let mut pooled_after_submit = false;
+    for kind in [
+        gantry_host_api::command::CommandListKind::Graphics,
+        gantry_host_api::command::CommandListKind::Compute,
+        gantry_host_api::command::CommandListKind::Copy,
+    ] {
+        let (ready, pending) = q.state.cmdlist_pool_counts_for_test(kind);
+        if ready + pending > 0 {
+            pooled_after_submit = true;
+        }
     }
+    assert!(
+        pooled_after_submit,
+        "expected taken segments to be retired into cmdlist_pool instead of destroyed"
+    );
 
     // Second submit WITHOUT Reset: must detect `resubmitted == true` (including missing IDs) and
     // replay cleanly with brand-new host command lists.
@@ -1593,7 +1607,8 @@ fn reset_while_deferred_after_direct_take_allocates_fresh_cmdlist() {
     assert!(!raw_host.destroyed_buffers().contains(&scratch_buf));
     assert!(device_timeline.is_epoch_active_pinned(rec_epoch));
 
-    // Unblock via producer BOP write: `orig_id` executes and is then destroyed.
+    // Unblock via producer BOP write: `orig_id` executes and is retired into the ticket-aware
+    // pool rather than destroyed immediately.
     let cl_prod = make_cmdlist(
         &host,
         D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -1616,12 +1631,27 @@ fn reset_while_deferred_after_direct_take_allocates_fresh_cmdlist() {
             .iter()
             .any(|ids| ids.contains(&orig_id))
     );
-    assert!(raw_host.destroyed_cmdlists().contains(&orig_id));
+    let (_, pending_compute) = cons_q
+        .state
+        .cmdlist_pool_counts_for_test(gantry_host_api::command::CommandListKind::Compute);
+    let (ready_compute, _) = cons_q
+        .state
+        .cmdlist_pool_counts_for_test(gantry_host_api::command::CommandListKind::Compute);
+    assert!(
+        ready_compute + pending_compute > 0,
+        "expected orig_id to be retired into cmdlist_pool after unblock submit"
+    );
+    assert!(!raw_host.destroyed_cmdlists().contains(&orig_id));
     assert!(!raw_host.destroyed_cmdlists().contains(&new_id));
     assert!(!device_timeline.is_epoch_active_pinned(rec_epoch));
 
     drop(cons_q);
+    drop(prod_q);
     assert!(raw_host.destroyed_buffers().contains(&scratch_buf));
+    assert!(
+        raw_host.destroyed_cmdlists().contains(&orig_id),
+        "pooled orig_id must be destroyed cleanly when the last pool owner drops"
+    );
 }
 
 #[test]

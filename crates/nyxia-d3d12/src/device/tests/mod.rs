@@ -2462,6 +2462,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             Arc::clone(&device_timeline),
             Arc::downgrade(&descriptors),
         ));
+        let cmdlist_pool = crate::queue::get_or_create_cmdlist_pool(&host);
         DeviceState {
             xbox_inline_null_cbv_va: AtomicU64::new(0),
             xbox_out_of_line_flags: std::array::from_fn(|i| AtomicU32::new(u32::from(i == 0))),
@@ -2527,6 +2528,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             rt_timestamps,
             bvh_telemetry,
             value_sync_scheduler: Arc::new(crate::queue::ValueSyncScheduler::new()),
+            cmdlist_pool,
             com_this: AtomicUsize::new(0),
         }
     };
