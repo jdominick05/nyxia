@@ -511,18 +511,21 @@ fn eval_value_compare_covers_d3d12_comparison_funcs_and_fail_open() {
 #[test]
 fn scheduled_words_handles_32bit_and_64bit_updates() {
     let mut words = HashMap::new();
+    let mut next_gen = 1u64;
     record_scheduled_bop_writes(
         &mut words,
+        &mut next_gen,
         &[PendingBottomOfPipeWrite::U64 {
             address: 0x1000,
             value: 0x0000_0002_0000_0001,
         }],
     );
-    assert_eq!(words.get(&0x1000).copied(), Some(1));
-    assert_eq!(words.get(&0x1004).copied(), Some(2));
+    assert_eq!(words.get(&0x1000).map(|&(v, _)| v), Some(1));
+    assert_eq!(words.get(&0x1004).map(|&(v, _)| v), Some(2));
     // Overwriting only the low 32-bit word leaves the high word intact.
     record_scheduled_bop_writes(
         &mut words,
+        &mut next_gen,
         &[PendingBottomOfPipeWrite::U32 {
             address: 0x1000,
             value: 7,
@@ -667,14 +670,14 @@ fn cross_queue_out_of_order_submission_orders_producer_compute_signal_consumer()
         raw_host.global_barrier_count.load(Ordering::Relaxed) >= 2,
         "waited segments must prepend GlobalBarrier::FULL: {events:?}"
     );
-    assert_eq!(scheduler.scheduled_word_for_test(addr1 as u64), Some(10));
-    assert_eq!(scheduler.scheduled_word_for_test(addr2 as u64), Some(20));
-
-    // Drop queues to join completion workers and verify guest-RAM BOP writes materialized.
+    // Drop queues to join completion workers and verify guest-RAM BOP writes materialized and
+    // retired their `scheduled_words` entries.
     drop(compute_q);
     drop(direct_q);
     assert_eq!(cells[0].load(Ordering::Acquire), 10);
     assert_eq!(cells[1].load(Ordering::Acquire), 20);
+    assert_eq!(scheduler.scheduled_word_for_test(addr1 as u64), None);
+    assert_eq!(scheduler.scheduled_word_for_test(addr2 as u64), None);
 }
 
 #[test]
@@ -901,4 +904,253 @@ fn zero_wait_fast_path_submits_directly_without_scheduler_queueing() {
     assert_eq!(scheduler.queued_len_for_test(), 0);
     assert_eq!(raw_host.global_barrier_count.load(Ordering::Relaxed), 0);
     assert_eq!(raw_host.events(), vec!["fill:0x55"]);
+}
+
+#[test]
+fn fast_path_bop_progress_on_watched_address_delays_safety_valve_until_satisfied() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::with_safety_valve_timeout(
+        Duration::from_millis(80),
+    ));
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+    let cell = AtomicU64::new(0);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+
+    let consumer_q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let producer_q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let buf = make_buf(&host);
+
+    let cl_consumer = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_consumer.as_void_ptr(), addr, 7, 5),
+            S_OK
+        );
+    }
+    cl_consumer.state.record_fill_marker_for_test(buf, 0xC5);
+    close_cl(&cl_consumer);
+    exec_cl(&consumer_q, &cl_consumer);
+    assert_eq!(scheduler.queued_len_for_test(), 1);
+
+    // Fast-path producer writes 1, 2, 3, 4 on the watched address every 35 ms (total > 80 ms timeout).
+    // Each BOP refreshes the consumer head's `blocked_since`, so it must NOT be force-released early.
+    for val in 1u64..=4 {
+        std::thread::sleep(Duration::from_millis(35));
+        let cl_prod = make_cmdlist(
+            &host,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Some(va_query.clone()),
+            Some(Arc::clone(&pinner)),
+        );
+        unsafe {
+            assert_eq!(
+                xbox_cmdlist_ext_slot_72(cl_prod.as_void_ptr(), addr, val as usize, 0),
+                S_OK
+            );
+        }
+        close_cl(&cl_prod);
+        exec_cl(&producer_q, &cl_prod);
+        assert_eq!(
+            scheduler.queued_len_for_test(),
+            1,
+            "consumer must remain blocked while watched addr advances (val={val})"
+        );
+        assert!(!raw_host.events().iter().any(|e| e == "fill:0xc5"));
+    }
+
+    // Final write addr=5 releases the consumer immediately.
+    let cl_done = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query),
+        Some(pinner),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_72(cl_done.as_void_ptr(), addr, 5, 0),
+            S_OK
+        );
+    }
+    close_cl(&cl_done);
+    exec_cl(&producer_q, &cl_done);
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    assert!(raw_host.events().iter().any(|e| e == "fill:0xc5"));
+}
+
+#[test]
+fn unrelated_queue_progress_does_not_starve_stuck_head_safety_valve() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::with_safety_valve_timeout(
+        Duration::from_millis(60),
+    ));
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+    let cells: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let base = cells.as_ptr() as usize;
+    let addr_a = base;
+    let addr_b = base + 8;
+    let va_query = make_va_query_for_range(base, 16);
+
+    let q_stuck = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let q_busy = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let buf = make_buf(&host);
+
+    // Queue B is stuck on `addr_b == 999`.
+    let cl_stuck = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_stuck.as_void_ptr(), addr_b, 3, 999),
+            S_OK
+        );
+    }
+    cl_stuck.state.record_fill_marker_for_test(buf, 0xB9);
+    close_cl(&cl_stuck);
+    exec_cl(&q_stuck, &cl_stuck);
+    assert_eq!(scheduler.queued_len_for_test(), 1);
+    let stuck_qid = q_stuck.state.queue_id;
+    let initial_blocked_since = scheduler
+        .queue_head_blocked_since_for_test(stuck_qid)
+        .expect("stuck head must have blocked_since");
+
+    // Unrelated progress on `addr_a` must NOT refresh `q_stuck`'s `blocked_since`.
+    for val in 1u64..=3 {
+        let cl_a = make_cmdlist(
+            &host,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Some(va_query.clone()),
+            Some(Arc::clone(&pinner)),
+        );
+        unsafe {
+            assert_eq!(
+                xbox_cmdlist_ext_slot_72(cl_a.as_void_ptr(), addr_a, val as usize, 0),
+                S_OK
+            );
+        }
+        close_cl(&cl_a);
+        exec_cl(&q_busy, &cl_a);
+    }
+    assert_eq!(
+        scheduler.queue_head_blocked_since_for_test(stuck_qid),
+        Some(initial_blocked_since),
+        "unrelated BOP writes must not reset stuck head's deadline"
+    );
+
+    // Once `q_stuck`'s own timeout elapses, the safety valve releases it.
+    scheduler.backdate_queue_head_for_test(stuck_qid, Duration::from_millis(120));
+    scheduler.drain_ready();
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    assert!(raw_host.events().iter().any(|e| e == "fill:0xb9"));
+}
+
+#[test]
+fn materialized_bop_retires_scheduled_word_so_cpu_reset_is_observed() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+
+    let cell = AtomicU64::new(0);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+
+    let prod_q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let cons_q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let buf = make_buf(&host);
+
+    // Fast-path BOP writes 10 to `addr`.
+    let cl_prod = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_72(cl_prod.as_void_ptr(), addr, 10, 0),
+            S_OK
+        );
+    }
+    close_cl(&cl_prod);
+    exec_cl(&prod_q, &cl_prod);
+
+    // Join completion worker so guest-RAM store definitely landed and retired `scheduled_words`.
+    drop(prod_q);
+    assert_eq!(cell.load(Ordering::Acquire), 10);
+    assert_eq!(scheduler.scheduled_word_for_test(addr as u64), None);
+
+    // CPU resets the counter back to 0.
+    cell.store(0, Ordering::Release);
+
+    // Consumer waiting for `addr >= 10` must now block (seeing guest RAM 0, not stale scheduled 10).
+    let cl_cons = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        Some(va_query),
+        Some(pinner),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_cons.as_void_ptr(), addr, 7, 10),
+            S_OK
+        );
+    }
+    cl_cons.state.record_fill_marker_for_test(buf, 0xE1);
+    close_cl(&cl_cons);
+    exec_cl(&cons_q, &cl_cons);
+    assert_eq!(scheduler.queued_len_for_test(), 1);
+    assert!(!raw_host.events().iter().any(|e| e == "fill:0xe1"));
+
+    // Writing 10 on CPU now wakes it cleanly.
+    cell.store(10, Ordering::Release);
+    scheduler.drain_ready();
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    assert!(raw_host.events().iter().any(|e| e == "fill:0xe1"));
 }

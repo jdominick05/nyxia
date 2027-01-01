@@ -348,7 +348,8 @@ impl Recording {
         &mut self,
         tag: crate::rt_control::RtTimestampDispatchTag,
     ) {
-        if !self.segments.is_empty() {
+        if let Some(seg) = self.segments.last_mut() {
+            seg.has_recorded_work = true;
             self.replay_log.push_rt_timestamp(tag);
         }
     }
@@ -1497,7 +1498,8 @@ impl Recording {
                     self.record_err_for("BeginRenderPass", Err(e));
                     return None;
                 }
-                if !self.segments.is_empty() {
+                if let Some(seg) = self.segments.last_mut() {
+                    seg.has_recorded_work = true;
                     self.replay_log.push(ReplayOpRef::BeginRenderPass {
                         colors: &self.pass_colors_scratch,
                         depth,

@@ -752,6 +752,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             }
         }
         let queue_ctx = obj.state.queue_submit_ctx();
+        let is_shadow_mode = submit_gate.is_some();
+        let shared_shadow_heaps = Arc::new(referenced_shadow_heaps);
         let mut submit_sync_epoch = submit_sync_epoch;
         let last_list_idx = validated_sync_lists.len().saturating_sub(1);
         let mut deferred_all: Vec<super::value_sync::DeferredSegment> = Vec::new();
@@ -824,11 +826,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 replay_epoch: std::sync::Mutex::new(Some(replay_epoch)),
                 submit_sync_epoch: std::sync::Mutex::new(list_sync_epoch),
                 shadow_arena: batch_shadow_arena.clone(),
-                referenced_shadow_heaps: if list_idx == last_list_idx {
-                    std::mem::take(&mut referenced_shadow_heaps)
-                } else {
-                    Vec::new()
-                },
+                is_shadow_mode,
+                referenced_shadow_heaps: Arc::clone(&shared_shadow_heaps),
                 xbox_texture_transitions,
                 texture_state_transitions,
                 pending_rbs: std::sync::Mutex::new(pending_rbs),
@@ -847,6 +846,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     bop_writes: seg.bop_writes,
                     pinner: pinner.clone(),
                     va_query: query.clone(),
+                    scheduler_weak: Some(Arc::downgrade(&obj.state.value_sync_scheduler)),
                     shared: Arc::clone(&shared),
                 });
             }
@@ -1193,6 +1193,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     .map(move |write| QueuedBopWrite {
                         write,
                         pinner: pinner.clone(),
+                        bop_gen: 0,
+                        scheduler: None,
                     })
             })
             .collect();
@@ -1670,6 +1672,20 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             pending_rbs,
                         );
                     }
+                    let mut pending_bop_writes = pending_bop_writes;
+                    if !pending_bop_writes.is_empty() {
+                        let raw_bops: Vec<_> =
+                            pending_bop_writes.iter().map(|b| b.write).collect();
+                        let gens = obj
+                            .state
+                            .value_sync_scheduler
+                            .note_bop_writes_scheduled(&raw_bops);
+                        let sched_weak = Arc::downgrade(&obj.state.value_sync_scheduler);
+                        for (bop, bop_gen) in pending_bop_writes.iter_mut().zip(gens) {
+                            bop.bop_gen = bop_gen;
+                            bop.scheduler = Some(std::sync::Weak::clone(&sched_weak));
+                        }
+                    }
                     if (needs_worker || has_shared_readbacks)
                         && let Some(worker) = tl.worker.as_ref()
                     {
@@ -1677,7 +1693,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             fence_value: ticket,
                             uma_copies: pending_uma_copies,
                             query_resolves: pending_query_resolves,
-                            bop_writes: pending_bop_writes.clone(),
+                            bop_writes: pending_bop_writes,
                             has_shared_readbacks,
                             after: obj.state.writes.waited(),
                         });
@@ -1687,13 +1703,6 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     drop(tl_guard);
                     // The batch is on the host queue; the waits below are diagnostics.
                     drop(submit_gate);
-                    if !pending_bop_writes.is_empty() {
-                        let raw_bops: Vec<_> =
-                            pending_bop_writes.iter().map(|b| b.write).collect();
-                        obj.state
-                            .value_sync_scheduler
-                            .note_bop_writes_scheduled(&raw_bops);
-                    }
                     if obj.state.value_sync_scheduler.has_queued_work() {
                         obj.state.value_sync_scheduler.drain_ready();
                     }

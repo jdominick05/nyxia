@@ -16,8 +16,10 @@
 //!
 //! Lock ordering:
 //! - `drain_lock` -> `state` (always dropped before any host, queue, fence, or timeline lock)
-//!   -> `heap_reconcile_gate.read()` -> `queue.timeline` -> `HEAP_SHADOW_TICKETS`.
+//!   -> `submit_gate` -> `heap_reconcile_gate.read()` -> `queue.timeline` -> `HEAP_SHADOW_TICKETS`.
 //! - Neither `drain_lock` nor `state` is ever held across `wait_fence` or re-entrant callbacks.
+//! - `state` is a strict leaf lock (may also be acquired briefly after `queue.timeline` to
+//!   assign BOP generations before enqueuing onto `QueueCompletionWorker`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -85,26 +87,49 @@ pub(crate) const fn eval_value_compare(observed: u64, compare_op: u32, expected:
     }
 }
 
-/// Update word-granular scheduled BOP values immediately after `HostGpu::submit` succeeds.
+/// Update word-granular scheduled BOP values immediately after `HostGpu::submit` succeeds,
+/// assigning a monotonic generation per write so completion-time guest-RAM materialization
+/// retires only matching-generation entries.
 pub(crate) fn record_scheduled_bop_writes(
-    words: &mut HashMap<u64, u32>,
+    words: &mut HashMap<u64, (u32, u64)>,
+    next_gen: &mut u64,
     writes: &[PendingBottomOfPipeWrite],
-) {
+) -> (Vec<u64>, Vec<u64>) {
+    let mut gens = Vec::with_capacity(writes.len());
+    let mut touched = Vec::with_capacity(writes.len().saturating_mul(2));
     for &write in writes {
+        let bop_gen = *next_gen;
+        *next_gen = next_gen.saturating_add(1).max(1);
         match write {
             PendingBottomOfPipeWrite::U32 { address, value } => {
                 if address != 0 && address.is_multiple_of(4) {
-                    words.insert(address, value);
+                    words.insert(address, (value, bop_gen));
+                    touched.push(address);
+                    gens.push(bop_gen);
+                } else {
+                    gens.push(0);
                 }
             }
             PendingBottomOfPipeWrite::U64 { address, value } => {
                 if address != 0 && address.is_multiple_of(8) {
-                    words.insert(address, value as u32);
-                    words.insert(address.wrapping_add(4), (value >> 32) as u32);
+                    let hi_addr = address.wrapping_add(4);
+                    words.insert(address, (value as u32, bop_gen));
+                    words.insert(hi_addr, ((value >> 32) as u32, bop_gen));
+                    touched.push(address);
+                    touched.push(hi_addr);
+                    gens.push(bop_gen);
+                } else {
+                    gens.push(0);
                 }
             }
         }
     }
+    (gens, touched)
+}
+
+fn wait_watches_any_word(wait: PendingValueWait, touched: &[u64]) -> bool {
+    touched.contains(&wait.address)
+        || (wait.is_64 && touched.contains(&wait.address.wrapping_add(4)))
 }
 
 fn read_verified_guest_u32(
@@ -148,15 +173,15 @@ fn read_verified_guest_u64(
 }
 
 fn read_scheduled_value(
-    words: &HashMap<u64, u32>,
+    words: &HashMap<u64, (u32, u64)>,
     wait: PendingValueWait,
     guest_ram: Option<u64>,
 ) -> Option<u64> {
     if !wait.is_64 {
-        return words.get(&wait.address).copied().map(u64::from);
+        return words.get(&wait.address).map(|&(v, _)| u64::from(v));
     }
-    let lo = words.get(&wait.address).copied();
-    let hi = words.get(&wait.address.wrapping_add(4)).copied();
+    let lo = words.get(&wait.address).map(|&(v, _)| v);
+    let hi = words.get(&wait.address.wrapping_add(4)).map(|&(v, _)| v);
     match (lo, hi) {
         (Some(lo), Some(hi)) => Some(u64::from(lo) | (u64::from(hi) << 32)),
         (Some(lo), None) => {
@@ -174,7 +199,7 @@ fn read_scheduled_value(
 /// Evaluate whether `wait` is satisfied given tracked scheduled BOP words and optional verified
 /// guest RAM reads.
 pub(crate) fn is_value_wait_satisfied(
-    words: &HashMap<u64, u32>,
+    words: &HashMap<u64, (u32, u64)>,
     wait: PendingValueWait,
     va_query: Option<&VirtualAllocationQueryCallback>,
     pinner: Option<&Arc<dyn GuestMemoryPinner>>,
@@ -319,7 +344,8 @@ pub(super) struct SharedListSubmissionMeta {
     pub(super) replay_epoch: Mutex<Option<ReplayEpochPinGuard>>,
     pub(super) submit_sync_epoch: Mutex<Option<ReplayEpochPinGuard>>,
     pub(super) shadow_arena: Option<Arc<ShadowArenaOwner>>,
-    pub(super) referenced_shadow_heaps: Vec<Arc<HeapEntry>>,
+    pub(super) is_shadow_mode: bool,
+    pub(super) referenced_shadow_heaps: Arc<Vec<Arc<HeapEntry>>>,
     pub(super) xbox_texture_transitions:
         Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
     pub(super) texture_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
@@ -447,6 +473,7 @@ pub(super) struct DeferredSegment {
     pub(super) bop_writes: Vec<PendingBottomOfPipeWrite>,
     pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
     pub(super) va_query: Option<VirtualAllocationQueryCallback>,
+    pub(super) scheduler_weak: Option<Weak<ValueSyncScheduler>>,
     pub(super) shared: Arc<SharedListSubmissionMeta>,
 }
 
@@ -474,6 +501,7 @@ pub(super) enum QueuedWorkKind {
 
 pub(super) struct QueuedWork {
     enqueue_seq: u64,
+    blocked_since: Option<Instant>,
     kind: QueuedWorkKind,
 }
 
@@ -482,7 +510,7 @@ impl QueuedWork {
         &self,
         queue_id: u64,
         all_queues: &BTreeMap<u64, VecDeque<QueuedWork>>,
-        scheduled_words: &HashMap<u64, u32>,
+        scheduled_words: &HashMap<u64, (u32, u64)>,
     ) -> bool {
         match &self.kind {
             QueuedWorkKind::Segment(seg) => seg.value_waits.iter().all(|&wait| {
@@ -534,9 +562,9 @@ fn has_deferred_signal_locked(
 
 struct SchedulerState {
     next_seq: u64,
+    next_bop_gen: u64,
     queues: BTreeMap<u64, VecDeque<QueuedWork>>,
-    scheduled_words: HashMap<u64, u32>,
-    last_progress_at: Option<Instant>,
+    scheduled_words: HashMap<u64, (u32, u64)>,
     force_release_warnings: u32,
 }
 
@@ -568,9 +596,9 @@ impl ValueSyncScheduler {
             drain_lock: Mutex::new(()),
             state: Mutex::new(SchedulerState {
                 next_seq: 1,
+                next_bop_gen: 1,
                 queues: BTreeMap::new(),
                 scheduled_words: HashMap::new(),
-                last_progress_at: None,
                 force_release_warnings: 0,
             }),
             safety_valve_timeout,
@@ -609,13 +637,69 @@ impl ValueSyncScheduler {
         has_deferred_signal_locked(&st.queues, None, fence_id, wait_value)
     }
 
-    /// Record scheduled BOP writes from a fast-path submission that bypassed deferral.
-    pub(crate) fn note_bop_writes_scheduled(&self, writes: &[PendingBottomOfPipeWrite]) {
+    /// Record scheduled BOP writes, refresh `blocked_since` for any blocked queue head waiting
+    /// on an address written by this batch, and return the assigned per-write generations so
+    /// completion-time guest-RAM materialization can retire matching entries.
+    pub(crate) fn note_bop_writes_scheduled(
+        &self,
+        writes: &[PendingBottomOfPipeWrite],
+    ) -> Vec<u64> {
         if writes.is_empty() {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        let (gens, touched) =
+            record_scheduled_bop_writes(&mut st.scheduled_words, &mut st.next_bop_gen, writes);
+        if !touched.is_empty() {
+            for fifo in st.queues.values_mut() {
+                if let Some(head) = fifo.front_mut()
+                    && head.blocked_since.is_some()
+                    && matches!(
+                        &head.kind,
+                        QueuedWorkKind::Segment(seg)
+                            if seg.value_waits.iter().any(|&w| wait_watches_any_word(w, &touched))
+                    )
+                {
+                    head.blocked_since = Some(now);
+                }
+            }
+        }
+        gens
+    }
+
+    /// Retire matching-generation words from `scheduled_words` once `QueueCompletionWorker` has
+    /// actually materialized `write` into verified guest RAM.
+    pub(crate) fn note_bop_write_materialized(
+        &self,
+        write: PendingBottomOfPipeWrite,
+        bop_gen: u64,
+    ) {
+        if bop_gen == 0 {
             return;
         }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        record_scheduled_bop_writes(&mut st.scheduled_words, writes);
+        match write {
+            PendingBottomOfPipeWrite::U32 { address, .. } => {
+                if let std::collections::hash_map::Entry::Occupied(e) =
+                    st.scheduled_words.entry(address)
+                    && e.get().1 == bop_gen
+                {
+                    e.remove();
+                }
+            }
+            PendingBottomOfPipeWrite::U64 { address, .. } => {
+                for addr in [address, address.wrapping_add(4)] {
+                    if let std::collections::hash_map::Entry::Occupied(e) =
+                        st.scheduled_words.entry(addr)
+                        && e.get().1 == bop_gen
+                    {
+                        e.remove();
+                    }
+                }
+            }
+        }
     }
 
     /// Atomically enqueue a sequence of deferred segments for `queue_id` (preserving intra-batch
@@ -626,14 +710,12 @@ impl ValueSyncScheduler {
         }
         let count = segments.len();
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.last_progress_at.is_none() {
-            st.last_progress_at = Some(Instant::now());
-        }
         let mut seq = st.next_seq;
         let fifo = st.queues.entry(queue_id).or_default();
         for seg in segments {
             fifo.push_back(QueuedWork {
                 enqueue_seq: seq,
+                blocked_since: None,
                 kind: QueuedWorkKind::Segment(seg),
             });
             seq = seq.saturating_add(1);
@@ -651,9 +733,6 @@ impl ValueSyncScheduler {
     ) {
         let queue_id = queue_ctx.queue_id;
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.last_progress_at.is_none() {
-            st.last_progress_at = Some(Instant::now());
-        }
         let seq = st.next_seq;
         st.next_seq = st.next_seq.saturating_add(1);
         st.queues
@@ -661,6 +740,7 @@ impl ValueSyncScheduler {
             .or_default()
             .push_back(QueuedWork {
                 enqueue_seq: seq,
+                blocked_since: None,
                 kind: QueuedWorkKind::Signal {
                     queue_ctx,
                     fence: SendComPtr(fence),
@@ -679,9 +759,6 @@ impl ValueSyncScheduler {
     ) {
         let queue_id = queue_ctx.queue_id;
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.last_progress_at.is_none() {
-            st.last_progress_at = Some(Instant::now());
-        }
         let seq = st.next_seq;
         st.next_seq = st.next_seq.saturating_add(1);
         st.queues
@@ -689,6 +766,7 @@ impl ValueSyncScheduler {
             .or_default()
             .push_back(QueuedWork {
                 enqueue_seq: seq,
+                blocked_since: None,
                 kind: QueuedWorkKind::Wait {
                     queue_ctx,
                     fence: SendComPtr(fence),
@@ -723,21 +801,18 @@ impl ValueSyncScheduler {
         if !self.has_queued_work() {
             return;
         }
-        let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
         let removed: Option<VecDeque<QueuedWork>> = {
+            let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let removed = st.queues.remove(&queue_id);
             if let Some(ref fifo) = removed {
                 self.queued_count.fetch_sub(fifo.len(), Ordering::AcqRel);
             }
-            if st.queues.is_empty() {
-                st.last_progress_at = None;
-            }
             removed
         };
-        // Drop owned command lists and guards strictly outside scheduler locks.
+        // Drop owned command lists and guards strictly outside both `state` and `drain_lock`.
         drop(removed);
-        self.drain_ready_locked();
+        self.drain_ready();
     }
 
     /// Drain whatever is ready and then abort/drop any remaining blocked items (device shutdown).
@@ -745,20 +820,21 @@ impl ValueSyncScheduler {
         if !self.has_queued_work() {
             return;
         }
-        let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.drain_ready_locked();
         let remaining: BTreeMap<u64, VecDeque<QueuedWork>> = {
+            let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.drain_ready_locked();
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let taken = std::mem::take(&mut st.queues);
             self.queued_count.store(0, Ordering::Release);
-            st.last_progress_at = None;
             taken
         };
+        // Drop owned command lists and guards strictly outside both `state` and `drain_lock`.
         drop(remaining);
     }
 
     fn drain_ready_locked(&self) {
         loop {
+            let now = Instant::now();
             let candidate = {
                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 let mut ready_qid = None;
@@ -775,30 +851,35 @@ impl ValueSyncScheduler {
                 } else {
                     None
                 };
-                if found.is_none()
-                    && !st.queues.is_empty()
-                    && let Some(last) = st.last_progress_at
-                    && last.elapsed() >= self.safety_valve_timeout
-                {
-                    let oldest_qid = st
-                        .queues
-                        .iter()
-                        .filter_map(|(&qid, fifo)| fifo.front().map(|w| (w.enqueue_seq, qid)))
-                        .min()
-                        .map(|(_, qid)| qid);
-                    if let Some(qid) = oldest_qid
+                if found.is_none() && !st.queues.is_empty() {
+                    // Stamp `blocked_since` only on heads that are currently blocked at the front.
+                    for fifo in st.queues.values_mut() {
+                        if let Some(head) = fifo.front_mut() {
+                            head.blocked_since.get_or_insert(now);
+                        }
+                    }
+                    let timed_out_qid =
+                        st.queues
+                            .iter()
+                            .filter_map(|(&qid, fifo)| {
+                                let head = fifo.front()?;
+                                let since = head.blocked_since?;
+                                (now.duration_since(since) >= self.safety_valve_timeout)
+                                    .then_some((since, head.enqueue_seq, qid))
+                            })
+                            .min()
+                            .map(|(_, _, qid)| qid);
+                    if let Some(qid) = timed_out_qid
                         && let Some(fifo) = st.queues.get_mut(&qid)
                     {
                         found = fifo.pop_front();
-                        if found.is_some() {
-                            st.last_progress_at = Some(Instant::now());
-                            if st.force_release_warnings < MAX_SAFETY_VALVE_WARNINGS {
-                                st.force_release_warnings += 1;
-                                eprintln!(
-                                    "[nyxia-d3d12] value_sync safety valve force-released blocked queue head (timeout_ms={})",
-                                    self.safety_valve_timeout.as_millis()
-                                );
-                            }
+                        if found.is_some() && st.force_release_warnings < MAX_SAFETY_VALVE_WARNINGS
+                        {
+                            st.force_release_warnings += 1;
+                            eprintln!(
+                                "[nyxia-d3d12] value_sync safety valve force-released blocked queue head (timeout_ms={})",
+                                self.safety_valve_timeout.as_millis()
+                            );
                         }
                     }
                 }
@@ -806,24 +887,12 @@ impl ValueSyncScheduler {
                     self.queued_count.fetch_sub(1, Ordering::AcqRel);
                 }
                 st.queues.retain(|_, fifo| !fifo.is_empty());
-                if st.queues.is_empty() {
-                    st.last_progress_at = None;
-                }
                 found
             };
             let Some(work) = candidate else {
                 break;
             };
-            let scheduled_bops = execute_queued_work(work);
-            {
-                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                record_scheduled_bop_writes(&mut st.scheduled_words, &scheduled_bops);
-                if !st.queues.is_empty() {
-                    st.last_progress_at = Some(Instant::now());
-                } else {
-                    st.last_progress_at = None;
-                }
-            }
+            execute_queued_work(work, self);
         }
     }
 
@@ -834,7 +903,7 @@ impl ValueSyncScheduler {
             .unwrap_or_else(|p| p.into_inner())
             .scheduled_words
             .get(&address)
-            .copied()
+            .map(|&(v, _)| v)
     }
 
     #[cfg(test)]
@@ -844,23 +913,45 @@ impl ValueSyncScheduler {
 
     #[cfg(test)]
     pub(crate) fn backdate_progress_for_test(&self, age: Duration) {
+        let now = Instant::now();
+        let backdated = now.checked_sub(age).unwrap_or(now);
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if st.last_progress_at.is_some() {
-            st.last_progress_at = Instant::now().checked_sub(age);
+        for fifo in st.queues.values_mut() {
+            if let Some(head) = fifo.front_mut() {
+                head.blocked_since = Some(backdated);
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdate_queue_head_for_test(&self, queue_id: u64, age: Duration) {
+        let now = Instant::now();
+        let backdated = now.checked_sub(age).unwrap_or(now);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(head) = st.queues.get_mut(&queue_id).and_then(VecDeque::front_mut) {
+            head.blocked_since = Some(backdated);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_head_blocked_since_for_test(&self, queue_id: u64) -> Option<Instant> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.queues
+            .get(&queue_id)
+            .and_then(VecDeque::front)
+            .and_then(|w| w.blocked_since)
     }
 }
 
-fn execute_queued_work(work: QueuedWork) -> Vec<PendingBottomOfPipeWrite> {
+fn execute_queued_work(work: QueuedWork, scheduler: &ValueSyncScheduler) {
     match work.kind {
-        QueuedWorkKind::Segment(seg) => execute_queued_segment(seg),
+        QueuedWorkKind::Segment(seg) => execute_queued_segment(seg, scheduler),
         QueuedWorkKind::Signal {
             queue_ctx,
             fence,
             value,
         } => {
             execute_queued_signal(&queue_ctx, &fence, value);
-            Vec::new()
         }
         QueuedWorkKind::Wait {
             queue_ctx,
@@ -868,19 +959,18 @@ fn execute_queued_work(work: QueuedWork) -> Vec<PendingBottomOfPipeWrite> {
             value,
         } => {
             execute_queued_wait(&queue_ctx, &fence, value);
-            Vec::new()
         }
     }
 }
 
-fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWrite> {
+fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncScheduler) {
     let Some(seg_cmd) = seg.cmd_id.take() else {
-        return Vec::new();
+        return;
     };
     let ctx = &seg.queue_ctx;
     if ctx.quiet_exit() {
         ctx.host.destroy_command_list(seg_cmd);
-        return Vec::new();
+        return;
     }
 
     // Acquire a tiny pooled barrier command list when this segment carried value waits so prior
@@ -917,6 +1007,13 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
     } else {
         None
     };
+
+    let _submit_gate = seg
+        .shared
+        .shadow_arena
+        .as_deref()
+        .filter(|sa| seg.shared.is_shadow_mode || sa.has_any())
+        .map(|sa| sa.lock_submit_gate());
 
     let _reconcile_read_guard = if !seg.shared.referenced_shadow_heaps.is_empty() {
         seg.shared
@@ -959,7 +1056,7 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
                     Some(true),
                     &error,
                 );
-                return Vec::new();
+                return;
             }
         }
     }
@@ -969,7 +1066,7 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
             ctx.release_sync_cmdlist(bcmd, true);
         }
         ctx.host.destroy_command_list(seg_cmd);
-        return Vec::new();
+        return;
     };
     if tl.reaper.is_failed() {
         drop(tl_guard);
@@ -987,7 +1084,7 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
             Some(true),
             &GpuError::DeviceLost,
         );
-        return Vec::new();
+        return;
     }
     let is_last = seg.shared.remaining_segments.load(Ordering::Acquire) == 1;
     let may_need_worker = !seg.bop_writes.is_empty()
@@ -1029,7 +1126,7 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
                     Some(true),
                     &error,
                 );
-                return Vec::new();
+                return;
             }
         }
     }
@@ -1056,7 +1153,7 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
         Ok(()) => {
             tl.next_ticket = tl.next_ticket.saturating_add(1);
             tl.reaper.record_submitted(ticket);
-            for heap in &seg.shared.referenced_shadow_heaps {
+            for heap in seg.shared.referenced_shadow_heaps.iter() {
                 crate::cmdlist::shadow_arena::record_heap_submit_ticket(heap, &tl.reaper, ticket);
             }
             drop(_reconcile_read_guard);
@@ -1072,12 +1169,16 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
                     pending_rbs,
                 );
             }
-            let queued_bops: Vec<QueuedBopWrite> = seg
-                .bop_writes
-                .iter()
-                .map(|&write| QueuedBopWrite {
+            let scheduled = std::mem::take(&mut seg.bop_writes);
+            let gens = scheduler.note_bop_writes_scheduled(&scheduled);
+            let queued_bops: Vec<QueuedBopWrite> = scheduled
+                .into_iter()
+                .zip(gens)
+                .map(|(write, bop_gen)| QueuedBopWrite {
                     write,
                     pinner: seg.pinner.clone(),
+                    bop_gen,
+                    scheduler: seg.scheduler_weak.clone(),
                 })
                 .collect();
             let needs_worker = !queued_bops.is_empty()
@@ -1097,12 +1198,12 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
             }
             let reaper = Arc::clone(&tl.reaper);
             drop(tl_guard);
+            drop(_submit_gate);
             reaper.reap_completed();
             ctx.harvest_rt_timestamps();
             ctx.upload_tracker.reap_deferred(&*ctx.host);
             ctx.upload_tracker.evict_idle_inline_textures(&ctx.host);
             crate::trace::record_completed_gpu_submission();
-            let scheduled = std::mem::take(&mut seg.bop_writes);
             trace_queue_submit_ok(
                 QueueDiagOperation::ExecuteCommandLists,
                 ctx.desc,
@@ -1110,7 +1211,6 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
                 id_count,
                 None,
             );
-            scheduled
         }
         Err(error) => {
             if matches!(error, GpuError::DeviceLost) {
@@ -1120,6 +1220,7 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
                 }
             }
             drop(tl_guard);
+            drop(_submit_gate);
             report_queue_diag_failure(
                 QueueDiagOperation::ExecuteCommandLists,
                 QueueDiagStage::Submit,
@@ -1130,7 +1231,6 @@ fn execute_queued_segment(mut seg: DeferredSegment) -> Vec<PendingBottomOfPipeWr
                 Some(true),
                 &error,
             );
-            Vec::new()
         }
     }
 }

@@ -39,6 +39,12 @@ pub(super) const COMPLETION_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) struct QueuedBopWrite {
     pub(super) write: PendingBottomOfPipeWrite,
     pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    /// Generation assigned when this write was recorded in `ValueSyncScheduler::scheduled_words`
+    /// (`0` when untracked).
+    pub(super) bop_gen: u64,
+    /// Weak reference to the owning scheduler so verified guest-RAM materialization retires the
+    /// matching `scheduled_words` entry without keeping the scheduler alive.
+    pub(super) scheduler: Option<std::sync::Weak<super::value_sync::ValueSyncScheduler>>,
 }
 
 pub(crate) struct QueuedGuestUmaCopy {
@@ -949,7 +955,7 @@ pub(super) fn execute_bop_writes(writes: &[QueuedBopWrite]) {
             }
             continue;
         };
-        match item.write {
+        let materialized = match item.write {
             PendingBottomOfPipeWrite::U32 { address, value } => {
                 let Ok(addr_usize) = usize::try_from(address) else {
                     continue;
@@ -972,6 +978,7 @@ pub(super) fn execute_bop_writes(writes: &[QueuedBopWrite]) {
                     let atom = AtomicU32::from_ptr(addr_usize as *mut u32);
                     atom.store(value, Ordering::Release);
                 }
+                true
             }
             PendingBottomOfPipeWrite::U64 { address, value } => {
                 let Ok(addr_usize) = usize::try_from(address) else {
@@ -995,7 +1002,14 @@ pub(super) fn execute_bop_writes(writes: &[QueuedBopWrite]) {
                     let atom = AtomicU64::from_ptr(addr_usize as *mut u64);
                     atom.store(value, Ordering::Release);
                 }
+                true
             }
+        };
+        if materialized
+            && item.bop_gen != 0
+            && let Some(scheduler) = item.scheduler.as_ref().and_then(|w| w.upgrade())
+        {
+            scheduler.note_bop_write_materialized(item.write, item.bop_gen);
         }
     }
 }

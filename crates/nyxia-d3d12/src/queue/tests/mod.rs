@@ -1518,6 +1518,8 @@ fn bop_writes_require_live_writable_pin_and_fail_closed_without_pinner() {
             value: 0xDEAD_BEEF,
         },
         pinner: None,
+        bop_gen: 0,
+        scheduler: None,
     }]);
     assert_eq!(target.load(Ordering::Acquire), 0x1111_2222);
 
@@ -1528,6 +1530,8 @@ fn bop_writes_require_live_writable_pin_and_fail_closed_without_pinner() {
             value: 0xDEAD_BEEF,
         },
         pinner: Some(ro_pinner),
+        bop_gen: 0,
+        scheduler: None,
     }]);
     assert_eq!(target.load(Ordering::Acquire), 0x1111_2222);
 
@@ -1545,6 +1549,8 @@ fn bop_writes_require_live_writable_pin_and_fail_closed_without_pinner() {
             value: 0x55AA_33CC,
         },
         pinner: Some(Arc::clone(&pinner_dyn)),
+        bop_gen: 0,
+        scheduler: None,
     }]);
     assert_eq!(target.load(Ordering::Acquire), 0x55AA_33CC);
     assert_eq!(pinner.calls.load(Ordering::Relaxed), 1);
@@ -1557,6 +1563,8 @@ fn bop_writes_require_live_writable_pin_and_fail_closed_without_pinner() {
             value: 0x9999_9999,
         },
         pinner: Some(pinner_dyn),
+        bop_gen: 0,
+        scheduler: None,
     }]);
     assert_eq!(target.load(Ordering::Acquire), 0x55AA_33CC);
 }
