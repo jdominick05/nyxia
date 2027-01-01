@@ -216,7 +216,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         rec.end_pass_if_active(&*obj.state.host);
-        if let Some(cmd) = rec.active_segment_id_pinned() {
+        if let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) {
             queue.emit_all(&*obj.state.host, &mut rec, cmd);
         }
         return;
@@ -242,7 +242,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(mut cmd) = rec.active_segment_id_pinned() else {
+    let Some(mut cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return;
     };
     let ops_before = rec.replay_op_len();

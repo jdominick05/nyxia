@@ -87,6 +87,17 @@ pub(super) unsafe extern "win64" fn dev_create_command_queue(
     q.state.set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));
     q.state
         .set_rt_timestamps(Some(Arc::clone(&dev.state.rt_timestamps)));
+    q.state
+        .set_guest_memory_access(
+            dev.state.virtual_allocation_query.clone(),
+            dev.state.memory_pinner.clone(),
+        );
+    // SAFETY: Unique freshly created `ComPtr` not yet exposed to any other thread.
+    unsafe {
+        (*q.as_ptr())
+            .state
+            .set_value_sync_scheduler(Arc::clone(&dev.state.value_sync_scheduler));
+    }
     note_queue_device(q.as_void_ptr(), this);
     return_device_child(this, q, riid, pp_command_queue)
 }
@@ -299,6 +310,9 @@ pub(super) unsafe extern "win64" fn dev_create_fence(
         flags,
         dev.state.event_signaler.clone(),
     );
+    fence
+        .state
+        .set_value_sync_scheduler(Arc::downgrade(&dev.state.value_sync_scheduler));
     return_device_child(this, fence, riid, pp_fence)
 }
 }

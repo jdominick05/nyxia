@@ -25,9 +25,10 @@ pub(super) use dual_plane::{
     transition_dual_backing_range,
 };
 pub(super) use resource_barrier::cmd_resource_barrier;
-pub(super) use xbox_enhanced::{
+pub(super) use xbox_enhanced::xbox_cmdlist_ext_slot_146;
+pub(crate) use xbox_enhanced::{
     xbox_cmdlist_ext_slot_71, xbox_cmdlist_ext_slot_72, xbox_cmdlist_ext_slot_73,
-    xbox_cmdlist_ext_slot_74, xbox_cmdlist_ext_slot_146,
+    xbox_cmdlist_ext_slot_74,
 };
 
 pub(super) fn decode_d3d12_subresource(
@@ -134,7 +135,7 @@ fn resolve_evicted_barrier_buffer_slow<'a>(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 rec.end_pass_if_active(&*obj.state.host);
-                let Some(cmd) = rec.active_segment_id_pinned() else {
+                let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
                     return BarrierBufferStep::CmdListClosed;
                 };
                 if let Some(Ok(handle)) = res.try_buffer_handle_fast() {
@@ -153,7 +154,7 @@ fn resolve_evicted_barrier_buffer_slow<'a>(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 rec.end_pass_if_active(&*obj.state.host);
-                let Some(cmd) = rec.active_segment_id_pinned() else {
+                let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
                     return BarrierBufferStep::CmdListClosed;
                 };
                 return BarrierBufferStep::Refused { rec, cmd };
@@ -166,7 +167,7 @@ fn resolve_evicted_barrier_buffer_slow<'a>(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return BarrierBufferStep::CmdListClosed;
     };
     BarrierBufferStep::Refused { rec, cmd }

@@ -206,7 +206,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
     let Some(cmd) = (if use_pass_clear {
         rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
     } else {
-        rec.active_segment_id_pinned()
+        rec.active_segment_id_pinned(&*obj.state.host)
     }) else {
         crate::trace::trace_cmdlist_rt_rejected(
             "ClearDepthStencilView",
@@ -610,7 +610,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_render_target_view(
         return;
     }
 
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         crate::trace::trace_cmdlist_rt_rejected(
             "ClearRenderTargetView",
             "no_segment",

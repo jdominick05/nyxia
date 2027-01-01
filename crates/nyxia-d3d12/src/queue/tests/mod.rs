@@ -1,4 +1,5 @@
 mod signal_order;
+mod value_sync_tests;
 
 use super::{
     QUEUE_DIAG_ERROR_TEXT_MAX_CHARS, QUEUE_SUBMIT_TRACE_CAP, QUEUE_SUBMIT_WARN_CAP,
@@ -1517,6 +1518,8 @@ fn bop_writes_require_live_writable_pin_and_fail_closed_without_pinner() {
             value: 0xDEAD_BEEF,
         },
         pinner: None,
+        bop_gen: 0,
+        scheduler: None,
     }]);
     assert_eq!(target.load(Ordering::Acquire), 0x1111_2222);
 
@@ -1527,6 +1530,8 @@ fn bop_writes_require_live_writable_pin_and_fail_closed_without_pinner() {
             value: 0xDEAD_BEEF,
         },
         pinner: Some(ro_pinner),
+        bop_gen: 0,
+        scheduler: None,
     }]);
     assert_eq!(target.load(Ordering::Acquire), 0x1111_2222);
 
@@ -1544,6 +1549,8 @@ fn bop_writes_require_live_writable_pin_and_fail_closed_without_pinner() {
             value: 0x55AA_33CC,
         },
         pinner: Some(Arc::clone(&pinner_dyn)),
+        bop_gen: 0,
+        scheduler: None,
     }]);
     assert_eq!(target.load(Ordering::Acquire), 0x55AA_33CC);
     assert_eq!(pinner.calls.load(Ordering::Relaxed), 1);
@@ -1556,6 +1563,8 @@ fn bop_writes_require_live_writable_pin_and_fail_closed_without_pinner() {
             value: 0x9999_9999,
         },
         pinner: Some(pinner_dyn),
+        bop_gen: 0,
+        scheduler: None,
     }]);
     assert_eq!(target.load(Ordering::Acquire), 0x55AA_33CC);
 }
@@ -8228,6 +8237,7 @@ fn completion_worker_reports_cpu_work_until_it_is_done() {
         query_resolves: Vec::new(),
         bop_writes: Vec::new(),
         has_shared_readbacks,
+        deferred_retire: None,
         after: Vec::new(),
     };
     worker.enqueue(item(1, true));

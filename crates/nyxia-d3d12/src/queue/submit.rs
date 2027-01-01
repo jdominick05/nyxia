@@ -534,6 +534,340 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             }
         }
     }
+    let queue_has_deferred = obj
+        .state
+        .value_sync_scheduler
+        .has_queued_for_queue(obj.state.queue_id);
+    let any_value_waits = slice.iter().any(|&ptr| {
+        // SAFETY: Valid `ID3D12GraphicsCommandList` pointers or null.
+        unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }
+            .is_some_and(|cl| cl.state.has_value_waits())
+    });
+    if queue_has_deferred || any_value_waits {
+        let mut validated_sync_lists: Vec<&ID3D12GraphicsCommandList> =
+            Vec::with_capacity(slice.len());
+        let mut materialized_lists: Vec<(
+            Vec<crate::cmdlist::MaterializedSyncSegment>,
+            Option<u64>,
+            Vec<crate::cmdlist::VaTableUpload>,
+            crate::cmdlist::ReplayEpochPinGuard,
+        )> = Vec::with_capacity(slice.len());
+        let mut boundary_guard;
+        let mut scan_replays;
+        'sync_mat: loop {
+            validated_sync_lists.clear();
+            materialized_lists.clear();
+            boundary_guard =
+                crate::frame_inspect::PendingBoundaryGuard::new(Arc::clone(&obj.state.host));
+            scan_replays = 0u64;
+            for (idx, &ptr) in slice.iter().enumerate() {
+                // SAFETY: Valid `ID3D12GraphicsCommandList` pointer.
+                let Some(cl) = (unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }) else {
+                    for (segs, _, _, _) in materialized_lists.drain(..) {
+                        for seg in segs {
+                            obj.state.host.destroy_command_list(seg.id);
+                        }
+                    }
+                    crate::trace::trace_queue_cmdlist_skipped(
+                        "null_or_invalid_cmdlist",
+                        idx as u32,
+                        num_command_lists,
+                    );
+                    return;
+                };
+                if cl.state.collect_closed_segments_for_submit().is_none() {
+                    for (segs, _, _, _) in materialized_lists.drain(..) {
+                        for seg in segs {
+                            obj.state.host.destroy_command_list(seg.id);
+                        }
+                    }
+                    crate::trace::trace_queue_cmdlist_skipped(
+                        "not_closed",
+                        idx as u32,
+                        num_command_lists,
+                    );
+                    return;
+                }
+                if submit_scan
+                    .as_ref()
+                    .is_some_and(|scan| scan.forces_replay(idx))
+                {
+                    scan_replays += 1;
+                }
+                match cl.state.materialize_sync_segments_for_submit() {
+                    Ok((segs, boundary_group, va_uploads, replay_epoch)) => {
+                        if let Some(group) = boundary_group {
+                            boundary_guard.push(group);
+                        }
+                        validated_sync_lists.push(cl);
+                        materialized_lists.push((segs, boundary_group, va_uploads, replay_epoch));
+                    }
+                    Err(error) => {
+                        for (segs, _, _, _) in materialized_lists.drain(..) {
+                            for seg in segs {
+                                obj.state.host.destroy_command_list(seg.id);
+                            }
+                        }
+                        if let Some(scan) = submit_scan.take()
+                            && let Some(sa) = submit_arena.as_deref()
+                        {
+                            scan.revert(sa);
+                            continue 'sync_mat;
+                        }
+                        report_queue_diag_failure(
+                            QueueDiagOperation::ExecuteCommandLists,
+                            QueueDiagStage::Replay,
+                            obj.state.desc,
+                            num_command_lists,
+                            0,
+                            None,
+                            Some(true),
+                            &error,
+                        );
+                        return;
+                    }
+                }
+            }
+            break;
+        }
+        if scan_replays > 0 {
+            crate::trace::record_diag_shadow_submit_scan(&crate::trace::ShadowSubmitScanCounts {
+                lists_replayed: scan_replays,
+                ..crate::trace::ShadowSubmitScanCounts::default()
+            });
+        }
+        if obj.state.device_origin == DeviceOrigin::Xbox {
+            let descriptor_cost = frame_cost::scope(Category::Descriptors);
+            frame_cost::add_descriptor_submission();
+            if validated_sync_lists
+                .iter()
+                .any(|cl| cl.state.uses_descriptor_heaps())
+            {
+                let covered = synced_heaps.take().unwrap_or_else(|| {
+                    obj.state
+                        .descriptors
+                        .sync_all_shader_visible_heaps(&*obj.state.host)
+                });
+                for cl in &validated_sync_lists {
+                    for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
+                        if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
+                            continue;
+                        }
+                        obj.state.descriptors.sync_heap_range(
+                            &*obj.state.host,
+                            &heap,
+                            start_slot,
+                            count,
+                            "table",
+                        );
+                    }
+                }
+            } else {
+                frame_cost::add_descriptor_heapless_submission();
+            }
+            drop(descriptor_cost);
+        }
+        let batch_shadow_arena = obj
+            .state
+            .upload_tracker
+            .shadow_arena()
+            .and_then(|w| w.upgrade())
+            .or_else(|| {
+                validated_sync_lists
+                    .iter()
+                    .find_map(|cl| cl.state.shadow_arena().cloned())
+            });
+        let mut referenced_shadow_heaps: Vec<Arc<crate::heap::HeapEntry>> = Vec::new();
+        if let Some(sa) = batch_shadow_arena.as_deref() {
+            let copied = {
+                let _cost = frame_cost::scope(Category::ShadowCopy);
+                sa.flush_pre_submit_copies(&*obj.state.host, |copy_cmd, timeout, must_wait| {
+                    if must_wait {
+                        submit_and_wait_queue_copy_cmd(obj, copy_cmd, timeout)?;
+                        return Ok(None);
+                    }
+                    let submitted = submit_queue_copy_cmd(obj, copy_cmd)?;
+                    obj.state.host.destroy_command_list(copy_cmd);
+                    Ok(Some(submitted))
+                })
+            };
+            if let Err(error) = copied {
+                if matches!(error, GpuError::DeviceLost) {
+                    mark_queue_device_lost(obj);
+                }
+                for (segs, _, _, _) in materialized_lists.drain(..) {
+                    for seg in segs {
+                        obj.state.host.destroy_command_list(seg.id);
+                    }
+                }
+                report_queue_diag_failure(
+                    QueueDiagOperation::ExecuteCommandLists,
+                    QueueDiagStage::ShadowPreSubmitFlush,
+                    obj.state.desc,
+                    num_command_lists,
+                    0,
+                    None,
+                    Some(true),
+                    &error,
+                );
+                return;
+            }
+            let sa_has_any = sa.has_any();
+            let mut collected: Vec<Arc<crate::heap::HeapEntry>> = Vec::new();
+            let mut any_patched = false;
+            for cl in &validated_sync_lists {
+                for h in cl.state.snapshot_referenced_cbv_srv_uav_heaps() {
+                    if h.has_shadow_patched_slots() {
+                        any_patched = true;
+                    }
+                    if !collected.iter().any(|e| Arc::ptr_eq(e, &h)) {
+                        collected.push(h);
+                    }
+                }
+            }
+            if !collected.is_empty() && (sa_has_any || any_patched) {
+                let outcome = crate::cmdlist::shadow_arena::reconcile_heaps_for_submit(
+                    &*obj.state.host,
+                    &collected,
+                    sa,
+                    |gap_cmd, timeout| submit_and_wait_queue_copy_cmd(obj, gap_cmd, timeout),
+                );
+                if outcome == crate::cmdlist::shadow_arena::SubmitHeapReconcileOutcome::DeviceLost {
+                    mark_queue_device_lost(obj);
+                    for (segs, _, _, _) in materialized_lists.drain(..) {
+                        for seg in segs {
+                            obj.state.host.destroy_command_list(seg.id);
+                        }
+                    }
+                    return;
+                }
+            }
+            referenced_shadow_heaps = collected;
+        }
+        let submission = crate::skip_ledger::next_submission();
+        if crate::skip_ledger::any_skip() {
+            let frame = obj.state.presented_frame_count();
+            for cl in &validated_sync_lists {
+                cl.state.stamp_skips(frame, submission);
+            }
+        }
+        let queue_ctx = obj.state.queue_submit_ctx();
+        let is_shadow_mode = submit_gate.is_some();
+        let shared_shadow_heaps = Arc::new(referenced_shadow_heaps);
+        let mut submit_sync_epoch = submit_sync_epoch;
+        let last_list_idx = validated_sync_lists.len().saturating_sub(1);
+        let mut deferred_all: Vec<super::value_sync::DeferredSegment> = Vec::new();
+        for (list_idx, (cl, (segs, boundary_group, va_uploads, replay_epoch))) in
+            validated_sync_lists
+                .iter()
+                .zip(materialized_lists.into_iter())
+                .enumerate()
+        {
+            cl.state.mark_submitted();
+            cl.state.discard_recorded_uploads_after_replay();
+            let query = cl.state.virtual_allocation_query();
+            let pinner = cl.state.memory_pinner();
+            let cl_shadow_arena = cl.state.shadow_arena().cloned();
+            let pending_rbs = cl.state.snapshot_pending_b4g4r4a4_readbacks();
+            let pending_uma_copies: Vec<QueuedGuestUmaCopy> = cl
+                .state
+                .snapshot_pending_uma_copies()
+                .into_iter()
+                .map(|copy| QueuedGuestUmaCopy {
+                    copy,
+                    query: query.clone(),
+                    pinner: pinner.clone(),
+                    shadow_arena: cl_shadow_arena.clone(),
+                })
+                .collect();
+            let pending_query_resolves: Vec<QueuedQueryResolve> = cl
+                .state
+                .snapshot_pending_query_resolves()
+                .into_iter()
+                .map(|resolve| QueuedQueryResolve {
+                    resolve,
+                    query: query.clone(),
+                    pinner: pinner.clone(),
+                    shadow_arena: cl_shadow_arena.clone(),
+                })
+                .collect();
+            let xbox_texture_transitions = cl.state.snapshot_xbox_texture_transitions();
+            let texture_state_transitions = cl.state.snapshot_texture_state_transitions();
+            let has_scratch = cl.state.has_scratch_buffers();
+            let submitted_reset_gen = cl.state.begin_deferred_submission();
+            let recording_epoch = cl.state.take_recording_epoch_guard();
+            let retained_handles = cl.state.snapshot_retained_handles();
+            // SAFETY: `cl` is a live validated `ID3D12GraphicsCommandList` COM object.
+            let cl_for_epoch_and_scratch = unsafe {
+                crate::com::ComPtr::from_raw_addref(
+                    (*cl as *const ID3D12GraphicsCommandList).cast_mut(),
+                )
+            }
+            .map(super::value_sync::SendComPtr);
+            let frame_inspect = if crate::frame_inspect::is_capturing() {
+                let (ops, skips, heaps) = cl.state.snapshot_for_frame_inspect();
+                let indirects = cl.state.snapshot_indirect_captures_for_frame_inspect();
+                Some(super::value_sync::DeferredFrameInspect {
+                    ops,
+                    skips,
+                    indirects,
+                    heaps,
+                    boundary_group,
+                })
+            } else {
+                None
+            };
+            let list_sync_epoch = if list_idx == last_list_idx {
+                submit_sync_epoch.take()
+            } else {
+                None
+            };
+            let seg_count = segs.len().max(1);
+            let shared = Arc::new(super::value_sync::SharedListSubmissionMeta {
+                host: Arc::clone(&obj.state.host),
+                va_uploads: std::sync::Mutex::new(va_uploads),
+                replay_epoch: std::sync::Mutex::new(Some(replay_epoch)),
+                recording_epoch: std::sync::Mutex::new(recording_epoch),
+                submit_sync_epoch: std::sync::Mutex::new(list_sync_epoch),
+                _retained_handles: retained_handles,
+                shadow_arena: batch_shadow_arena.clone(),
+                is_shadow_mode,
+                referenced_shadow_heaps: Arc::clone(&shared_shadow_heaps),
+                xbox_texture_transitions,
+                texture_state_transitions,
+                pending_rbs: std::sync::Mutex::new(pending_rbs),
+                pending_uma_copies: std::sync::Mutex::new(pending_uma_copies),
+                pending_query_resolves: std::sync::Mutex::new(pending_query_resolves),
+                cl_for_epoch_and_scratch,
+                has_scratch,
+                submitted_reset_gen,
+                last_submitted_ticket: std::sync::Mutex::new(None),
+                deferred_released: std::sync::atomic::AtomicBool::new(false),
+                frame_inspect: std::sync::Mutex::new(frame_inspect),
+                remaining_segments: std::sync::atomic::AtomicUsize::new(seg_count),
+            });
+            for seg in segs {
+                deferred_all.push(super::value_sync::DeferredSegment {
+                    queue_ctx: queue_ctx.clone(),
+                    cmd_id: Some(seg.id),
+                    value_waits: seg.value_waits,
+                    bop_writes: seg.bop_writes,
+                    pinner: pinner.clone(),
+                    va_query: query.clone(),
+                    scheduler_weak: Some(Arc::downgrade(&obj.state.value_sync_scheduler)),
+                    shared: Arc::clone(&shared),
+                });
+            }
+        }
+        // Ownership of any frame-inspector boundary groups transferred into `deferred_all`.
+        std::mem::forget(boundary_guard);
+        obj.state
+            .value_sync_scheduler
+            .enqueue_segments(obj.state.queue_id, deferred_all);
+        drop(submit_gate);
+        obj.state.value_sync_scheduler.drain_ready();
+        return;
+    }
     let mut ids = Vec::new();
     // How many dispatches each of `ids` recorded.
     let mut dispatches: Vec<u32> = Vec::new();
@@ -867,6 +1201,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     .map(move |write| QueuedBopWrite {
                         write,
                         pinner: pinner.clone(),
+                        bop_gen: 0,
+                        scheduler: None,
                     })
             })
             .collect();
@@ -1344,6 +1680,20 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             pending_rbs,
                         );
                     }
+                    let mut pending_bop_writes = pending_bop_writes;
+                    if !pending_bop_writes.is_empty() {
+                        let raw_bops: Vec<_> =
+                            pending_bop_writes.iter().map(|b| b.write).collect();
+                        let gens = obj
+                            .state
+                            .value_sync_scheduler
+                            .note_bop_writes_scheduled(&raw_bops);
+                        let sched_weak = Arc::downgrade(&obj.state.value_sync_scheduler);
+                        for (bop, bop_gen) in pending_bop_writes.iter_mut().zip(gens) {
+                            bop.bop_gen = bop_gen;
+                            bop.scheduler = Some(std::sync::Weak::clone(&sched_weak));
+                        }
+                    }
                     if (needs_worker || has_shared_readbacks)
                         && let Some(worker) = tl.worker.as_ref()
                     {
@@ -1353,6 +1703,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             query_resolves: pending_query_resolves,
                             bop_writes: pending_bop_writes,
                             has_shared_readbacks,
+                            deferred_retire: None,
                             after: obj.state.writes.waited(),
                         });
                         tl.last_worker_ticket = ticket;
@@ -1361,6 +1712,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     drop(tl_guard);
                     // The batch is on the host queue; the waits below are diagnostics.
                     drop(submit_gate);
+                    if obj.state.value_sync_scheduler.has_queued_work() {
+                        obj.state.value_sync_scheduler.drain_ready();
+                    }
                     reaper.reap_completed();
                     obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
@@ -1671,6 +2025,27 @@ pub(super) unsafe extern "win64" fn queue_signal(
         value,
         fence.state.is_mirror_exposed(),
     );
+    if obj
+        .state
+        .value_sync_scheduler
+        .has_queued_for_queue(obj.state.queue_id)
+    {
+        // Before enqueueing, ensure no reader sees `value` ahead of any earlier queued CPU writes.
+        fence.state.hold_until(value, obj.state.writes.ahead());
+        // SAFETY: `fence_ptr` was validated as a live `ID3D12Fence` COM object above.
+        if let Some(fence_com) =
+            unsafe { crate::com::ComPtr::from_raw_addref(fence_ptr.cast::<ID3D12Fence>()) }
+        {
+            obj.state.value_sync_scheduler.enqueue_signal(
+                obj.state.queue_submit_ctx(),
+                fence_com,
+                value,
+            );
+            obj.state.value_sync_scheduler.drain_ready();
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
     // Acquire a pooled copy command list to signal the timeline fence on the GPU queue,
     // ensuring all prior submissions have completed before the fence advances.
     let cmd = match obj.state.acquire_sync_cmdlist() {
@@ -1757,6 +2132,29 @@ pub(super) unsafe extern "win64" fn queue_wait(
     let Some(fence) = (unsafe { ID3D12Fence::from_raw(fence_ptr) }) else {
         return E_INVALIDARG;
     };
+    if obj
+        .state
+        .value_sync_scheduler
+        .has_queued_for_queue(obj.state.queue_id)
+        || obj
+            .state
+            .value_sync_scheduler
+            .has_deferred_signal_for(fence.state.id, value)
+    {
+        // SAFETY: `fence_ptr` was validated as a live `ID3D12Fence` COM object above.
+        if let Some(fence_com) =
+            unsafe { crate::com::ComPtr::from_raw_addref(fence_ptr.cast::<ID3D12Fence>()) }
+        {
+            obj.state.value_sync_scheduler.enqueue_wait(
+                obj.state.queue_submit_ctx(),
+                fence_com,
+                value,
+            );
+            obj.state.value_sync_scheduler.drain_ready();
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
     let cmd = match obj.state.acquire_sync_cmdlist() {
         Ok(cmd) => cmd,
         Err(error) => {

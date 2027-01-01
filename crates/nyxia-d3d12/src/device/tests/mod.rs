@@ -2526,6 +2526,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             rt_control: Arc::new(crate::rt_control::RtControlState::from_env()),
             rt_timestamps,
             bvh_telemetry,
+            value_sync_scheduler: Arc::new(crate::queue::ValueSyncScheduler::new()),
             com_this: AtomicUsize::new(0),
         }
     };

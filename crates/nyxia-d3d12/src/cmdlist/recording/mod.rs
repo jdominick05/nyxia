@@ -94,6 +94,12 @@ pub(super) struct Segment {
     pub(super) kind: CommandListKind,
     pub(super) ended: bool,
     pub(super) dispatch_count: u32,
+    /// `true` once any GPU-work replay op (not just state setup) has been recorded into this segment.
+    pub(super) has_recorded_work: bool,
+    /// Deferred value waits that must be satisfied before this segment submits on the host queue.
+    pub(super) value_waits: Vec<PendingValueWait>,
+    /// Deferred bottom-of-pipe guest-memory writes attached to this segment.
+    pub(super) bop_writes: Vec<PendingBottomOfPipeWrite>,
 }
 
 const SPARSE_NULL_WRITE_CHUNK: usize = 4096;
@@ -1087,6 +1093,18 @@ pub(crate) enum PendingBottomOfPipeWrite {
     /// Atomic 64-bit `Release` store (`Write64BitValueBottomOfPipeX`, slot 72).
     U64 { address: u64, value: u64 },
 }
+/// Deferred GPU-side memory value wait recorded on Xbox command-list slots 73 and 74.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingValueWait {
+    /// Guest virtual address to evaluate (4-byte aligned for 32-bit, 8-byte aligned for 64-bit).
+    pub(crate) address: u64,
+    /// Standard `D3D12_COMPARISON_FUNC` discriminant (`1..=8`).
+    pub(crate) compare_op: u32,
+    /// Expected comparison value (truncated to `u32` and zero-extended when `!is_64`).
+    pub(crate) value: u64,
+    /// `true` for `Wait64BitValueX` (slot 74), `false` for `Wait32BitValueX` (slot 73).
+    pub(crate) is_64: bool,
+}
 /// Deferred guest-UMA memory-to-memory copy recorded via Xbox slot 62 (`CopyMemoryToMemoryX`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingGuestUmaCopy {
@@ -1188,8 +1206,8 @@ pub(super) enum InlineUploadBacking {
 ///
 /// Retained across `ClearState`, `Close`, and `ExecuteCommandLists` (including resubmission) and
 /// retired only on `Reset` or `Drop` after GPU completion is confirmed.
-pub(super) struct InlineUploadBlock {
-    pub(super) buf_id: BufferId,
+pub(crate) struct InlineUploadBlock {
+    pub(crate) buf_id: BufferId,
     pub(super) usable_base: usize,
     pub(super) usable_size: u64,
     pub(super) cursor: u64,
@@ -1277,7 +1295,7 @@ impl InlineUploadBlock {
 
     /// Destroy the host buffer and release all CPU/import resources after GPU quiescence (or when
     /// the command list was never submitted).
-    pub(super) fn destroy_after_quiesce(self, host: &dyn HostGpu) {
+    pub(crate) fn destroy_after_quiesce(self, host: &dyn HostGpu) {
         match self.backing {
             InlineUploadBacking::Imported {
                 import_range,
@@ -1299,7 +1317,7 @@ impl InlineUploadBlock {
 
     /// Fail closed when GPU completion cannot be confirmed (e.g. device loss): skip destroying
     /// potentially in-flight host buffers and keep any imported/synced CPU backing pinned.
-    pub(super) fn leak_on_quiesce_failure(self) {
+    pub(crate) fn leak_on_quiesce_failure(self) {
         match self.backing {
             InlineUploadBacking::Imported {
                 import_range,
@@ -1331,6 +1349,12 @@ pub(super) struct Recording {
     /// `true` when at least one `CommandListKind::Compute` segment was split via
     /// [`Self::split_compute_segment`] since creation or the last `Reset`.
     pub(super) has_split_compute_segments: bool,
+    /// `true` once a `Write32/64BitValueBottomOfPipeX` was recorded on the active segment and no
+    /// subsequent GPU work or `Wait*ValueX` has split onto a fresh segment yet.
+    pub(super) seal_segment_before_next_work: bool,
+    /// `true` when any segment in this command list holds a `PendingValueWait` or
+    /// `PendingBottomOfPipeWrite` (fast-path bit for `ExecuteCommandLists`).
+    pub(super) has_value_sync: bool,
     /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`,
     /// `RECTLIST`/`QUADLIST` draw lowering, and `CopyTextureRegion`).
     ///
@@ -1345,6 +1369,20 @@ pub(super) struct Recording {
     /// Per-queue `(reaper, latest_ticket)` pairs for submissions that executed this recording
     /// while `scratch_buffers` or `inline_upload_blocks` was non-empty.
     pub(super) scratch_retire_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
+    /// Monotonic counter incremented on every `Reset` so deferred submissions finishing after a
+    /// `Reset` route their ticket into `deferred_reset_tickets` instead of the new recording's
+    /// `scratch_retire_tickets`.
+    pub(super) reset_gen: u64,
+    /// Number of deferred `ValueSyncScheduler` submissions still holding unsubmitted segments
+    /// from this command list. While non-zero, `Reset` detaches `scratch_buffers`,
+    /// `inline_upload_blocks`, and `scratch_retire_tickets` instead of destroying them.
+    pub(super) deferred_in_flight: usize,
+    /// Scratch buffers detached by `Reset` while deferred submissions were still queued.
+    pub(super) deferred_reset_scratch: Vec<BufferId>,
+    /// Inline upload blocks detached by `Reset` while deferred submissions were still queued.
+    pub(super) deferred_reset_inline: Vec<InlineUploadBlock>,
+    /// Queue timeline tickets covering `deferred_reset_scratch` and `deferred_reset_inline`.
+    pub(super) deferred_reset_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
     /// Deferred `B8G8R8A8_UNORM` -> `DXGI_FORMAT_B4G4R4A4_UNORM` texture-to-buffer repacks.
     ///
     /// Retained until `Reset` or `Drop` (matching `scratch_buffers`) so closed command-list

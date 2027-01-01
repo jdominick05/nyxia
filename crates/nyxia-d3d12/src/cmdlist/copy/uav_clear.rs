@@ -311,7 +311,7 @@ unsafe fn record_clear_uav(
                     fill_bytes[3],
                 ]);
                 rec.end_pass_if_active(&*obj.state.host);
-                let Some(cmd) = rec.active_segment_id_pinned() else {
+                let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
                     return;
                 };
                 if let (Some(sa), Some(entry)) = (active_shadow, dst_shadow.as_ref()) {
@@ -439,7 +439,7 @@ unsafe fn record_clear_uav(
             }
             rec.scratch_buffers.push(staging_id);
             rec.end_pass_if_active(&*obj.state.host);
-            let Some(cmd) = rec.active_segment_id_pinned() else {
+            let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
                 return;
             };
             if let (Some(sa), Some(entry)) = (active_shadow, dst_shadow.as_ref()) {
@@ -664,7 +664,7 @@ unsafe fn record_clear_uav(
             }
             if let (Some(dual), Some(aspect)) = (dual, dual_aspect) {
                 rec.end_pass_if_active(&*obj.state.host);
-                let Some(cmd) = rec.active_segment_id_pinned() else {
+                let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
                     return;
                 };
                 sync_dual_plane_depth_to_storage(
@@ -730,7 +730,7 @@ unsafe fn record_clear_uav(
                 };
                 if let Some(color) = clear_color {
                     rec.end_pass_if_active(&*obj.state.host);
-                    let Some(cmd) = rec.active_segment_id_pinned() else {
+                    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
                         return;
                     };
                     let barrier_to_dst = Barrier::texture(
@@ -787,7 +787,7 @@ unsafe fn record_clear_uav(
                 && let UavClearValue::Float(color) = value
             {
                 rec.end_pass_if_active(&*obj.state.host);
-                let Some(cmd) = rec.active_segment_id_pinned() else {
+                let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
                     return;
                 };
                 let barrier_to_rt = Barrier::texture(
@@ -932,7 +932,7 @@ unsafe fn record_clear_uav(
                 return;
             }
             rec.end_pass_if_active(&*obj.state.host);
-            let Some(cmd) = rec.active_segment_id_pinned() else {
+            let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
                 return;
             };
             let barrier_to_dst = Barrier::texture(

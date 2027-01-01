@@ -147,7 +147,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resolve_subresource(
     let dst_samples = dst_desc.sample_desc.count.max(1);
     if src_samples == 1 && dst_samples == 1 {
         rec.end_pass_if_active(&*obj.state.host);
-        let Some(cmd) = rec.active_segment_id_pinned() else {
+        let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
             return;
         };
         if let Some(dual) = src.state.inner.dual_depth_uav.as_ref() {

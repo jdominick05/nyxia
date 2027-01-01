@@ -125,7 +125,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let fresh = rec.recording_epoch.is_none();
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return;
     };
     let Some((mut rec, cmd, dst_h, src_h)) = resolve_two_buffers_for_recording(
@@ -259,7 +259,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let fresh = rec.recording_epoch.is_none();
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return;
     };
 
@@ -1084,7 +1084,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let fresh = rec.recording_epoch.is_none();
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return;
     };
     match (dst.state.inner.handle, src.state.inner.handle) {

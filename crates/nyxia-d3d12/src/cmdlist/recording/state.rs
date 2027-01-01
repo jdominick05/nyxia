@@ -295,13 +295,27 @@ impl Recording {
         }
     }
 
-    pub(in crate::cmdlist) fn active_segment_id_pinned(&mut self) -> Option<CommandListId> {
+    pub(in crate::cmdlist) fn active_segment_id_pinned(
+        &mut self,
+        host: &dyn HostGpu,
+    ) -> Option<CommandListId> {
         if self.closed {
             return None;
         }
-        let id = self.segments.last()?.id;
-        self.ensure_recording_epoch();
-        Some(id)
+        if !self.seal_segment_before_next_work
+            && let Some(last) = self.segments.last()
+            && !last.ended
+        {
+            let id = last.id;
+            self.ensure_recording_epoch();
+            return Some(id);
+        }
+        let kind = self
+            .segments
+            .last()
+            .map(|s| s.kind)
+            .unwrap_or_else(|| crate::cmdlist::default_kind_for_type(self.list_type));
+        self.ensure_segment_kind(host, kind)
     }
 
     pub(in crate::cmdlist) fn record_err_for(&mut self, op: &'static str, res: GpuResult<()>) {
@@ -322,7 +336,10 @@ impl Recording {
     }
 
     pub(in crate::cmdlist) fn push_replay_op(&mut self, op: ReplayOpRef<'_>) {
-        if !self.segments.is_empty() {
+        if let Some(seg) = self.segments.last_mut() {
+            if op.is_gpu_work() {
+                seg.has_recorded_work = true;
+            }
             self.replay_log.push(op);
         }
     }
@@ -331,7 +348,8 @@ impl Recording {
         &mut self,
         tag: crate::rt_control::RtTimestampDispatchTag,
     ) {
-        if !self.segments.is_empty() {
+        if let Some(seg) = self.segments.last_mut() {
+            seg.has_recorded_work = true;
             self.replay_log.push_rt_timestamp(tag);
         }
     }
@@ -999,12 +1017,15 @@ impl Recording {
             return None;
         }
         self.ensure_recording_epoch();
-        if let Some(seg) = self.segments.last() {
-            if seg.kind == wanted && !seg.ended {
-                return Some(seg.id);
-            }
+        if !self.seal_segment_before_next_work
+            && let Some(seg) = self.segments.last()
+            && seg.kind == wanted
+            && !seg.ended
+        {
+            return Some(seg.id);
         }
-        // End current pass and current segment if switching kind on a DIRECT list.
+        self.seal_segment_before_next_work = false;
+        // End current pass and current segment if switching kind or splitting after BOP/wait.
         if self.in_pass {
             if let Some(seg) = self.segments.last() {
                 let r = host.end_render_pass(seg.id);
@@ -1039,6 +1060,9 @@ impl Recording {
                     kind: wanted,
                     ended: false,
                     dispatch_count: 0,
+                    has_recorded_work: false,
+                    value_waits: Vec::new(),
+                    bop_writes: Vec::new(),
                 });
                 self.replay_log.begin_segment(wanted);
                 // Replay retained state onto the newly created segment.
@@ -1153,6 +1177,80 @@ impl Recording {
         let next_id = self.ensure_segment_kind(host, CommandListKind::Compute)?;
         self.has_split_compute_segments = true;
         Some(next_id)
+    }
+
+    /// Ensure an active segment exists for attaching a `PendingValueWait`, splitting onto a fresh
+    /// segment of the command list's kind if the active segment already recorded GPU work,
+    /// already has BOP writes, or was sealed by a prior BOP write.
+    ///
+    /// Consecutive waits with no intervening commands naturally coalesce onto the same segment.
+    pub(in crate::cmdlist) fn ensure_segment_index_for_value_wait(
+        &mut self,
+        host: &dyn HostGpu,
+    ) -> Option<usize> {
+        if self.closed {
+            return None;
+        }
+        self.end_pass_if_active(host);
+        let needs_split = match self.segments.last() {
+            None => true,
+            Some(seg) => {
+                seg.ended
+                    || self.seal_segment_before_next_work
+                    || seg.has_recorded_work
+                    || seg.dispatch_count > 0
+                    || !seg.bop_writes.is_empty()
+            }
+        };
+        if needs_split {
+            let kind = self
+                .segments
+                .last()
+                .map(|s| s.kind)
+                .unwrap_or_else(|| crate::cmdlist::default_kind_for_type(self.list_type));
+            if let Some(seg) = self.segments.last()
+                && !seg.ended
+            {
+                let seg_id = seg.id;
+                let seg_kind = seg.kind;
+                if seg_kind != CommandListKind::Copy {
+                    let r = self.restore_shadow_indirect_chunks_to_uav(host, seg_id);
+                    self.record_err_for("ShadowRestoreIndirectChunks", r);
+                }
+                if let Some(seg) = self.segments.last_mut() {
+                    seg.ended = true;
+                }
+                let r = host.end_command_list(seg_id);
+                self.record_err_for("EndCommandList", r);
+            }
+            self.seal_segment_before_next_work = false;
+            self.ensure_segment_kind(host, kind)?;
+        }
+        self.segments.len().checked_sub(1)
+    }
+
+    /// Ensure an active segment exists for attaching a `PendingBottomOfPipeWrite`, coalescing
+    /// consecutive BOP writes onto the same segment and marking `seal_segment_before_next_work`
+    /// so any subsequent GPU command or wait starts a fresh segment.
+    pub(in crate::cmdlist) fn ensure_segment_index_for_bop_write(
+        &mut self,
+        host: &dyn HostGpu,
+    ) -> Option<usize> {
+        if self.closed {
+            return None;
+        }
+        if let Some(last) = self.segments.last()
+            && !last.ended
+        {
+            return self.segments.len().checked_sub(1);
+        }
+        let kind = self
+            .segments
+            .last()
+            .map(|s| s.kind)
+            .unwrap_or_else(|| crate::cmdlist::default_kind_for_type(self.list_type));
+        self.ensure_segment_kind(host, kind)?;
+        self.segments.len().checked_sub(1)
     }
 
     /// Return the active open `Compute` segment for a dispatch, splitting onto a fresh `Compute`
@@ -1368,6 +1466,9 @@ impl Recording {
                     self.record_err_for("BeginRenderPass", Err(e));
                     return None;
                 }
+                if let Some(seg) = self.segments.last_mut() {
+                    seg.has_recorded_work = true;
+                }
                 self.push_replay_op(ReplayOpRef::BeginRenderPass {
                     colors: &[],
                     depth: None,
@@ -1397,7 +1498,8 @@ impl Recording {
                     self.record_err_for("BeginRenderPass", Err(e));
                     return None;
                 }
-                if !self.segments.is_empty() {
+                if let Some(seg) = self.segments.last_mut() {
+                    seg.has_recorded_work = true;
                     self.replay_log.push(ReplayOpRef::BeginRenderPass {
                         colors: &self.pass_colors_scratch,
                         depth,
