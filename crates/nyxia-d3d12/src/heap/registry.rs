@@ -603,7 +603,9 @@ pub struct DescriptorRegistry {
     /// Texture views evicted/retired and awaiting reap-time host destruction (`#1089`).
     /// Prevents post-eviction `CopyDescriptors`, `sync_heap_range`, token interning, and late
     /// descriptor writes from resurrecting retired views before `destroy_texture_view` completes.
-    pub(super) retired_texture_views: RwLock<HashSet<TextureViewId>>,
+    pub(super) retired_texture_views: RwLock<HashSet<TextureViewId, FxBuildHasher>>,
+    /// Lock-free fast-path flag mirroring `!retired_texture_views.is_empty()`.
+    has_retired_texture_views: AtomicBool,
     /// Dead host buffer device-address ranges awaiting address reuse after drop/eviction.
     pub(super) dead_buffer_ranges: RwLock<DeadBufferRanges>,
     /// Lock-free fast-path flag mirroring `!dead_buffer_ranges.is_empty()`.
@@ -904,7 +906,8 @@ impl DescriptorRegistry {
             scrub_gate: RwLock::new(()),
             heaps: RwLock::new(HeapTable::new()),
             all_cbv_srv_uav_heaps: Mutex::new(Vec::new()),
-            retired_texture_views: RwLock::new(HashSet::new()),
+            retired_texture_views: RwLock::new(HashSet::with_hasher(FxBuildHasher)),
+            has_retired_texture_views: AtomicBool::new(false),
             dead_buffer_ranges: RwLock::new(DeadBufferRanges::default()),
             has_dead_buffer_ranges: AtomicBool::new(false),
             has_any_buffer_descriptors: AtomicBool::new(false),
@@ -1002,9 +1005,18 @@ impl DescriptorRegistry {
         Some(words)
     }
 
+    /// Lock-free check whether any texture view is currently retired pending destruction.
+    #[inline]
+    pub(crate) fn has_retired_texture_views(&self) -> bool {
+        self.has_retired_texture_views.load(Ordering::Acquire)
+    }
+
     /// Return `true` if `view` has been retired pending deferred destruction (`#1089`).
     #[inline]
     pub(crate) fn is_texture_view_retired(&self, view: TextureViewId) -> bool {
+        if !self.has_retired_texture_views.load(Ordering::Acquire) {
+            return false;
+        }
         self.retired_texture_views
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -1067,7 +1079,7 @@ impl DescriptorRegistry {
         views: impl IntoIterator<Item = TextureViewId>,
     ) {
         let mut iter = views.into_iter().peekable();
-        if iter.peek().is_none() {
+        if iter.peek().is_none() || !self.has_retired_texture_views.load(Ordering::Acquire) {
             return;
         }
         let mut retired = self
@@ -1076,6 +1088,10 @@ impl DescriptorRegistry {
             .unwrap_or_else(|p| p.into_inner());
         for view in iter {
             retired.remove(&view);
+        }
+        if retired.is_empty() {
+            self.has_retired_texture_views
+                .store(false, Ordering::Release);
         }
     }
 
@@ -1087,9 +1103,14 @@ impl DescriptorRegistry {
     /// callers write `null_desc` without calling `host.copy_descriptors` or re-interning a token.
     pub(crate) fn filter_retired_slots(&self, snapshot: &[CpuDescriptorSlot]) -> Option<Vec<bool>> {
         let retired = self
-            .retired_texture_views
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+            .has_retired_texture_views
+            .load(Ordering::Acquire)
+            .then(|| {
+                self.retired_texture_views
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+            });
+        let retired_empty = retired.as_ref().is_none_or(|r| r.is_empty());
         let has_dead_bufs = self.has_dead_buffer_ranges.load(Ordering::Acquire);
         let dead_bufs = has_dead_bufs.then(|| {
             self.dead_buffer_ranges
@@ -1097,13 +1118,16 @@ impl DescriptorRegistry {
                 .unwrap_or_else(|p| p.into_inner())
         });
         let dead_empty = dead_bufs.as_ref().is_none_or(|d| d.is_empty());
-        if retired.is_empty() && dead_empty {
+        if retired_empty && dead_empty {
             return None;
         }
         let mut mask: Option<Vec<bool>> = None;
         for (i, &slot) in snapshot.iter().enumerate() {
-            let is_retired_tex = !retired.is_empty()
-                && slot_texture_view_id(slot).is_some_and(|view| retired.contains(&view));
+            let is_retired_tex = !retired_empty
+                && retired
+                    .as_ref()
+                    .zip(slot_texture_view_id(slot))
+                    .is_some_and(|(r, view)| r.contains(&view));
             let is_dead_buf = !dead_empty
                 && dead_bufs
                     .as_ref()
@@ -1188,13 +1212,15 @@ impl DescriptorRegistry {
         let key =
             DescriptorTokenKey::from_parts(heap_type, desc, uav_subresource, buffer_view_meta)?;
         // Preserve strict lock order: `retired_texture_views` -> `tokens`.
-        let retired_guard = descriptor_texture_view_id(desc).map(|view| {
-            let guard = self
-                .retired_texture_views
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            (view, guard)
-        });
+        let retired_guard = descriptor_texture_view_id(desc)
+            .filter(|_| self.has_retired_texture_views.load(Ordering::Acquire))
+            .map(|view| {
+                let guard = self
+                    .retired_texture_views
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                (view, guard)
+            });
         if let Some((view, ref retired)) = retired_guard
             && retired.contains(&view)
         {
@@ -1476,10 +1502,15 @@ impl DescriptorRegistry {
         if dead.is_empty() {
             return unbound;
         }
-        self.retired_texture_views
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .extend(dead.iter().copied());
+        {
+            let mut retired = self
+                .retired_texture_views
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            retired.extend(dead.iter().copied());
+            self.has_retired_texture_views
+                .store(true, Ordering::Release);
+        }
         let mut table = self.lock_tokens_write();
         let ids: Vec<u32> = dead
             .iter()
@@ -1736,9 +1767,13 @@ impl DescriptorRegistry {
                 // Preserve strict lock order: `retired_texture_views` -> `dead_buffer_ranges` ->
                 // `tokens`.
                 let retired = self
-                    .retired_texture_views
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner());
+                    .has_retired_texture_views
+                    .load(Ordering::Acquire)
+                    .then(|| {
+                        self.retired_texture_views
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                    });
                 let dead_bufs = self
                     .has_dead_buffer_ranges
                     .load(Ordering::Acquire)
@@ -1748,15 +1783,17 @@ impl DescriptorRegistry {
                             .unwrap_or_else(|p| p.into_inner())
                     });
                 let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(changed.len());
                 for c in changed {
                     let found = match c.view {
                         Some(words) => self.view_record(words, entry.desc.ty),
                         None => table.resolve(c.token_id, c.generation, entry.desc.ty),
                     };
                     if let Some(rec) = found {
-                        let is_retired_tex = descriptor_texture_view_id(rec.desc)
-                            .is_some_and(|v| retired.contains(&v));
+                        let is_retired_tex = retired
+                            .as_ref()
+                            .zip(descriptor_texture_view_id(rec.desc))
+                            .is_some_and(|(r, v)| r.contains(&v));
                         let is_dead_buf = dead_bufs
                             .as_ref()
                             .zip(descriptor_buffer_bda(rec.desc))
@@ -2060,7 +2097,7 @@ impl DescriptorRegistry {
         }
         let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
         let snapshot = self.snapshot_cbv_srv_uav_heaps();
-        {
+        if self.has_retired_texture_views.load(Ordering::Acquire) {
             let retired = self
                 .retired_texture_views
                 .read()
@@ -2201,6 +2238,8 @@ impl DescriptorRegistry {
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             retired.insert(old_view);
+            self.has_retired_texture_views
+                .store(true, Ordering::Release);
         }
         RebindOutcome::ReboundAndRetired(rebound_total)
     }
@@ -2229,6 +2268,8 @@ impl DescriptorRegistry {
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             retired.extend(dead_views.iter().copied());
+            self.has_retired_texture_views
+                .store(true, Ordering::Release);
         }
         let invalidated = {
             let mut table = self.lock_tokens_write();
@@ -2448,9 +2489,9 @@ impl DescriptorRegistry {
                     continue;
                 }
                 for &(base, end) in &valid {
-                    for (_, slot_set) in index.range(base..end) {
+                    index.for_each_in_range(base, end, |_, slot_set| {
                         matching.extend(slot_set);
-                    }
+                    });
                 }
             }
             if matching.is_empty() {
@@ -2480,8 +2521,8 @@ impl DescriptorRegistry {
     /// `(base, size)` interval in `ranges` with the null descriptor strictly before the caller
     /// destroys the underlying host buffer.
     ///
-    /// Uses each heap's sparse `buffer_bda_slots` reverse index (`BTreeMap::range`) for
-    /// O(log N + K) work without scanning full heaps. Owned CPU backing cells are zeroed under
+    /// Uses each heap's sparse region-bucketed `buffer_bda_slots` reverse index for
+    /// O(log B + K) work without scanning full heaps. Owned CPU backing cells are zeroed under
     /// `slots`; guest-owned `Placed` RAM is never mutated, while `last_synced` is cleared so a
     /// subsequent sync sees `already_clear` (for dead tokens) or picks up new live descriptors
     /// written to that slot.
@@ -2526,16 +2567,8 @@ impl DescriptorRegistry {
                 if index.is_empty() {
                     continue;
                 }
-                let mut keys: Vec<u64> = Vec::new();
                 for &(base, end) in &valid {
-                    keys.extend(index.range(base..end).map(|(&k, _)| k));
-                }
-                keys.sort_unstable();
-                keys.dedup();
-                for key in keys {
-                    if let Some(slot_set) = index.remove(&key) {
-                        matching.extend(slot_set);
-                    }
+                    index.remove_range(base, end, &mut matching);
                 }
             }
             if matching.is_empty() {

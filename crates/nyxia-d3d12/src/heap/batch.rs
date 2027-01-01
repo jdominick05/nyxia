@@ -129,7 +129,7 @@ impl DescriptorRegistry {
         }
 
         // Preserve strict lock order: `retired_texture_views` -> `tokens`.
-        let retired_guard = has_texture_view.then(|| {
+        let retired_guard = (has_texture_view && self.has_retired_texture_views()).then(|| {
             self.retired_texture_views
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
