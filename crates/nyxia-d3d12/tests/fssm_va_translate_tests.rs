@@ -2938,3 +2938,219 @@ fn fssm_va_rewrite_fva_telemetry_zero_overhead_and_tamper_matrix() {
         );
     }
 }
+
+#[test]
+fn table_rooted_rtas_40bit_mask_clones_shared_helper_and_preserves_vsharp_caller() {
+    const OP_BITWISE_OR: u32 = 197;
+    const OP_BITWISE_AND: u32 = 199;
+    const OP_CONVERT_U_TO_PTR: u32 = 120;
+
+    let params = vec![RootParamMeta::Table {
+        shader_register: 0,
+        register_space: 0,
+        ranges: vec![TableRange {
+            kind: DescriptorKind::ShaderResourceView,
+            count: 2,
+        }],
+    }];
+
+    // Build a synthetic compute shader with:
+    // - PushConstant `struct { uvec2 table }` (TableRooted)
+    // - Shared helper `guarded_load(u64 addr) -> u32`
+    // - `main` loading a 1-hop `uvec4` descriptor from `table` (BufferRooted) and calling
+    //   `guarded_load` TWICE:
+    //     1) Regular V# load: `hi & 0xFFFF`, `lo & 0xFFFF_FFFC` -> stays rooted (original helper)
+    //     2) 40-bit RTAS-masked load: `hi & 0xFF`, `(lo & 0xFFFF_FF00) | 0x30` -> unrooted (F_va clone)
+    let mut w = vec![SPIRV_MAGIC, 0x0001_0600, 0, 200, 0];
+    let ty_void = 1u32;
+    let ty_u32 = 2u32;
+    let ty_u64 = 3u32;
+    let ty_v2u32 = 4u32;
+    let ty_v4u32 = 5u32;
+    let ty_pc_struct = 6u32;
+    let ptr_pc_struct = 7u32;
+    let ptr_pc_v2u32 = 8u32;
+    let ptr_psb_v4u32 = 9u32;
+    let ptr_psb_u32 = 10u32;
+    let ty_fn_void = 11u32;
+    let ty_fn_load = 12u32;
+    let c0_u32 = 13u32;
+    let c32_u32 = 14u32;
+    let c_hi_vsharp = 15u32;
+    let c_lo_vsharp = 16u32;
+    let c_hi_rtas = 17u32;
+    let c_lo_rtas = 18u32;
+    let c_rtas_off = 19u32;
+    let var_pc = 20u32;
+    let fn_main = 21u32;
+    let fn_guarded_load = 22u32;
+
+    emit_inst(&mut w, OP_CAPABILITY, &[1]); // Shader
+    emit_inst(&mut w, OP_CAPABILITY, &[11]); // Int64
+    emit_inst(&mut w, OP_CAPABILITY, &[5347]); // PhysicalStorageBufferAddresses
+    emit_inst(
+        &mut w,
+        OP_EXTENSION,
+        &emit_str_words("SPV_KHR_physical_storage_buffer"),
+    );
+    emit_inst(&mut w, OP_MEMORY_MODEL, &[5348, 1]);
+    emit_inst(
+        &mut w,
+        OP_ENTRY_POINT,
+        &[5, fn_main, u32::from_le_bytes(*b"main"), 0, var_pc],
+    );
+    emit_inst(&mut w, OP_EXECUTION_MODE, &[fn_main, 17, 1, 1, 1]);
+    emit_inst(&mut w, OP_DECORATE, &[ty_pc_struct, 2]); // Block
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 0, 35, 0]); // Offset 0
+
+    emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+    emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_pc_struct, ty_v2u32]);
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ptr_pc_struct, SC_PUSH_CONSTANT, ty_pc_struct],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ptr_pc_v2u32, SC_PUSH_CONSTANT, ty_v2u32],
+    );
+    emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_v4u32, SC_PSB, ty_v4u32]);
+    emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_u32, SC_PSB, ty_u32]);
+    emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_void, ty_void]);
+    emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_load, ty_u32, ty_u64]);
+
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c0_u32, 0]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c32_u32, 32]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_hi_vsharp, 0x0000_FFFF]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_lo_vsharp, 0xFFFF_FFFC]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_hi_rtas, 0x0000_00FF]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_lo_rtas, 0xFFFF_FF00]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_rtas_off, 0x30]);
+    emit_inst(
+        &mut w,
+        OP_VARIABLE,
+        &[ptr_pc_struct, var_pc, SC_PUSH_CONSTANT],
+    );
+
+    // Helper `guarded_load(u64 addr) -> u32`.
+    emit_inst(
+        &mut w,
+        OP_FUNCTION,
+        &[
+            ty_u32,
+            fn_guarded_load,
+            FUNC_CONTROL_DONT_INLINE,
+            ty_fn_load,
+        ],
+    );
+    emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, 30]);
+    emit_inst(&mut w, OP_LABEL, &[31]);
+    emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, 32, 30]);
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 33, 32, 2, 4]);
+    emit_inst(&mut w, OP_RETURN_VALUE, &[33]);
+    emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+    // `main`:
+    emit_inst(&mut w, OP_FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
+    emit_inst(&mut w, OP_LABEL, &[40]);
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ptr_pc_v2u32, 41, var_pc, c0_u32]);
+    emit_inst(&mut w, OP_LOAD, &[ty_v2u32, 42, 41]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 43, 42, 0]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 44, 42, 1]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 45, 43]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 46, 44]);
+    emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 47, 46, c32_u32]);
+    emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 48, 47, 45]);
+    emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_v4u32, 49, 48]);
+    // 1-hop load of BufferRooted uvec4 descriptor.
+    emit_inst(&mut w, OP_LOAD, &[ty_v4u32, 50, 49, 2, 16]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 51, 50, 0]); // lo
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 52, 50, 1]); // hi
+
+    // Call 1: Regular V# mask (stays BufferRooted -> original `fn_guarded_load`).
+    emit_inst(&mut w, OP_BITWISE_AND, &[ty_u32, 60, 51, c_lo_vsharp]);
+    emit_inst(&mut w, OP_BITWISE_AND, &[ty_u32, 61, 52, c_hi_vsharp]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 62, 60]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 63, 61]);
+    emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 64, 63, c32_u32]);
+    emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 65, 64, 62]);
+    emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_u32, 66, fn_guarded_load, 65]);
+
+    // Call 2: 40-bit RTAS mask (narrowing `hi & 0xFF` -> unrooted -> cloned `F_va` helper).
+    emit_inst(&mut w, OP_BITWISE_AND, &[ty_u32, 70, 51, c_lo_rtas]);
+    emit_inst(&mut w, OP_BITWISE_OR, &[ty_u32, 71, 70, c_rtas_off]);
+    emit_inst(&mut w, OP_BITWISE_AND, &[ty_u32, 72, 52, c_hi_rtas]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 73, 71]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 74, 72]);
+    emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 75, 74, c32_u32]);
+    emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 76, 75, 73]);
+    emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_u32, 77, fn_guarded_load, 76]);
+
+    // Write back sum to V# address so neither call is dead.
+    emit_inst(&mut w, OP_I_ADD, &[ty_u32, 80, 66, 77]);
+    emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, 81, 65]);
+    emit_inst(&mut w, OP_STORE, &[81, 80, 2, 4]);
+    emit_inst(&mut w, OP_RETURN, &[]);
+    emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+    validate_spirv_if_available("table_rooted_rtas_40bit_pre", &w);
+    let pre_meta = parse_compute_spirv_meta_with_roots(&w, Some(&params));
+    assert!(
+        pre_meta.uses_unrooted_bda,
+        "pre-rewrite 40-bit RTAS masked load must be unrooted: {pre_meta:?}"
+    );
+
+    let FssmVaRewriteOutcome::Rewritten { words, stats } =
+        rewrite_fssm_compute_va_table(&w, &params)
+    else {
+        panic!("expected table-rooted 40-bit RTAS shader to rewrite cleanly");
+    };
+    validate_spirv_if_available("table_rooted_rtas_40bit_post", &words);
+    assert!(
+        stats.cloned_helpers >= 1,
+        "expected shared guarded_load helper to be cloned, got {stats:?}"
+    );
+
+    // Inspect both calls inside `main`: the V# call (res 66) must keep calling the original
+    // rooted `fn_guarded_load`, while the 40-bit RTAS call (res 77) must call the cloned helper.
+    let (main_start, main_end) =
+        find_func_span(&words, |_, fn_id, _, _| fn_id == fn_main).expect("find main");
+    let mut vsharp_callee = None;
+    let mut rtas_callee = None;
+    let mut cur = main_start;
+    while cur < main_end {
+        let wc = (words[cur] >> 16) as usize;
+        let op = words[cur] & 0xFFFF;
+        if op == OP_FUNCTION_CALL {
+            let res_id = words[cur + 2];
+            let callee = words[cur + 3];
+            if res_id == 66 {
+                vsharp_callee = Some(callee);
+            } else if res_id == 77 {
+                rtas_callee = Some(callee);
+            }
+        }
+        cur += wc;
+    }
+    assert_eq!(
+        vsharp_callee,
+        Some(fn_guarded_load),
+        "V# call must stay on the original rooted helper"
+    );
+    let rtas_callee = rtas_callee.expect("40-bit RTAS call in main");
+    assert_ne!(
+        rtas_callee, fn_guarded_load,
+        "40-bit RTAS call must be redirected to cloned VA-translated helper"
+    );
+
+    let post_meta = parse_compute_spirv_meta_with_roots(&words, Some(&params));
+    assert!(!post_meta.uses_unrooted_bda, "{post_meta:?}");
+    assert!(!post_meta.uses_unguarded_psb_bitcast, "{post_meta:?}");
+    assert!(post_meta.uses_va_translated_bda, "{post_meta:?}");
+    assert_eq!(post_meta.va_table_root_param, Some(1), "{post_meta:?}");
+}
