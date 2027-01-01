@@ -198,6 +198,7 @@ fn the_waiting_levels_are_asked_only_whether_more_is_there() {
     );
     let prepared = placed.backing.prepare_pending_upload(&host, false, None);
     assert!(prepared.unwrap().is_none());
+    placed.dev.state.upload_tracker.advance_test_frame();
     assert!(placed.submit() > 0, "a turn finds the change");
     assert_eq!(placed.submit(), 0);
 }
@@ -219,6 +220,7 @@ fn a_tail_sent_again_counts_although_its_first_level_was_never_sent() {
     assert_eq!(placed.waiting(), vec![3]);
     let again = crate::resource::snapshot_arriving_levels().sent_again;
     guest.bytes[..64 << 10].fill(7);
+    placed.dev.state.upload_tracker.advance_test_frame();
     assert!(placed.submit() > 0);
     assert!(crate::resource::snapshot_arriving_levels().sent_again > again);
 }
@@ -235,6 +237,7 @@ fn bytes_written_without_notice_into_a_level_already_sent_follow() {
     assert_eq!(placed.submit(), 0);
 
     guest.bytes[half_of_level_1()].fill(7);
+    placed.dev.state.upload_tracker.advance_test_frame();
     assert!(placed.submit() > 0);
     assert!(placed.holds(1, &guest));
     assert_eq!(placed.submit(), 0);
@@ -253,6 +256,7 @@ fn a_level_given_back_keeps_its_content_until_it_is_committed_again() {
 
     guest.bytes[half_of_level_1()].fill(7);
     guest.committed.store(layout().total_size, Ordering::SeqCst);
+    placed.dev.state.upload_tracker.advance_test_frame();
     assert!(placed.submit() > 0);
     assert!(placed.holds(1, &guest));
 }
@@ -266,6 +270,7 @@ fn a_level_partly_given_back_is_left_alone_while_another_is_sent() {
     let level_1 = layout().subresources[1].offset;
     guest.committed.store(level_1 + 1000, Ordering::SeqCst);
     guest.bytes[layout().subresources[2].offset] = 9;
+    placed.dev.state.upload_tracker.advance_test_frame();
     assert!(placed.submit() > 0);
     assert!(placed.holds(2, &guest));
 
@@ -291,6 +296,7 @@ fn a_send_brings_a_texture_to_the_front_again() {
     assert_eq!(tracker.turn_queues(), (1, 0), "the send moved it up");
 
     guest.bytes[half_of_level_1()].fill(7);
+    tracker.advance_test_frame();
     assert!(placed.submit() > 0);
     assert!(placed.holds(1, &guest));
 }
@@ -338,6 +344,7 @@ fn an_inline_texture_follows_both_ways() {
     assert!(backing.host_holds_level(1, &guest.bytes));
 
     guest.bytes[half_of_level_1()].fill(7);
+    dev.state.upload_tracker.advance_test_frame();
     submit();
     assert!(backing.host_holds_level(1, &guest.bytes));
 }

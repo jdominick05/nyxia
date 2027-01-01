@@ -534,3 +534,37 @@ fn a_due_pass_runs_on_its_own_thread_and_not_while_a_view_is_being_created() {
     let pass = cache.evict_idle(&f.host, tracker).expect("due");
     pass.join().expect("pass thread");
 }
+
+#[test]
+fn routine_reap_respects_time_budget_and_cap_while_unbounded_drains_all() {
+    let f = fixture();
+    let cache = &f.dev.state.xbox_inline_textures;
+    let timeline = &f.dev.state.device_timeline;
+    let start = Instant::now();
+    for i in 0..4 {
+        f.bind(i, i as u32);
+        f.overwrite(i as u32);
+    }
+    assert_eq!(f.pass(start), Some(0));
+    // Pin an open recording epoch during `f.pass` so its internal drain leaves all 4 textures armed
+    // until our budgeted reap calls run.
+    let epoch = timeline.pin_recording_epoch();
+    assert_eq!(f.pass(after(start, 61)), Some(4));
+    assert_eq!(f.raw.destroyed_textures().len(), 0);
+    timeline.release_recording_epoch(epoch);
+
+    // Expired deadline still guarantees forward progress on 1 texture and requeues the rest.
+    let expired = Instant::now() - Duration::from_millis(1);
+    assert_eq!(cache.reap_with_deadline_for_test(&*f.host, 32, expired), 1);
+    assert_eq!(f.raw.destroyed_textures().len(), 1);
+    assert_eq!(cache.reap_with_deadline_for_test(&*f.host, 32, expired), 1);
+    assert_eq!(f.raw.destroyed_textures().len(), 2);
+
+    // Unbounded pressure/shutdown drain destroys all remaining entries at once.
+    assert_eq!(cache.reap_up_to(&*f.host, usize::MAX), 2);
+    assert_eq!(f.raw.destroyed_textures().len(), 4);
+    assert_eq!(
+        crate::device::resources::InlineTextureCache::max_routine_reaped_per_call(),
+        32
+    );
+}

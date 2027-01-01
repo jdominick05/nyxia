@@ -313,7 +313,8 @@ impl TextureUploadBatch {
                 undefined_per_entry.push(undef);
             }
 
-            let cmd = match host.create_command_list(CommandListKind::Graphics) {
+            let cmd_kind = CommandListKind::Graphics;
+            let cmd = match reaper.acquire_command_list(host.as_ref(), cmd_kind) {
                 Ok(c) => c,
                 Err(e) => {
                     drop(guarded_entries);
@@ -346,9 +347,10 @@ impl TextureUploadBatch {
                 .and_then(|()| host.end_command_list(cmd));
 
             let attempt_err = match rec_res {
-                Ok(()) => match reaper.submit_staging_or_retry_buffer(
+                Ok(()) => match reaper.submit_staging_kind_or_retry_buffer(
                     host.as_ref(),
                     fence,
+                    cmd_kind,
                     cmd,
                     staging_id,
                     staging_capacity,

@@ -78,8 +78,13 @@ fn same_tickets(a: &TimelineTicketSnapshot, b: &TimelineTicketSnapshot) -> bool 
             .all(|((queue_a, a), (queue_b, b))| a == b && queue_a.ptr_eq(queue_b))
 }
 
-/// Textures one reap destroys at most; it runs on the submitting thread, and the next one goes on.
-const MAX_REAPED_PER_CALL: usize = 256;
+/// Textures one routine submit-path reap destroys at most; the next call goes on.
+const MAX_REAPED_PER_CALL: usize = 32;
+
+/// Soft wall-clock budget for routine submit-path reaping so cleanup never stalls the presenting
+/// thread. Pressure (`reclaim`), idle sweep, and shutdown paths pass `deadline = None` for full
+/// unbounded drain.
+const ROUTINE_REAP_TIME_BUDGET: Duration = Duration::from_micros(1500);
 
 /// Parse `NYXIA_INLINE_TEXTURE_BUDGET_MB` into bytes (`0` = unbounded).
 #[must_use]
@@ -1278,10 +1283,16 @@ impl InlineTextureCache {
     /// scrubbing finishes and no unscrubbed late views remain, preventing concurrent
     /// `register_view` calls from escaping into `unindexed_views`.
     ///
-    /// Destroys at most [`MAX_REAPED_PER_CALL`] textures; the next call goes on. Destroys none
-    /// while the thread of an idle pass does (see `idle_sweep`).
+    /// Destroys at most [`MAX_REAPED_PER_CALL`] textures within [`ROUTINE_REAP_TIME_BUDGET`];
+    /// the next call goes on. Destroys none while the thread of an idle pass does (see
+    /// `idle_sweep`).
     pub(crate) fn reap_completed(&self, host: &dyn HostGpu) -> usize {
-        self.reap_up_to_inner(host, MAX_REAPED_PER_CALL, true)
+        self.reap_up_to_inner(
+            host,
+            MAX_REAPED_PER_CALL,
+            true,
+            Some(Instant::now() + ROUTINE_REAP_TIME_BUDGET),
+        )
     }
 
     /// The right to destroy retired textures. Who needs all of them gone gives another thread's
@@ -1301,10 +1312,26 @@ impl InlineTextureCache {
         }
     }
 
-    /// [`Self::reap_completed`] for at most `max` textures. Every armed entry is looked at, so
-    /// entries that an open command list still pins hide none behind them.
+    /// [`Self::reap_completed`] for at most `max` textures with no wall-clock time budget. Every
+    /// armed entry is looked at, so entries that an open command list still pins hide none behind
+    /// them.
     pub(crate) fn reap_up_to(&self, host: &dyn HostGpu, max: usize) -> usize {
-        self.reap_up_to_inner(host, max, false)
+        self.reap_up_to_inner(host, max, false, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reap_with_deadline_for_test(
+        &self,
+        host: &dyn HostGpu,
+        max: usize,
+        deadline: Instant,
+    ) -> usize {
+        self.reap_up_to_inner(host, max, false, Some(deadline))
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn max_routine_reaped_per_call() -> usize {
+        MAX_REAPED_PER_CALL
     }
 
     fn reap_up_to_inner(
@@ -1312,6 +1339,7 @@ impl InlineTextureCache {
         host: &dyn HostGpu,
         max: usize,
         defer_while_draining: bool,
+        deadline: Option<Instant>,
     ) -> usize {
         if defer_while_draining && self.draining.load(Ordering::Acquire) {
             return 0;
@@ -1352,17 +1380,17 @@ impl InlineTextureCache {
             return 0;
         }
         let destroyed_textures = if !candidates.is_empty() {
-            self.reap_pending_textures(host, max, groups, candidates)
+            self.reap_pending_textures(host, max, groups, candidates, deadline)
         } else {
             0
         };
-        if has_pending_views {
-            self.reap_pending_views(host, max);
+        if has_pending_views && deadline.is_none_or(|d| Instant::now() < d) {
+            self.reap_pending_views(host, max, deadline);
         }
         destroyed_textures
     }
 
-    fn reap_pending_views(&self, host: &dyn HostGpu, max: usize) {
+    fn reap_pending_views(&self, host: &dyn HostGpu, max: usize, deadline: Option<Instant>) {
         let mut groups: Vec<(u64, TimelineTicketSnapshot)> = Vec::new();
         let candidates: Vec<(u64, usize)> = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -1388,10 +1416,14 @@ impl InlineTextureCache {
             return;
         }
         let mut completed: Vec<Option<bool>> = vec![None; groups.len()];
+        let mut polled_groups = 0usize;
         let mut ready_ids = HashSet::new();
         let mut timeline_failed = false;
         for (retire_id, group) in candidates {
             if ready_ids.len() >= max {
+                break;
+            }
+            if polled_groups > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
             let ready = match completed[group] {
@@ -1406,6 +1438,7 @@ impl InlineTextureCache {
                         timeline_failed = true;
                         break;
                     };
+                    polled_groups = polled_groups.saturating_add(1);
                     completed[group] = Some(ready);
                     ready
                 }
@@ -1433,7 +1466,7 @@ impl InlineTextureCache {
                         && ready_ids.contains(&inner.pending_retired_views[i].retire_id)
                     {
                         inner.pending_retired_views[i].reaping = true;
-                        extracted.push(inner.pending_retired_views.swap_remove(i).view_id);
+                        extracted.push(inner.pending_retired_views.swap_remove(i));
                     } else {
                         i += 1;
                     }
@@ -1458,15 +1491,52 @@ impl InlineTextureCache {
         if ready_views.is_empty() {
             return;
         }
-        for &view_id in &ready_views {
-            host.destroy_texture_view(view_id);
+        let mut destroyed_views = Vec::with_capacity(ready_views.len());
+        let mut iter = ready_views.into_iter();
+        while let Some(view) = iter.next() {
+            if !destroyed_views.is_empty() && deadline.is_some_and(|d| Instant::now() >= d) {
+                let mut deferred: Vec<PendingRetiredInlineView> =
+                    std::iter::once(view).chain(iter).collect();
+                enum ViewDeferOutcome {
+                    Requeued,
+                    FailedClosed,
+                    Closed(Vec<PendingRetiredInlineView>),
+                }
+                let outcome = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if inner.quiesce_failed {
+                        ViewDeferOutcome::FailedClosed
+                    } else if inner.closed {
+                        ViewDeferOutcome::Closed(deferred)
+                    } else {
+                        for item in &mut deferred {
+                            item.reaping = false;
+                        }
+                        inner.pending_retired_views.extend(deferred);
+                        ViewDeferOutcome::Requeued
+                    }
+                };
+                if let ViewDeferOutcome::Closed(remaining) = outcome {
+                    for item in remaining {
+                        host.destroy_texture_view(item.view_id);
+                        destroyed_views.push(item.view_id);
+                    }
+                }
+                break;
+            }
+            host.destroy_texture_view(view.view_id);
+            destroyed_views.push(view.view_id);
         }
-        let destroyed_count = ready_views.len() as u64;
-        if let Some(registry) = self.descriptors.upgrade() {
-            registry.clear_retired_texture_views(ready_views);
+        let destroyed_count = destroyed_views.len() as u64;
+        if let Some(registry) = self.descriptors.upgrade()
+            && !destroyed_views.is_empty()
+        {
+            registry.clear_retired_texture_views(destroyed_views);
         }
-        self.telemetry
-            .record_view_retired_destroyed(destroyed_count);
+        if destroyed_count > 0 {
+            self.telemetry
+                .record_view_retired_destroyed(destroyed_count);
+        }
     }
 
     fn reap_pending_textures(
@@ -1475,12 +1545,17 @@ impl InlineTextureCache {
         max: usize,
         groups: Vec<(u64, TimelineTicketSnapshot)>,
         candidates: Vec<(u64, usize)>,
+        deadline: Option<Instant>,
     ) -> usize {
         let mut completed: Vec<Option<bool>> = vec![None; groups.len()];
+        let mut polled_groups = 0usize;
         let mut ready_ids = HashSet::new();
         let mut timeline_failed = false;
         for (retire_id, group) in candidates {
             if ready_ids.len() >= max {
+                break;
+            }
+            if polled_groups > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
             let ready = match completed[group] {
@@ -1495,6 +1570,7 @@ impl InlineTextureCache {
                         timeline_failed = true;
                         break;
                     };
+                    polled_groups = polled_groups.saturating_add(1);
                     completed[group] = Some(ready);
                     ready
                 }
@@ -1615,7 +1691,67 @@ impl InlineTextureCache {
         let mut failed_count = 0u64;
         let mut failed_bytes = 0u64;
         let mut destroyed_views = Vec::new();
-        for entry in ready {
+        let mut iter = ready.into_iter();
+        while let Some(entry) = iter.next() {
+            if (destroyed_count > 0 || failed_count > 0)
+                && deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                let mut deferred: Vec<PendingRetiredInlineTexture> =
+                    std::iter::once(entry).chain(iter).collect();
+                enum DeferOutcome {
+                    Requeued,
+                    FailedClosed(Vec<PendingRetiredInlineTexture>),
+                    Closed(Vec<PendingRetiredInlineTexture>),
+                }
+                let outcome = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if inner.quiesce_failed {
+                        DeferOutcome::FailedClosed(deferred)
+                    } else if inner.closed {
+                        DeferOutcome::Closed(deferred)
+                    } else {
+                        for item in &mut deferred {
+                            item.reaping = false;
+                        }
+                        inner.pending_retired.extend(deferred);
+                        DeferOutcome::Requeued
+                    }
+                };
+                match outcome {
+                    DeferOutcome::Requeued => {}
+                    DeferOutcome::FailedClosed(entries) => {
+                        for item in entries {
+                            failed_count = failed_count.saturating_add(1);
+                            failed_bytes = failed_bytes.saturating_add(item.estimated_bytes);
+                            if let Some(backing) = item.backing.as_ref() {
+                                backing.mark_destroyed();
+                            }
+                        }
+                    }
+                    DeferOutcome::Closed(entries) => {
+                        for item in entries {
+                            for view_id in item.view_ids {
+                                host.destroy_texture_view(view_id);
+                                destroyed_views.push(view_id);
+                            }
+                            let can_destroy = item
+                                .backing
+                                .as_ref()
+                                .is_none_or(|b| b.destroy_host_resources(host));
+                            if can_destroy {
+                                host.destroy_texture(item.texture_id);
+                                destroyed_count = destroyed_count.saturating_add(1);
+                                destroyed_bytes =
+                                    destroyed_bytes.saturating_add(item.estimated_bytes);
+                            } else {
+                                failed_count = failed_count.saturating_add(1);
+                                failed_bytes = failed_bytes.saturating_add(item.estimated_bytes);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
             for view_id in entry.view_ids {
                 host.destroy_texture_view(view_id);
                 destroyed_views.push(view_id);
@@ -1633,7 +1769,9 @@ impl InlineTextureCache {
                 failed_bytes = failed_bytes.saturating_add(entry.estimated_bytes);
             }
         }
-        if let Some(ref registry) = descriptors {
+        if let Some(ref registry) = descriptors
+            && !destroyed_views.is_empty()
+        {
             registry.clear_retired_texture_views(destroyed_views);
         }
         if destroyed_count > 0 {

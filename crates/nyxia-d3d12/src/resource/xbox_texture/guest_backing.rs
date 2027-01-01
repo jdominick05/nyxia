@@ -23,6 +23,7 @@ use super::super::gfx10_swizzle::{
     detile_subresource_3d_sparse, subresource_has_nonzero_2d, subresource_has_nonzero_2d_sparse,
     subresource_has_nonzero_3d, subresource_has_nonzero_3d_sparse,
 };
+use super::super::upload::MAX_COMMITTED_RUN_STEPS;
 use super::super::{
     CommittedReadableRuns, DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD,
     LINEAR_COLD_STREAK_THRESHOLD, TrackerBinding, collect_committed_readable_runs_in,
@@ -852,10 +853,31 @@ impl XboxTextureGuestBacking {
     }
 
     /// Pin all committed readable guest byte runs (zero-allocation single pin for contiguous and
-    /// prefix-only textures; per-run pin and re-verification for non-contiguous tiled textures)
-    /// strictly before returning any borrowable byte view (`#1070`, `#1343`).
+    /// prefix-only textures; per-run pin for non-contiguous tiled textures) strictly before
+    /// returning any borrowable byte view (`#1070`, `#1343`).
+    ///
+    /// Uses [`GuestMemoryPinner::query_and_pin_readable_runs`] to query and pin in a single lock
+    /// acquisition whenever supported, falling back to separate query + pin + verify walks
+    /// otherwise.
     pub(crate) fn pin_readable_guest_bytes(&self) -> Option<PinnedGuestBytes> {
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
+        if self.base_addr == 0 || self.layout.total_size == 0 {
+            return None;
+        }
+        if let Some(pinner) = self.memory_pinner.as_ref() {
+            let max_span = self.layout.total_size.min(isize::MAX as usize);
+            if let Some(range_end) = self.base_addr.checked_add(max_span)
+                && let Some(batched) = pinner.query_and_pin_readable_runs(
+                    self.base_addr,
+                    range_end,
+                    self.base_addr,
+                    1,
+                    MAX_COMMITTED_RUN_STEPS,
+                )
+            {
+                return self.finish_batched_pinned_runs(batched);
+            }
+        }
         match self.readable_guest_runs() {
             CommittedReadableRuns::Contiguous(0) => None,
             CommittedReadableRuns::Contiguous(initial_len) => {
@@ -913,6 +935,77 @@ impl XboxTextureGuestBacking {
                 self.pin_and_verify_sparse_runs(initial_runs)
             }
         }
+    }
+
+    fn finish_batched_pinned_runs(
+        &self,
+        batched: Vec<crate::exports::PinnedReadableRun>,
+    ) -> Option<PinnedGuestBytes> {
+        if batched.is_empty() {
+            return None;
+        }
+        let total_len = self.layout.total_size;
+        if !self.layout.is_tiled() {
+            if batched.len() != 1 {
+                return None;
+            }
+            let (sub_addr, sub_bytes, pin) = batched.into_iter().next()?;
+            if sub_addr != self.base_addr || sub_bytes != total_len {
+                return None;
+            }
+            self.note_readable();
+            return Some(PinnedGuestBytes::contiguous(
+                self.base_addr,
+                sub_bytes,
+                Some(pin),
+            ));
+        }
+        if batched.len() == 1 && batched[0].0 == self.base_addr {
+            let (_, sub_bytes, pin) = batched.into_iter().next()?;
+            let clamped = sub_bytes.min(total_len);
+            if clamped == 0 {
+                return None;
+            }
+            self.note_readable();
+            return Some(PinnedGuestBytes::contiguous(
+                self.base_addr,
+                clamped,
+                Some(pin),
+            ));
+        }
+        let mut runs: Vec<Range<usize>> = Vec::with_capacity(batched.len());
+        let mut pins: Vec<Box<dyn GuestMemoryPin>> = Vec::with_capacity(batched.len());
+        for (sub_addr, sub_bytes, pin) in batched {
+            if sub_bytes == 0 || sub_addr < self.base_addr {
+                continue;
+            }
+            let rel_start = sub_addr - self.base_addr;
+            if rel_start >= total_len {
+                continue;
+            }
+            let rel_end = rel_start.saturating_add(sub_bytes).min(total_len);
+            if rel_start >= rel_end {
+                continue;
+            }
+            if let Some(last) = runs.last_mut()
+                && last.end == rel_start
+            {
+                last.end = rel_end;
+            } else {
+                runs.push(rel_start..rel_end);
+            }
+            pins.push(pin);
+        }
+        if runs.is_empty() {
+            return None;
+        }
+        self.note_readable();
+        Some(PinnedGuestBytes::sparse_many_pins(
+            self.base_addr,
+            total_len,
+            runs,
+            pins,
+        ))
     }
 
     fn pin_and_verify_sparse_runs(
@@ -1164,7 +1257,7 @@ impl XboxTextureGuestBacking {
             .expect("detile_tiled_subresource requires a tiled layout");
         #[cfg(test)]
         self.detile_count.fetch_add(1, Ordering::AcqRel);
-        let mut out = vec![0u8; sub.logical_size];
+        let mut out = self.reaper.take_snapshot_buffer(sub.logical_size);
         if self.layout.is_3d {
             detile_subresource_3d(
                 DetileParams3d {
@@ -1214,7 +1307,7 @@ impl XboxTextureGuestBacking {
             .expect("detile_tiled_subresource_sparse requires a tiled layout");
         #[cfg(test)]
         self.detile_count.fetch_add(1, Ordering::AcqRel);
-        let mut out = vec![0u8; sub.logical_size];
+        let mut out = self.reaper.take_snapshot_buffer(sub.logical_size);
         if self.layout.is_3d {
             detile_subresource_3d_sparse(
                 DetileParams3d {
@@ -1273,7 +1366,7 @@ impl XboxTextureGuestBacking {
             let sub = &self.layout.subresources[sub_idx];
             #[cfg(test)]
             self.detile_count.fetch_add(1, Ordering::AcqRel);
-            return vec![0u8; sub.logical_size];
+            return self.reaper.take_snapshot_buffer(sub.logical_size);
         }
         if copied.len() == 1 && copied[0].0 == whole.start {
             return self.detile_tiled_subresource(&copied[0].1, sub_idx, true);
@@ -1328,17 +1421,20 @@ impl XboxTextureGuestBacking {
                 };
             };
             if let Some(slice) = guest_bytes.single_slice_for(&whole) {
-                let bytes = slice.to_vec();
+                let mut bytes = self.reaper.take_snapshot_buffer_empty(slice.len());
+                bytes.extend_from_slice(slice);
                 let content_hash = Some(arriving::hash_runs_iter(
                     &whole,
                     (!bytes.is_empty())
                         .then_some((whole.start, bytes.as_slice()))
                         .into_iter(),
                 ));
+                let detiled = self.detile_tiled_subresource(&bytes, sub_idx, true);
+                self.reaper.recycle_snapshot_buffer(bytes);
                 return PreparedSubresourceSnapshot {
                     sub_idx,
                     content_hash,
-                    detiled: self.detile_tiled_subresource(&bytes, sub_idx, true),
+                    detiled,
                     raw_tiled: RawTiledCapture::NotNeeded,
                 };
             }
@@ -1711,6 +1807,7 @@ impl XboxTextureGuestBacking {
                 let sub = &self.layout.subresources[snap.sub_idx];
                 total_guest_bytes = total_guest_bytes.saturating_add(sub.logical_size as u64);
                 st.uploaded_hashes[snap.sub_idx] = snap.content_hash;
+                self.reaper.recycle_snapshot_buffer(snap.detiled);
             }
             return total_guest_bytes;
         }
@@ -1797,6 +1894,7 @@ impl XboxTextureGuestBacking {
                         }
                         baseline.bytes[range.clone()].copy_from_slice(&bytes);
                     }
+                    self.reaper.recycle_snapshot_buffer(bytes);
                     baseline.sub_states[snap.sub_idx] = TiledSubresourceBaseline::Captured(range);
                     if let Some(prev) = st.last_flushed.as_mut()
                         && prev.len() == logical_total
@@ -1804,6 +1902,7 @@ impl XboxTextureGuestBacking {
                         prev[sub.logical_offset..sub.logical_offset + sub.logical_size]
                             .copy_from_slice(&snap.detiled);
                     }
+                    self.reaper.recycle_snapshot_buffer(snap.detiled);
                 }
                 RawTiledCapture::CoveringRangeOverflow => {
                     saw_overflow = true;
@@ -1820,6 +1919,7 @@ impl XboxTextureGuestBacking {
                     }
                     prev[sub.logical_offset..sub.logical_offset + sub.logical_size]
                         .copy_from_slice(&snap.detiled);
+                    self.reaper.recycle_snapshot_buffer(snap.detiled);
                 }
                 RawTiledCapture::NotNeeded => {
                     saw_not_needed = true;
@@ -1834,6 +1934,7 @@ impl XboxTextureGuestBacking {
                         prev[sub.logical_offset..sub.logical_offset + sub.logical_size]
                             .copy_from_slice(&snap.detiled);
                     }
+                    self.reaper.recycle_snapshot_buffer(snap.detiled);
                 }
             }
         }
@@ -2075,7 +2176,10 @@ impl XboxTextureGuestBacking {
             &mut copies,
         );
 
-        let cmd = match host.create_command_list(CommandListKind::Graphics) {
+        let cmd = match self
+            .reaper
+            .acquire_command_list(host.as_ref(), CommandListKind::Graphics)
+        {
             Ok(c) => c,
             Err(e) => {
                 if in_place_linear {

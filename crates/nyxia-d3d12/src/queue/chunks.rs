@@ -8,10 +8,10 @@ use crate::cmdlist::COMPUTE_SEGMENT_MAX_DISPATCHES;
 
 /// Maximum segment count submitted in a single `HostGpu::submit` call before chunking
 /// asynchronously via the queue's persistent timeline chain fence.
-pub(super) const SUBMIT_CHUNK_MAX_SEGMENTS: usize = 8;
+pub(super) const SUBMIT_CHUNK_MAX_SEGMENTS: usize = 16;
 
 /// Most segments in one submission of a chunked batch.
-pub(super) const SUBMIT_CHUNK_SIZE: usize = 4;
+pub(super) const SUBMIT_CHUNK_SIZE: usize = 8;
 
 /// The index after the last segment of each submission, in order. `dispatches` holds how many
 /// each segment recorded; `split_compute` says whether a list of the batch was split.
@@ -46,14 +46,14 @@ mod tests {
     #[test]
     fn a_batch_without_a_split_list_goes_by_its_segments_alone() {
         assert_eq!(submission_ends(&[], false), [0]);
-        assert_eq!(submission_ends(&[FULL; 8], false), [8]);
-        assert_eq!(submission_ends(&[FULL; 9], false), [4, 8, 9]);
+        assert_eq!(submission_ends(&[FULL; 16], false), [16]);
+        assert_eq!(submission_ends(&[FULL; 17], false), [8, 16, 17]);
     }
 
     #[test]
     fn small_segments_beside_a_split_list_share_a_submission() {
         assert_eq!(submission_ends(&[1, 2, 3], true), [3]);
-        assert_eq!(submission_ends(&[0; 9], true), [4, 8, 9]);
+        assert_eq!(submission_ends(&[0; 17], true), [8, 16, 17]);
         assert_eq!(
             submission_ends(&[FULL, 0, 1, 5, FULL, 3], true),
             [2, 4, 5, 6]

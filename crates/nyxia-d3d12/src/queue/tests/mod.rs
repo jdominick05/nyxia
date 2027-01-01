@@ -5036,7 +5036,7 @@ fn chunked_execute_command_lists_chains_fences_handles_errors_and_drops_cleanly(
         cl
     };
 
-    // 1. Normal batch (`<= SUBMIT_CHUNK_MAX_SEGMENTS` = 8): single-submit fast path, zero chain
+    // 1. Normal batch (`<= SUBMIT_CHUNK_MAX_SEGMENTS` = 16): single-submit fast path, zero chain
     //    fence created.
     {
         let host_impl = Arc::new(ChunkSubmitHost::new());
@@ -5063,7 +5063,7 @@ fn chunked_execute_command_lists_chains_fences_handles_errors_and_drops_cleanly(
         assert!(host_impl.take_waits().is_empty());
     }
 
-    // 2. Oversized non-timeline batch (`9` segments -> chunks of `4, 4, 1`): chained via
+    // 2. Oversized non-timeline batch (`17` segments -> chunks of `8, 8, 1`): chained via
     //    `chunk_chain_fence`, zero CPU `wait_fence` during submit, and `Drop` waits up to
     //    `last_submitted` (3) before destroying `chunk_chain_fence`.
     {
@@ -5124,7 +5124,9 @@ fn chunked_execute_command_lists_chains_fences_handles_errors_and_drops_cleanly(
             Arc::new(UploadTracker::default()),
             D3D12_COMMAND_QUEUE_DESC::default(),
         );
-        let cls: Vec<_> = (0..9).map(|_| make_closed_cl(&host)).collect();
+        let cls: Vec<_> = (0..(SUBMIT_CHUNK_MAX_SEGMENTS + 1))
+            .map(|_| make_closed_cl(&host))
+            .collect();
         let scratch = host
             .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING))
             .expect("scratch");
@@ -5252,7 +5254,9 @@ fn chunked_execute_command_lists_chains_fences_handles_errors_and_drops_cleanly(
             Arc::new(UploadTracker::default()),
             D3D12_COMMAND_QUEUE_DESC::default(),
         );
-        let cls: Vec<_> = (0..9).map(|_| make_closed_cl(&host)).collect();
+        let cls: Vec<_> = (0..(SUBMIT_CHUNK_MAX_SEGMENTS + 1))
+            .map(|_| make_closed_cl(&host))
+            .collect();
         let scratch = host
             .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING))
             .expect("scratch");
