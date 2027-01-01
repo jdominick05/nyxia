@@ -606,6 +606,9 @@ pub struct FenceState {
     mirror: Arc<FenceLiveMirror>,
     /// Lazily spawned per-fence GPU completion watcher thread handle.
     watcher_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Optional weak reference to the owning device's cross-queue value-sync scheduler so
+    /// polling `GetCompletedValue()` can opportunistically wake CPU-written waits.
+    value_sync_scheduler: std::sync::OnceLock<std::sync::Weak<crate::queue::ValueSyncScheduler>>,
     /// The device that made the object, for `GetDevice`.
     pub(crate) device: DeviceLink,
 }
@@ -617,6 +620,14 @@ impl DeviceChild for FenceState {
 }
 
 impl FenceState {
+    /// Attach the owning device's cross-queue value-sync scheduler (weak, cycle-free).
+    pub(crate) fn set_value_sync_scheduler(
+        &self,
+        scheduler: std::sync::Weak<crate::queue::ValueSyncScheduler>,
+    ) {
+        let _ = self.value_sync_scheduler.set(scheduler);
+    }
+
     /// Return whether `GetCompletedValuePointer()` has ever exposed this fence's live mirror.
     #[must_use]
     pub(crate) fn is_mirror_exposed(&self) -> bool {
@@ -876,6 +887,7 @@ pub fn new_fence_with_flags(
             event_signaler,
             mirror,
             watcher_handle: Mutex::new(None),
+            value_sync_scheduler: std::sync::OnceLock::new(),
             device: Default::default(),
         },
     )
@@ -898,6 +910,9 @@ unsafe extern "win64" fn fence_get_completed_value(this: *mut c_void) -> u64 {
         trace_fence_completed_value_sentinel("fence_get_completed_value", "null_this");
         return u64::MAX;
     };
+    if let Some(scheduler) = obj.state.value_sync_scheduler.get().and_then(|w| w.upgrade()) {
+        scheduler.try_drain_ready();
+    }
     let gpu = poll_host_fence_value(
         obj.state.host.as_ref(),
         obj.state.id,

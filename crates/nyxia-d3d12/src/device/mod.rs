@@ -558,6 +558,8 @@ pub struct DeviceState {
     /// Lazily-allocated device-scoped `u32[8]` software BVH telemetry counter buffer (`#1019`).
     /// Zero host buffers are allocated unless `bvh_telemetry_enabled` is true.
     pub bvh_telemetry: Arc<crate::rt_control::BvhTelemetryBuffer>,
+    /// Device-scoped cross-queue `Wait32/64BitValueX` / `WriteBottomOfPipeX` scheduler.
+    pub(crate) value_sync_scheduler: Arc<crate::queue::ValueSyncScheduler>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -574,6 +576,7 @@ impl Drop for DeviceState {
         }
         // Then stop and join the prewarm workers: they hold only the host and the reaper, and any
         // template they release must retire into the reaper before it is drained below.
+        self.value_sync_scheduler.drain_and_abort_all();
         self.prewarm.shutdown();
         crate::pipeline_wait::drain(self.deferred_host_handle_reaper.id());
         crate::pipeline_lead_time::retire_global_lead_time_tracker(&self.lead_time);
@@ -1322,6 +1325,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
             rt_control,
             rt_timestamps,
             bvh_telemetry,
+            value_sync_scheduler: Arc::new(crate::queue::ValueSyncScheduler::new()),
             com_this: AtomicUsize::new(0),
         },
     );

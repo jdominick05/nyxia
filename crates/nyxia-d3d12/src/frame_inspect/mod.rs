@@ -34,7 +34,8 @@ pub use config::{DEFAULT_MAX_BYTES, DEFAULT_PNG_TARGETS};
 pub use state::{init_frame_inspector, is_capturing, is_enabled};
 
 pub(crate) use boundary::{
-    BoundaryInjector, PendingBoundaryGuard, begin_boundary_injection, has_watched_textures,
+    BoundaryInjector, PendingBoundaryGuard, begin_boundary_injection, discard_boundary_groups,
+    has_watched_textures,
 };
 #[allow(unused_imports)]
 pub(crate) use config::{

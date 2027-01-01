@@ -94,6 +94,12 @@ pub(super) struct Segment {
     pub(super) kind: CommandListKind,
     pub(super) ended: bool,
     pub(super) dispatch_count: u32,
+    /// `true` once any GPU-work replay op (not just state setup) has been recorded into this segment.
+    pub(super) has_recorded_work: bool,
+    /// Deferred value waits that must be satisfied before this segment submits on the host queue.
+    pub(super) value_waits: Vec<PendingValueWait>,
+    /// Deferred bottom-of-pipe guest-memory writes attached to this segment.
+    pub(super) bop_writes: Vec<PendingBottomOfPipeWrite>,
 }
 
 const SPARSE_NULL_WRITE_CHUNK: usize = 4096;
@@ -1087,6 +1093,18 @@ pub(crate) enum PendingBottomOfPipeWrite {
     /// Atomic 64-bit `Release` store (`Write64BitValueBottomOfPipeX`, slot 72).
     U64 { address: u64, value: u64 },
 }
+/// Deferred GPU-side memory value wait recorded on Xbox command-list slots 73 and 74.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingValueWait {
+    /// Guest virtual address to evaluate (4-byte aligned for 32-bit, 8-byte aligned for 64-bit).
+    pub(crate) address: u64,
+    /// Standard `D3D12_COMPARISON_FUNC` discriminant (`1..=8`).
+    pub(crate) compare_op: u32,
+    /// Expected comparison value (truncated to `u32` and zero-extended when `!is_64`).
+    pub(crate) value: u64,
+    /// `true` for `Wait64BitValueX` (slot 74), `false` for `Wait32BitValueX` (slot 73).
+    pub(crate) is_64: bool,
+}
 /// Deferred guest-UMA memory-to-memory copy recorded via Xbox slot 62 (`CopyMemoryToMemoryX`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingGuestUmaCopy {
@@ -1331,6 +1349,12 @@ pub(super) struct Recording {
     /// `true` when at least one `CommandListKind::Compute` segment was split via
     /// [`Self::split_compute_segment`] since creation or the last `Reset`.
     pub(super) has_split_compute_segments: bool,
+    /// `true` once a `Write32/64BitValueBottomOfPipeX` was recorded on the active segment and no
+    /// subsequent GPU work or `Wait*ValueX` has split onto a fresh segment yet.
+    pub(super) seal_segment_before_next_work: bool,
+    /// `true` when any segment in this command list holds a `PendingValueWait` or
+    /// `PendingBottomOfPipeWrite` (fast-path bit for `ExecuteCommandLists`).
+    pub(super) has_value_sync: bool,
     /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`,
     /// `RECTLIST`/`QUADLIST` draw lowering, and `CopyTextureRegion`).
     ///

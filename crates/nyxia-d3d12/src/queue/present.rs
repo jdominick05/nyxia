@@ -52,6 +52,7 @@ pub(super) unsafe extern "win64" fn xbox_queue_present_x(
         trace_present_x(planes, plane0.token, plane0.resource_count, None, None, E_INVALIDARG);
         return E_INVALIDARG;
     };
+    queue.state.value_sync_scheduler.drain_ready();
     let trace_call = next_present_x_trace_call(planes);
     let (hr, plane0_tex, plane1_tex) = if planes == 1 {
         // SAFETY: Only the single-plane path reads `plane0.pp_resources` directly, after checking

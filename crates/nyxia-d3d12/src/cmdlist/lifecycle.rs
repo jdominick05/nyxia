@@ -415,6 +415,9 @@ fn new_command_list_with_vtbl_and_allocator(
                 kind,
                 ended: false,
                 dispatch_count: 0,
+                has_recorded_work: false,
+                value_waits: Vec::new(),
+                bop_writes: Vec::new(),
             }],
             replay_log,
         )
@@ -426,6 +429,8 @@ fn new_command_list_with_vtbl_and_allocator(
         replay_log,
         pass_colors_scratch: Vec::new(),
         has_split_compute_segments: false,
+        seal_segment_before_next_work: false,
+        has_value_sync: false,
         scratch_buffers: Vec::new(),
         inline_upload_blocks: Vec::new(),
         scratch_retire_tickets: Vec::new(),
@@ -766,6 +771,9 @@ pub(super) unsafe fn cmd_reset_inner(
             let _ = obj.state.host.reset_command_list(seg.id);
             seg.ended = false;
             seg.dispatch_count = 0;
+            seg.has_recorded_work = false;
+            seg.value_waits.clear();
+            seg.bop_writes.clear();
             (seg.id, seg.kind)
         } else {
             let Ok(id) = obj.state.host.create_command_list(wanted) else {
@@ -778,6 +786,9 @@ pub(super) unsafe fn cmd_reset_inner(
                 kind: wanted,
                 ended: false,
                 dispatch_count: 0,
+                has_recorded_work: false,
+                value_waits: Vec::new(),
+                bop_writes: Vec::new(),
             });
             (id, wanted)
         };
@@ -813,6 +824,8 @@ pub(super) unsafe fn cmd_reset_inner(
             .is_err_and(|error| !crate::exports::refused_by_quiet_exit(&*obj.state.host, &error));
         if !begin_err {
             rec.has_split_compute_segments = false;
+            rec.seal_segment_before_next_work = false;
+            rec.has_value_sync = false;
             rec.closed = false;
             rec.submitted_since_reset = false;
             rec.in_pass = false;
@@ -931,7 +944,8 @@ pub(super) unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut
         rec.end_pass_if_active(&*obj.state.host);
         rec.clear_binding_state();
         // Preserve every piece of state belonging to already-recorded commands or the active
-        // open host segment: `segments`, `has_split_compute_segments`, `scratch_buffers`,
+        // open host segment: `segments`, `has_split_compute_segments`,
+        // `seal_segment_before_next_work`, `has_value_sync`, `scratch_buffers`,
         // `inline_upload_blocks`, `scratch_retire_tickets`, `recording_epoch`,
         // `pending_b4g4r4a4_readbacks`, `pending_xbox_texture_transitions`,
         // `pending_texture_state_transitions`, `pending_bop_writes`, `pending_uma_copies`,

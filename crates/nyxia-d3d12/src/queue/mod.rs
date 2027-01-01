@@ -21,6 +21,7 @@ mod diag;
 mod planes;
 mod present;
 mod submit;
+mod value_sync;
 mod vm_map;
 mod vtable;
 
@@ -53,10 +54,8 @@ use crate::dxgi::{
     AsyncReadbackRing, FrameSink, PresentedFrame, StagingReadback, compute_readback_layout,
     make_ring_flusher,
 };
-#[cfg(test)]
-use crate::exports::GuestMemoryPinner;
 use crate::exports::{
-    D3D12RuntimeContext, VirtualAllocationQueryCallback, XboxVirtualMemoryMapper,
+    D3D12RuntimeContext, GuestMemoryPinner, VirtualAllocationQueryCallback, XboxVirtualMemoryMapper,
 };
 use crate::heap::DescriptorRegistry;
 use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker};
@@ -72,6 +71,7 @@ use diag::{compute_rgba8_pixel_stats, emit_queue_diag_line};
 use vtable::{QUEUE_VTBL, QUEUE_VTBL_XBOX};
 
 pub(crate) use completion::ScratchBufferReaper;
+pub(crate) use value_sync::{ValueSyncScheduler, alloc_queue_id};
 pub use vtable::{
     ID3D12CommandQueueVtbl, ID3D12CommandQueueXboxDiscoveryVtbl, QueueGetClockCalibrationFn,
     QueueGetDescFn, QueueGetTimestampFrequencyFn, QueueSlot16, QueueSlot17, QueueSlot18,
@@ -457,8 +457,16 @@ pub struct CommandQueueState {
     pub desc: D3D12_COMMAND_QUEUE_DESC,
     /// Creation origin controlling which `ID3D12CommandQueue` vtable layout is bound.
     pub device_origin: DeviceOrigin,
+    /// Unique process-wide queue identifier (used as key in `ValueSyncScheduler`).
+    queue_id: u64,
+    /// Shared device-scoped scheduler enforcing cross-queue `Wait32/64BitValueX` ordering.
+    value_sync_scheduler: Arc<ValueSyncScheduler>,
+    /// Optional guest virtual-allocation query for verifying value-wait reads.
+    virtual_allocation_query: Mutex<Option<VirtualAllocationQueryCallback>>,
+    /// Optional guest memory pinner for safely pinning value-wait reads.
+    memory_pinner: Mutex<Option<Arc<dyn GuestMemoryPinner>>>,
     /// Optional per-queue frame sink overriding `D3D12RuntimeContext::current()`.
-    frame_sink: Mutex<Option<Arc<FrameSink>>>,
+    frame_sink: Arc<Mutex<Option<Arc<FrameSink>>>>,
     /// Optional per-queue Xbox VM mapper overriding `D3D12RuntimeContext::current()`.
     xbox_vm_mapper: Mutex<Option<Arc<dyn XboxVirtualMemoryMapper>>>,
     /// Optional shared Xbox UMA auto-importer used by `UpdatePageMappingsX` for rare first-time
@@ -480,19 +488,19 @@ pub struct CommandQueueState {
     /// Count of validated direct-present calls (both published and headless).
     presented_frames: AtomicU64,
     /// Weak reference to the last drawn RTV0 resource (populated only when tracing is enabled).
-    last_drawn_rtv0: Mutex<Option<Weak<crate::resource::ResourceInner>>>,
+    last_drawn_rtv0: Arc<Mutex<Option<Weak<crate::resource::ResourceInner>>>>,
     /// Creation timestamp used for `PresentedFrame::elapsed_ms`.
     created_at: Instant,
     /// Bounded pool of idle `CommandListKind::Copy` handles reused across `Signal`/`Wait`.
-    sync_cmd_pool: Mutex<Vec<CommandListId>>,
+    sync_cmd_pool: Arc<Mutex<Vec<CommandListId>>>,
     /// Lazily initialized shared timeline fence, scratch-buffer reaper, and optional FIFO
     /// completion worker thread (the thread is spawned only when bottom-of-pipe guest-memory
     /// writes are submitted).
-    timeline: Mutex<Option<QueueTimeline>>,
+    timeline: Arc<Mutex<Option<QueueTimeline>>>,
     /// Lock-free indicator that `timeline` has been initialized.
-    has_timeline: AtomicBool,
+    has_timeline: Arc<AtomicBool>,
     /// CPU writes that a fence signalled by this queue has to wait for.
-    writes: QueueWrites,
+    writes: Arc<QueueWrites>,
     /// Lazily created timeline fence chaining chunked `ExecuteCommandLists` submissions.
     ///
     /// Lock ordering: always acquired after `timeline` (never before).
@@ -500,7 +508,7 @@ pub struct CommandQueueState {
     /// Optional shared console frame pacer updated on `PresentX`.
     frame_pacer: Mutex<Option<Arc<crate::frame_pacer::FramePacer>>>,
     /// Optional device-owned RT GPU timestamp collector harvested non-blockingly on submit/drop.
-    rt_timestamps: Mutex<Option<Arc<crate::rt_control::RtTimestampCollector>>>,
+    rt_timestamps: Arc<Mutex<Option<Arc<crate::rt_control::RtTimestampCollector>>>>,
     /// Registered COM object pointer cleared from `ACTIVE_QUEUES` on drop.
     com_this: AtomicUsize,
     /// The device that made the object, for `GetDevice`.
@@ -515,6 +523,7 @@ impl DeviceChild for CommandQueueState {
 
 impl Drop for CommandQueueState {
     fn drop(&mut self) {
+        self.value_sync_scheduler.abort_queue(self.queue_id);
         self.clear_readback_flusher();
         if self.has_async_readback.load(Ordering::Acquire) {
             let sink = self.resolve_frame_sink();
@@ -791,6 +800,51 @@ impl CommandQueueState {
         *self.rt_timestamps.lock().unwrap_or_else(|p| p.into_inner()) = collector;
     }
 
+    /// Install the owning device's shared [`ValueSyncScheduler`].
+    pub(crate) fn set_value_sync_scheduler(&mut self, scheduler: Arc<ValueSyncScheduler>) {
+        self.value_sync_scheduler = scheduler;
+    }
+
+    /// Install the owning device's guest virtual-allocation query and memory pinner for safe
+    /// CPU-written value-wait evaluation.
+    pub(crate) fn set_guest_memory_access(
+        &self,
+        va_query: Option<VirtualAllocationQueryCallback>,
+        pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    ) {
+        *self
+            .virtual_allocation_query
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = va_query;
+        *self.memory_pinner.lock().unwrap_or_else(|p| p.into_inner()) = pinner;
+    }
+
+    /// Snapshot a lightweight cycle-free submission context for deferred scheduler execution.
+    pub(in crate::queue) fn queue_submit_ctx(&self) -> value_sync::QueueSubmitContext {
+        value_sync::QueueSubmitContext {
+            queue_id: self.queue_id,
+            host: Arc::clone(&self.host),
+            desc: self.desc,
+            timeline: Arc::clone(&self.timeline),
+            has_timeline: Arc::clone(&self.has_timeline),
+            writes: Arc::clone(&self.writes),
+            sync_cmd_pool: Arc::clone(&self.sync_cmd_pool),
+            upload_tracker: Arc::clone(&self.upload_tracker),
+            rt_timestamps: Arc::clone(&self.rt_timestamps),
+            frame_sink: Arc::clone(&self.frame_sink),
+            virtual_allocation_query: self
+                .virtual_allocation_query
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            memory_pinner: self
+                .memory_pinner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        }
+    }
+
     /// Non-blockingly harvest any completed RT GPU timestamp slots.
     pub(super) fn harvest_rt_timestamps(&self) {
         let collector = self
@@ -856,6 +910,7 @@ impl CommandQueueState {
     /// `TextureUsage::copy_source = true` on backends that enforce usage flags.
     pub fn present_resource(&self, resource: &ID3D12Resource) -> HRESULT {
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Present);
+        self.value_sync_scheduler.drain_ready();
         let (tex_id, width, height, format) =
             match validate_presentable_resource(&self.host, resource) {
                 Ok(info) => info,
@@ -1340,7 +1395,11 @@ pub(crate) fn new_command_queue_for_device(
             descriptors,
             desc,
             device_origin: origin,
-            frame_sink: Mutex::new(None),
+            queue_id: alloc_queue_id(),
+            value_sync_scheduler: Arc::new(ValueSyncScheduler::new()),
+            virtual_allocation_query: Mutex::new(_virtual_allocation_query),
+            memory_pinner: Mutex::new(None),
+            frame_sink: Arc::new(Mutex::new(None)),
             xbox_vm_mapper: Mutex::new(None),
             uma_importer,
             buffer_addrs,
@@ -1350,15 +1409,15 @@ pub(crate) fn new_command_queue_for_device(
             readback_flusher: Mutex::new(None),
             has_async_readback: AtomicBool::new(false),
             presented_frames: AtomicU64::new(0),
-            last_drawn_rtv0: Mutex::new(None),
+            last_drawn_rtv0: Arc::new(Mutex::new(None)),
             created_at: Instant::now(),
-            sync_cmd_pool: Mutex::new(Vec::new()),
-            timeline: Mutex::new(None),
-            has_timeline: AtomicBool::new(false),
-            writes: QueueWrites::default(),
+            sync_cmd_pool: Arc::new(Mutex::new(Vec::new())),
+            timeline: Arc::new(Mutex::new(None)),
+            has_timeline: Arc::new(AtomicBool::new(false)),
+            writes: Arc::new(QueueWrites::default()),
             chunk_chain_fence: Mutex::new(None),
             frame_pacer: Mutex::new(None),
-            rt_timestamps: Mutex::new(None),
+            rt_timestamps: Arc::new(Mutex::new(None)),
             com_this: AtomicUsize::new(0),
             device: Default::default(),
         },

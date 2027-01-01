@@ -35,6 +35,7 @@ const COMPLETION_WAIT_POLL_NS: u64 = 50_000_000;
 /// pending scratch buffers, or discarding queued `B4G4R4A4` readbacks.
 pub(super) const COMPLETION_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Clone)]
 pub(super) struct QueuedBopWrite {
     pub(super) write: PendingBottomOfPipeWrite,
     pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,

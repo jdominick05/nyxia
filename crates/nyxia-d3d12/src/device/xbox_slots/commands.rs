@@ -227,6 +227,19 @@ unsafe fn xbox_create_command_queue_x_inner(
     queue
         .state
         .set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));
+    queue
+        .state
+        .set_rt_timestamps(Some(Arc::clone(&dev.state.rt_timestamps)));
+    queue.state.set_guest_memory_access(
+        dev.state.virtual_allocation_query.clone(),
+        dev.state.memory_pinner.clone(),
+    );
+    // SAFETY: Unique freshly created `ComPtr` not yet exposed to any other thread.
+    unsafe {
+        (*queue.as_ptr())
+            .state
+            .set_value_sync_scheduler(Arc::clone(&dev.state.value_sync_scheduler));
+    }
     note_queue_device(queue.as_void_ptr(), this);
     return_device_child(this, queue, riid_ptr, ppv_queue)
 }

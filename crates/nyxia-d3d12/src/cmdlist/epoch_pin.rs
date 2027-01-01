@@ -138,7 +138,7 @@ pub(super) fn resolve_buffer_for_recording<'a>(
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        cmd = rec.active_segment_id_pinned()?;
+        cmd = rec.active_segment_id_pinned(&*obj.state.host)?;
         if let Some(Ok(handle)) = res.try_buffer_handle_fast() {
             return Some((rec, cmd, handle));
         }
@@ -190,7 +190,7 @@ pub(super) fn resolve_two_buffers_for_recording<'a>(
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        cmd = rec.active_segment_id_pinned()?;
+        cmd = rec.active_segment_id_pinned(&*obj.state.host)?;
         if let (Some(Ok(d)), Some(Ok(s))) =
             (dst.try_buffer_handle_fast(), src.try_buffer_handle_fast())
         {

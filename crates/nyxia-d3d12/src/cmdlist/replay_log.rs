@@ -515,6 +515,29 @@ pub(crate) enum ReplayOpRef<'a> {
 }
 
 impl ReplayOpRef<'_> {
+    /// Returns `true` when this operation represents actual GPU work or ordering (not pure
+    /// pipeline/root/descriptor/IA/RS/OM state setup).
+    pub(super) const fn is_gpu_work(self) -> bool {
+        !matches!(
+            self,
+            ReplayOpRef::SetDescriptorHeaps(_)
+                | ReplayOpRef::BindGraphicsPipeline(_)
+                | ReplayOpRef::BindComputePipeline(_)
+                | ReplayOpRef::SetRootConstants { .. }
+                | ReplayOpRef::SetVaTableRootConstants { .. }
+                | ReplayOpRef::SetRootDescriptor(_)
+                | ReplayOpRef::SetMutatingRootDescriptor(_)
+                | ReplayOpRef::SetDescriptorTable { .. }
+                | ReplayOpRef::SetViewports(_)
+                | ReplayOpRef::SetScissors(_)
+                | ReplayOpRef::SetBlendFactor(_)
+                | ReplayOpRef::SetStencilReference(_)
+                | ReplayOpRef::SetDepthBounds(_, _)
+                | ReplayOpRef::SetVertexBuffers { .. }
+                | ReplayOpRef::SetIndexBuffer(_)
+        )
+    }
+
     /// Privacy-safe static command-list operation name for first-error attribution.
     pub(super) const fn op_name(self) -> &'static str {
         match self {
@@ -1150,6 +1173,94 @@ impl ReplayLog {
             segments,
             arena: self.arena.clone(),
         }
+    }
+
+    /// Snapshot segments for value-sync replay, keeping every segment that either has recorded ops
+    /// (`len > 0`) or has `keep_mask[idx] == true` (e.g. a wait-only or BOP-only segment).
+    ///
+    /// Returns `(snapshot, original_segment_indices)` so callers can pair each emitted replay
+    /// segment with its per-segment `value_waits` and `bop_writes`.
+    pub(crate) fn snapshot_segments_for_sync_replay(
+        &self,
+        default_kind: CommandListKind,
+        keep_mask: &[bool],
+    ) -> (ReplaySnapshot, Vec<usize>) {
+        if self.segments.is_empty() {
+            if self.is_empty() {
+                let kept: Vec<usize> = keep_mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &k)| k.then_some(i))
+                    .collect();
+                if kept.is_empty() {
+                    return (
+                        ReplaySnapshot {
+                            ops: Vec::new(),
+                            segments: vec![SegmentSpan {
+                                kind: default_kind,
+                                start: 0,
+                                len: 0,
+                            }],
+                            arena: ReplayArena::default(),
+                        },
+                        vec![0],
+                    );
+                }
+                let segments = vec![
+                    SegmentSpan {
+                        kind: default_kind,
+                        start: 0,
+                        len: 0,
+                    };
+                    kept.len()
+                ];
+                return (
+                    ReplaySnapshot {
+                        ops: Vec::new(),
+                        segments,
+                        arena: ReplayArena::default(),
+                    },
+                    kept,
+                );
+            }
+            return (
+                ReplaySnapshot {
+                    ops: self.ops.clone(),
+                    segments: vec![SegmentSpan {
+                        kind: default_kind,
+                        start: 0,
+                        len: u32::try_from(self.ops.len())
+                            .expect("replay op count exceeded u32::MAX"),
+                    }],
+                    arena: self.arena.clone(),
+                },
+                vec![0],
+            );
+        }
+        let mut segments = Vec::with_capacity(self.segments.len());
+        let mut orig_indices = Vec::with_capacity(self.segments.len());
+        for (idx, seg) in self.segments.iter().copied().enumerate() {
+            if seg.len > 0 || keep_mask.get(idx).copied().unwrap_or(false) {
+                segments.push(seg);
+                orig_indices.push(idx);
+            }
+        }
+        if segments.is_empty() {
+            segments.push(SegmentSpan {
+                kind: default_kind,
+                start: 0,
+                len: 0,
+            });
+            orig_indices.push(0);
+        }
+        (
+            ReplaySnapshot {
+                ops: self.ops.clone(),
+                segments,
+                arena: self.arena.clone(),
+            },
+            orig_indices,
+        )
     }
 
     /// Snapshot the flat operation stream together with its payload arena for frame inspection.

@@ -64,6 +64,7 @@ use crate::types::{
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_UNKNOWN,
 };
+#[cfg(test)]
 use gantry_host_api::command::CommandListKind;
 #[cfg(test)]
 use gantry_host_api::command::{
@@ -107,6 +108,11 @@ use replay::replay_ops_timed;
 #[cfg(test)]
 use replay::replay_ops_with_boundary_and_va;
 
+#[cfg(test)]
+pub(crate) use barriers::{
+    xbox_cmdlist_ext_slot_71, xbox_cmdlist_ext_slot_72, xbox_cmdlist_ext_slot_73,
+    xbox_cmdlist_ext_slot_74,
+};
 pub(crate) use lifecycle::{
     new_closed_command_list_with_reaper_and_timeline,
     new_closed_xbox_command_list_with_uma_allocator_reaper_and_timeline,
@@ -129,7 +135,7 @@ pub(crate) use readback::{
 pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::recheck_loop3_late_writes;
 pub(crate) use recording::{Bindings, PendingCompute, PendingTable, SkipTextures};
-pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy};
+pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, PendingValueWait};
 pub(crate) use replay::ReplayEpochPinGuard;
 #[cfg(test)]
 pub(crate) use replay::replay_ops_with_boundary;
@@ -260,6 +266,13 @@ pub(super) unsafe fn ffi_read_opt_aligned<T: Copy>(ptr: *const T) -> Option<Opti
 ///
 /// Mirrors only decoded, bounded scalar state observed on live console command-list calls. It
 /// contains no guest pointers or raw addresses and has no setter; tracked values and counters
+/// Owned one-shot replay command-list segment paired with its value-sync metadata.
+pub(crate) struct MaterializedSyncSegment {
+    pub(crate) id: CommandListId,
+    pub(crate) value_waits: Vec<PendingValueWait>,
+    pub(crate) bop_writes: Vec<PendingBottomOfPipeWrite>,
+}
+
 /// are cleared on list creation, `Reset`, and `ClearState`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct XboxCmdlistExtStateSnapshot {
@@ -402,6 +415,66 @@ impl CommandListState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .has_split_compute_segments
+    }
+
+    /// Return whether any segment in this command list holds a `PendingValueWait`.
+    pub(crate) fn has_value_waits(&self) -> bool {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.has_value_sync && guard.segments.iter().any(|s| !s.value_waits.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_fill_marker_for_test(&self, buf: BufferId, marker: u32) {
+        let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let cmd = rec
+            .active_segment_id_pinned(&*self.host)
+            .expect("active seg");
+        let fill = gantry_host_api::command::BufferFill {
+            buffer: buf,
+            offset: 0,
+            size: 16,
+            data: marker,
+        };
+        self.host.fill_buffer(cmd, &fill).expect("fill_buffer");
+        rec.push_replay_op(ReplayOpRef::FillBuffer(&fill));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_segments_summary_for_test(&self) -> (usize, Vec<(usize, usize)>, bool) {
+        let rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let counts = rec
+            .segments
+            .iter()
+            .map(|s| (s.value_waits.len(), s.bop_writes.len()))
+            .collect();
+        (
+            rec.segments.len(),
+            counts,
+            rec.seal_segment_before_next_work,
+        )
+    }
+
+    /// Snapshot Xbox placed texture state transitions without mutating tracked state yet.
+    pub(crate) fn snapshot_xbox_texture_transitions(
+        &self,
+    ) -> Vec<(
+        Arc<crate::resource::XboxTextureGuestBacking>,
+        Option<u32>,
+        gantry_host_api::resource::ResourceState,
+    )> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_xbox_texture_transitions.clone()
+    }
+
+    /// Snapshot per-resource subresource-0 texture state transitions without mutating state yet.
+    pub(crate) fn snapshot_texture_state_transitions(
+        &self,
+    ) -> Vec<(
+        Weak<ResourceInner>,
+        gantry_host_api::resource::ResourceState,
+    )> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_texture_state_transitions.clone()
     }
 
     /// Return whether this command list holds temporary scratch buffers or slot-148 inline upload
@@ -1032,6 +1105,144 @@ impl CommandListState {
         ))
     }
 
+    /// Materialize every segment of a closed command list into fresh one-shot replay command lists
+    /// paired with each segment's `value_waits` and `bop_writes` so the `ValueSyncScheduler` can
+    /// defer and execute phases independently across queues without aliasing the command list's
+    /// recorded segments.
+    pub(crate) fn materialize_sync_segments_for_submit(
+        &self,
+    ) -> GpuResult<(
+        Vec<MaterializedSyncSegment>,
+        Option<u64>,
+        Vec<VaTableUpload>,
+        ReplayEpochPinGuard,
+    )> {
+        let (snapshot, seg_sync, total_ops, empty, boundary_heaps, device_timeline) = {
+            let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.closed {
+                return Err(GpuError::InvalidArgument("command list is not closed"));
+            }
+            let device_timeline = guard.device_timeline.clone().or_else(|| {
+                self.shadow_arena
+                    .get()
+                    .and_then(|sa| sa.device_timeline().cloned())
+            });
+            let default_kind = guard
+                .segments
+                .first()
+                .map(|s| s.kind)
+                .unwrap_or_else(|| default_kind_for_type(guard.list_type));
+            let keep_mask: Vec<bool> = guard
+                .segments
+                .iter()
+                .map(|s| !s.value_waits.is_empty() || !s.bop_writes.is_empty())
+                .collect();
+            let (snapshot, orig_indices) = guard
+                .replay_log
+                .snapshot_segments_for_sync_replay(default_kind, &keep_mask);
+            let seg_sync: Vec<(Vec<PendingValueWait>, Vec<PendingBottomOfPipeWrite>)> =
+                orig_indices
+                    .into_iter()
+                    .map(|idx| match guard.segments.get(idx) {
+                        Some(seg) => (seg.value_waits.clone(), seg.bop_writes.clone()),
+                        None => (Vec::new(), Vec::new()),
+                    })
+                    .collect();
+            let total_ops = snapshot.total_ops();
+            let empty = total_ops == 0;
+            let boundary_heaps = if crate::frame_inspect::is_capturing()
+                && crate::frame_inspect::has_watched_textures()
+            {
+                Some(self.collect_heaps_for_ops(snapshot.iter(), &guard))
+            } else {
+                None
+            };
+            (
+                snapshot,
+                seg_sync,
+                total_ops,
+                empty,
+                boundary_heaps,
+                device_timeline,
+            )
+        };
+        let mut replay_epoch_guard = ReplayEpochPinGuard::pin(device_timeline);
+        if self.rt_control.timestamps_enabled() {
+            replay_epoch_guard.rt_collector = self.rt_timestamps.clone();
+        }
+        let host = &*self.host;
+        let mut injector = match boundary_heaps.as_ref() {
+            Some(heaps) => crate::frame_inspect::begin_boundary_injection(&self.host, heaps),
+            None => None,
+        };
+        let mut out: Vec<MaterializedSyncSegment> = Vec::with_capacity(snapshot.segment_count());
+        let mut va_uploads: Vec<VaTableUpload> = Vec::new();
+        for (pos, (kind, ops)) in snapshot.segments().enumerate() {
+            let id = match host.create_command_list(kind) {
+                Ok(id) => id,
+                Err(e) => {
+                    for prev in out {
+                        host.destroy_command_list(prev.id);
+                    }
+                    trace_cmdlist_resubmit(
+                        total_ops,
+                        empty,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    return Err(e);
+                }
+            };
+            let shadow_mode = self.rt_control.diag_psb_uma_mode()
+                == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+            let anchors_enabled = self.rt_control.diag_shadow_anchors_enabled();
+            let rt_timer = replay_epoch_guard
+                .rt_collector
+                .as_deref()
+                .map(|c| rt_replay::ReplayRtTimer::new(c, &mut replay_epoch_guard.rt_slots));
+            let replay_res = replay_ops_timed(
+                host,
+                id,
+                kind,
+                ops,
+                &mut injector,
+                self.va_table.as_deref(),
+                Some(&mut va_uploads),
+                self.shadow_arena.get().map(Arc::as_ref),
+                shadow_mode,
+                anchors_enabled,
+                rt_timer,
+            );
+            if let Err(e) = replay_res {
+                host.destroy_command_list(id);
+                for prev in out {
+                    host.destroy_command_list(prev.id);
+                }
+                trace_cmdlist_resubmit(
+                    total_ops,
+                    empty,
+                    crate::trace::classify_host_pipeline_error(&e),
+                );
+                return Err(e);
+            }
+            let (value_waits, bop_writes) = seg_sync
+                .get(pos)
+                .cloned()
+                .unwrap_or_else(|| (Vec::new(), Vec::new()));
+            out.push(MaterializedSyncSegment {
+                id,
+                value_waits,
+                bop_writes,
+            });
+        }
+        trace_cmdlist_resubmit(total_ops, empty, "ok");
+        Ok((
+            out,
+            injector.map(|i| i.finish()),
+            va_uploads,
+            replay_epoch_guard,
+        ))
+    }
+
     /// Return a read-only snapshot of tracked Xbox extension slot 131/132 state.
     #[must_use]
     pub fn xbox_ext_state_snapshot(&self) -> XboxCmdlistExtStateSnapshot {
@@ -1148,6 +1359,8 @@ impl Drop for CommandListState {
             guard.pending_xbox_texture_transitions.clear();
             guard.pending_texture_state_transitions.clear();
             guard.pending_bop_writes.clear();
+            guard.seal_segment_before_next_work = false;
+            guard.has_value_sync = false;
             guard.pending_uma_copies.clear();
             guard.pending_query_resolves.clear();
             guard.bound_table_ranges.clear();

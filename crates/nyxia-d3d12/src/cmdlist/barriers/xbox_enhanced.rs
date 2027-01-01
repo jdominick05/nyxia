@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::super::epoch_pin::EpochForLookup;
-use super::super::recording::PendingBottomOfPipeWrite;
+use super::super::recording::{PendingBottomOfPipeWrite, PendingValueWait};
 use super::super::roots::ffi_array;
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 use super::dual_plane::{apply_dual_transition_range, sync_dual_plane_depth_to_storage};
@@ -43,7 +43,7 @@ fn buffer_barrier_states(barrier: &D3D12_BUFFER_BARRIER) -> Option<(ResourceStat
 
 nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList::Write32BitValueBottomOfPipeX` handler (slot 71).
-pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_71(
+pub(crate) unsafe extern "win64" fn xbox_cmdlist_ext_slot_71(
     this: *mut c_void,
     address: usize,
     value: usize,
@@ -55,7 +55,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_71(
 
 nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList::Write64BitValueBottomOfPipeX` handler (slot 72).
-pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_72(
+pub(crate) unsafe extern "win64" fn xbox_cmdlist_ext_slot_72(
     this: *mut c_void,
     address: usize,
     value: usize,
@@ -67,25 +67,45 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_72(
 
 nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList::Wait32BitValueX` handler (slot 73).
-pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_73(
+///
+/// Win64 ABI: `(this, address, compare_op, value)` where `compare_op` is a standard
+/// `D3D12_COMPARISON_FUNC` (`1..=8`).
+pub(crate) unsafe extern "win64" fn xbox_cmdlist_ext_slot_73(
     this: *mut c_void,
     address: usize,
-    _value: usize,
-    flags: usize,
+    compare_op: usize,
+    value: usize,
 ) -> HRESULT {
-    validate_xbox_value_wait(73, this, address as u64, flags as u32, 4)
+    record_xbox_value_wait(
+        73,
+        this,
+        address as u64,
+        compare_op as u32,
+        value as u64,
+        false,
+    )
 }
 }
 
 nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList::Wait64BitValueX` handler (slot 74).
-pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_74(
+///
+/// Win64 ABI: `(this, address, compare_op, value)` where `compare_op` is a standard
+/// `D3D12_COMPARISON_FUNC` (`1..=8`).
+pub(crate) unsafe extern "win64" fn xbox_cmdlist_ext_slot_74(
     this: *mut c_void,
     address: usize,
-    _value: usize,
-    flags: usize,
+    compare_op: usize,
+    value: usize,
 ) -> HRESULT {
-    validate_xbox_value_wait(74, this, address as u64, flags as u32, 8)
+    record_xbox_value_wait(
+        74,
+        this,
+        address as u64,
+        compare_op as u32,
+        value as u64,
+        true,
+    )
 }
 }
 
@@ -194,7 +214,14 @@ fn record_xbox_bop_write(
             );
             return E_INVALIDARG;
         }
+        if let Some(seg_idx) = rec.ensure_segment_index_for_bop_write(&*obj.state.host)
+            && let Some(seg) = rec.segments.get_mut(seg_idx)
+        {
+            seg.bop_writes.push(write);
+        }
         rec.pending_bop_writes.push(write);
+        rec.seal_segment_before_next_work = true;
+        rec.has_value_sync = true;
     }
     trace_xbox_ext_slot_status(
         slot,
@@ -205,13 +232,17 @@ fn record_xbox_bop_write(
     S_OK
 }
 
-fn validate_xbox_value_wait(
+const MAX_UNKNOWN_COMPARE_OP_WARNINGS: u64 = 8;
+
+fn record_xbox_value_wait(
     slot: u32,
     this: *mut c_void,
     address: u64,
-    flags: u32,
-    align: u64,
+    compare_op: u32,
+    value: u64,
+    is_64: bool,
 ) -> HRESULT {
+    static UNKNOWN_OP_WARNINGS: AtomicU64 = AtomicU64::new(0);
     if !is_active_cmdlist(this) {
         let label = if this.is_null() {
             "null"
@@ -221,19 +252,71 @@ fn validate_xbox_value_wait(
         trace_xbox_ext_slot_status(slot, label, String::new, E_INVALIDARG);
         return E_INVALIDARG;
     }
+    let align = if is_64 { 8u64 } else { 4u64 };
     if address == 0 || !address.is_multiple_of(align) || usize::try_from(address).is_err() {
         trace_xbox_ext_slot_status(
             slot,
             "live",
-            || format!(", addr=invalid, flags={flags:#010x}"),
+            || format!(", addr=invalid, op={compare_op}"),
             E_INVALIDARG,
         );
         return E_INVALIDARG;
     }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let cmp_value = if is_64 {
+        value
+    } else {
+        u64::from(value as u32)
+    };
+    if !(1..=8).contains(&compare_op) {
+        if UNKNOWN_OP_WARNINGS.fetch_add(1, Ordering::Relaxed) < MAX_UNKNOWN_COMPARE_OP_WARNINGS {
+            eprintln!(
+                "[nyxia-d3d12] ID3D12GraphicsCommandListX.ext_slot[{slot}] unrecognized compare_op={compare_op}; skipping wait (fail-open)"
+            );
+        }
+        trace_xbox_ext_slot_status(
+            slot,
+            "live",
+            || format!(", width={}, op={compare_op}, skipped=unknown_op", align * 8),
+            S_OK,
+        );
+        return S_OK;
+    }
+    let wait = PendingValueWait {
+        address,
+        compare_op,
+        value: cmp_value,
+        is_64,
+    };
+    {
+        let mut rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if rec.closed {
+            trace_xbox_ext_slot_status(
+                slot,
+                "live",
+                || format!(", state=closed, op={compare_op}"),
+                E_INVALIDARG,
+            );
+            return E_INVALIDARG;
+        }
+        if let Some(seg_idx) = rec.ensure_segment_index_for_value_wait(&*obj.state.host)
+            && let Some(seg) = rec.segments.get_mut(seg_idx)
+        {
+            seg.value_waits.push(wait);
+            rec.has_value_sync = true;
+        }
+    }
     trace_xbox_ext_slot_status(
         slot,
         "live",
-        || format!(", width={}, order=fifo, flags={flags:#010x}", align * 8),
+        || format!(", width={}, op={compare_op}, order=value_sync", align * 8),
         S_OK,
     );
     S_OK
@@ -502,7 +585,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             rec.end_pass_if_active(&*obj.state.host);
-            if let Some(cmd) = rec.active_segment_id_pinned() {
+            if let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) {
                 queue.emit_all(&*obj.state.host, &mut rec, cmd);
             }
         }
@@ -536,7 +619,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(mut cmd) = rec.active_segment_id_pinned() else {
+    let Some(mut cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return S_OK;
     };
     let ops_before = rec.replay_op_len();

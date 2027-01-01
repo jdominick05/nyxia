@@ -749,7 +749,9 @@ fn all_replay_op_variants_submitted_three_times_emit_identical_host_calls() {
 
     {
         let mut rec = cl.state.recording.lock().unwrap();
-        let gfx_cmd = rec.active_segment_id_pinned().expect("graphics segment");
+        let gfx_cmd = rec
+            .active_segment_id_pinned(&*host_dyn)
+            .expect("graphics segment");
 
         let emit = |rec: &mut crate::cmdlist::recording::Recording,
                     cmd: CommandListId,

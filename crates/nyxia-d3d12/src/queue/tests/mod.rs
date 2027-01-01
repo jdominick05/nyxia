@@ -1,4 +1,5 @@
 mod signal_order;
+mod value_sync_tests;
 
 use super::{
     QUEUE_DIAG_ERROR_TEXT_MAX_CHARS, QUEUE_SUBMIT_TRACE_CAP, QUEUE_SUBMIT_WARN_CAP,
