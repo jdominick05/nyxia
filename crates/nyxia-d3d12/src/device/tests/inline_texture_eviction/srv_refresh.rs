@@ -515,3 +515,240 @@ fn register_srv_view_if_tracked_tracks_only_after_enable_and_handles_view_desc_i
     assert_eq!(tracked[0].requested_desc.base_mip, 0);
     assert_eq!(tracked[0].requested_desc.mip_count, 4);
 }
+
+#[test]
+fn rebind_partial_write_failure_scrubs_to_null_or_refuses_retire_without_uaf() {
+    use crate::heap::RebindOutcome;
+
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = make_xbox_test_device(Arc::clone(&host));
+    let cache = &dev.state.xbox_inline_textures;
+    let descriptors = &dev.state.descriptors;
+    let (heap, host_heap) = test_cbv_srv_uav_heap(&dev, &host, 8);
+    let rd = make_2d_mip_texture_desc(128, 128, 4);
+    let (entry, _, _) =
+        resolve_or_create_xbox_texture(&dev.state, &rd, 0x70_0000, DXGI_FORMAT_UNKNOWN, false)
+            .expect("inline texture");
+
+    let null_desc = Descriptor::Buffer(BufferView::raw(0, 0));
+
+    // Subcase A: `new_view` write fails on slot 1, null scrub succeeds -> slot 1 nulled,
+    // `old_view` safely retired, and next `sync_heap_range` restores `new_view`.
+    let (v0_a, req_a) = create_mip_view(&*host, entry.texture_id, 0, 4);
+    let (v2_a, _) = create_mip_view(&*host, entry.texture_id, 2, 2);
+    assert!(write_shader_descriptor(
+        &dev.state,
+        &heap,
+        0,
+        Descriptor::Texture(v0_a)
+    ));
+    assert!(write_shader_descriptor(
+        &dev.state,
+        &heap,
+        1,
+        Descriptor::Texture(v0_a)
+    ));
+    cache.register_srv_view(entry.texture_id, v0_a, req_a, 0);
+    let _ = raw.take_write_descs();
+
+    raw.set_write_filter(Some(Box::new(move |first, descs| {
+        let covers_slot1 = first <= 1 && first + (descs.len() as u32) > 1;
+        !(covers_slot1 && descs.contains(&Descriptor::Texture(v2_a)))
+    })));
+    assert_eq!(
+        descriptors.rebind_texture_view_and_retire(&*host, v0_a, v2_a),
+        RebindOutcome::ReboundAndRetired(1)
+    );
+    raw.set_write_filter(None);
+    assert!(descriptors.is_texture_view_retired(v0_a));
+    {
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            slots[0],
+            CpuDescriptorSlot::Shader(Descriptor::Texture(v2_a))
+        );
+        assert_eq!(slots[1], CpuDescriptorSlot::Shader(null_desc));
+    }
+    // Next sync re-resolves slot 1's unchanged guest token to v2_a.
+    let _ = raw.take_write_descs();
+    assert!(descriptors.sync_heap_range(&*host, &heap, 1, 1, "test"));
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[1],
+        CpuDescriptorSlot::Shader(Descriptor::Texture(v2_a))
+    );
+    assert_eq!(
+        raw.take_write_descs(),
+        vec![(host_heap, 1, vec![Descriptor::Texture(v2_a)])]
+    );
+
+    // Subcase B: BOTH `new_view` AND `null_desc` fail on slot 3 -> `PartialUnscrubbed`,
+    // `old_view` is NOT retired and NOT destroyed by `reap_completed`!
+    let (entry_b, _, _) =
+        resolve_or_create_xbox_texture(&dev.state, &rd, 0x71_0000, DXGI_FORMAT_UNKNOWN, false)
+            .expect("inline texture b");
+    let (v0_b, req_b) = create_mip_view(&*host, entry_b.texture_id, 0, 4);
+    assert!(write_shader_descriptor(
+        &dev.state,
+        &heap,
+        2,
+        Descriptor::Texture(v0_b)
+    ));
+    assert!(write_shader_descriptor(
+        &dev.state,
+        &heap,
+        3,
+        Descriptor::Texture(v0_b)
+    ));
+    cache.register_srv_view(entry_b.texture_id, v0_b, req_b, 0);
+
+    // Fail any write touching slot 3 (both new_view and null_desc).
+    raw.set_write_filter(Some(Box::new(|first, descs| {
+        !(first <= 3 && first + (descs.len() as u32) > 3)
+    })));
+    let refreshed = cache.refresh_srv_views_for_texture(
+        &*host,
+        descriptors,
+        entry_b.texture_id,
+        |base, count| effective_resident_mip_range(base, count, |m| m >= 2),
+    );
+    raw.set_write_filter(None);
+    assert_eq!(refreshed, 1);
+    let v2_b = cache.tracked_srv_views_for_texture(entry_b.texture_id)[0].view_id;
+    assert_ne!(v2_b, v0_b);
+    // old_view MUST remain unretired and NOT destroyed even after reap_completed!
+    assert!(!descriptors.is_texture_view_retired(v0_b));
+    assert_eq!(cache.pending_retired_view_count(), 0);
+    let _ = cache.reap_completed(&*host);
+    assert!(!raw.destroyed_views().contains(&v0_b));
+    assert!(!raw.destroyed_views().contains(&v2_b));
+    // Both live slots reflect reality: slot 2 -> v2_b, slot 3 still holds v0_b.
+    {
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            slots[2],
+            CpuDescriptorSlot::Shader(Descriptor::Texture(v2_b))
+        );
+        assert_eq!(
+            slots[3],
+            CpuDescriptorSlot::Shader(Descriptor::Texture(v0_b))
+        );
+    }
+    // Both v0_b and v2_b stay retained on the entry for teardown/eviction.
+    assert_eq!(cache.live_view_count_for_texture(entry_b.texture_id), 2);
+}
+
+#[test]
+fn concurrent_eviction_during_refresh_scrubs_orphans_and_advances_pending_tickets() {
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = make_xbox_test_device(Arc::clone(&host));
+    let cache = &dev.state.xbox_inline_textures;
+    let descriptors = &dev.state.descriptors;
+    let timeline = &dev.state.device_timeline;
+    let fence = host.create_fence(0).expect("fence");
+    let queue = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
+    timeline.register_queue(&queue);
+
+    let (heap, _) = test_cbv_srv_uav_heap(&dev, &host, 4);
+    let rd = make_2d_mip_texture_desc(128, 128, 4);
+    let null_slot = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)));
+
+    // Interleaving A: pending entry already extracted/gone -> `finish_refreshed_view` scrubs
+    // `new_view` from live heaps/tokens and retires it behind a fresh post-scrub snapshot.
+    let (tex_a, _, _) =
+        resolve_or_create_xbox_texture(&dev.state, &rd, 0x80_0000, DXGI_FORMAT_UNKNOWN, false)
+            .expect("tex_a");
+    let (v_orphan, _) = create_mip_view(&*host, tex_a.texture_id, 2, 2);
+    assert!(write_shader_descriptor(
+        &dev.state,
+        &heap,
+        0,
+        Descriptor::Texture(v_orphan)
+    ));
+    let gone_tex_id = tex_a.texture_id;
+    // Evict and reap tex_a so it is absent from both `entries` and `pending_retired`
+    // (`resolve_or_create_xbox_texture` already triggers a reap pass).
+    cache.set_limits(0, 1);
+    let (_tex_b, _, _) =
+        resolve_or_create_xbox_texture(&dev.state, &rd, 0x81_0000, DXGI_FORMAT_UNKNOWN, false)
+            .expect("tex_b");
+    let _ = cache.reap_completed(&*host);
+    assert!(raw.destroyed_textures().contains(&gone_tex_id));
+    assert_eq!(cache.pending_retire_count(), 0);
+    // Pin an epoch so post-scrub retirement of `v_orphan` waits before destruction.
+    let epoch_a = timeline.pin_recording_epoch();
+    let tickets_a = timeline.snapshot_tickets();
+    // Simulate post-rebind commit discovering the pending entry is already gone.
+    assert!(!cache.finish_refreshed_view(
+        &*host,
+        descriptors,
+        gone_tex_id,
+        v_orphan,
+        v_orphan,
+        2,
+        true,
+        epoch_a,
+        tickets_a,
+    ));
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        null_slot
+    );
+    assert_eq!(cache.pending_retired_view_count(), 1);
+    assert!(!raw.destroyed_views().contains(&v_orphan));
+    timeline.release_recording_epoch(epoch_a);
+    let _ = cache.reap_completed(&*host);
+    assert!(raw.destroyed_views().contains(&v_orphan));
+    assert_eq!(cache.pending_retired_view_count(), 0);
+
+    // Interleaving B: pending entry already armed in `pending_retired` with ticket 0 ->
+    // `finish_refreshed_view` attaches `new_view` AND advances the entry's ticket snapshot so
+    // post-rebind ticket 1 must finish before the entry is destroyed.
+    let (tex_c, _, _) =
+        resolve_or_create_xbox_texture(&dev.state, &rd, 0x82_0000, DXGI_FORMAT_UNKNOWN, false)
+            .expect("tex_c");
+    let (v_old_c, _) = create_mip_view(&*host, tex_c.texture_id, 0, 4);
+    let (v_new_c, _) = create_mip_view(&*host, tex_c.texture_id, 2, 2);
+    assert!(write_shader_descriptor(
+        &dev.state,
+        &heap,
+        1,
+        Descriptor::Texture(v_new_c)
+    ));
+    // Pin epoch while evicting tex_c so it stays armed in `pending_retired` at ticket 0.
+    let evict_epoch = timeline.pin_recording_epoch();
+    let (_tex_d, _, _) =
+        resolve_or_create_xbox_texture(&dev.state, &rd, 0x83_0000, DXGI_FORMAT_UNKNOWN, false)
+            .expect("tex_d");
+    assert_eq!(cache.pending_retire_count(), 1);
+    timeline.release_recording_epoch(evict_epoch);
+    // Now submit ticket 1 after rebind (before reap runs).
+    queue.record_submitted(1);
+    let epoch_c = timeline.current_epoch();
+    let tickets_c = timeline.snapshot_tickets();
+    assert!(!cache.finish_refreshed_view(
+        &*host,
+        descriptors,
+        tex_c.texture_id,
+        v_old_c,
+        v_new_c,
+        2,
+        true,
+        epoch_c,
+        tickets_c,
+    ));
+    // Must NOT destroy while post-rebind ticket 1 is still pending!
+    assert_eq!(cache.reap_completed(&*host), 0);
+    assert!(!raw.destroyed_textures().contains(&tex_c.texture_id));
+    assert!(!raw.destroyed_views().contains(&v_new_c));
+    // Once ticket 1 completes, reap scrubs `v_new_c` and destroys both.
+    host.signal_fence(fence, 1).expect("signal 1");
+    assert_eq!(cache.reap_completed(&*host), 1);
+    assert!(raw.destroyed_textures().contains(&tex_c.texture_id));
+    assert!(raw.destroyed_views().contains(&v_new_c));
+    assert_eq!(
+        heap.slots.read().unwrap_or_else(|p| p.into_inner())[1],
+        null_slot
+    );
+}

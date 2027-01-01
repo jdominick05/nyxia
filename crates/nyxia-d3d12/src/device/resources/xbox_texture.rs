@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use gantry_host_api::resource::{MemoryClass, TextureViewDesc};
 use gantry_host_api::{GpuError, HostGpu, TextureId, TextureViewId};
 
-use crate::heap::DescriptorRegistry;
+use crate::heap::{DescriptorRegistry, RebindOutcome};
 use crate::mem_ledger::{InlineCacheLedger, InlineKeyFields, InlineLedgerEntry};
 use crate::resource::{
     DeferredInlineTextureReaper, DeviceTimeline, TimelineTicketSnapshot, UploadTracker,
@@ -46,6 +46,30 @@ const HOST_OUT_OF_MEMORY: &str = "host-create-out-of-memory";
 /// Upper bound on view invalidation / scrub retry passes so sustained concurrent view
 /// creation cannot spin indefinitely (`#1087`).
 const MAX_SCRUB_PASSES: usize = 4;
+/// Merge `extra` into `existing` by taking the per-queue maximum ticket value.
+fn merge_tickets(existing: &mut TimelineTicketSnapshot, extra: &TimelineTicketSnapshot) {
+    for (queue, val) in extra {
+        if let Some((_, cur)) = existing.iter_mut().find(|(q, _)| q.ptr_eq(queue)) {
+            *cur = (*cur).max(*val);
+        } else {
+            existing.push((queue.clone(), *val));
+        }
+    }
+}
+
+/// Clears `inner.refreshing_texture` on drop so an active SRV refresh always releases its pin
+/// against concurrent LRU eviction and pending-entry extraction.
+struct RefreshingTextureGuard<'a> {
+    cache: &'a InlineTextureCache,
+}
+
+impl Drop for RefreshingTextureGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.cache.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.refreshing_texture = None;
+    }
+}
+
 /// Whether two snapshots wait for the same tickets of the same queues.
 fn same_tickets(a: &TimelineTicketSnapshot, b: &TimelineTicketSnapshot) -> bool {
     a.len() == b.len()
@@ -218,6 +242,9 @@ struct InlineTextureCacheInner {
     /// their requested non-storage texture SRVs for dynamic mip-floor refresh. Empty for
     /// non-opted-in inline textures (zero overhead).
     tracked_srv_views: HashMap<TextureId, Vec<TrackedSrvView>>,
+    /// Texture whose SRVs are currently being rebound outside `inner`; skipped by LRU eviction
+    /// and pending-entry extraction until the refresh finishes committing.
+    refreshing_texture: Option<TextureId>,
     live_bytes: u64,
     pending_retired: Vec<PendingRetiredInlineTexture>,
     pending_retired_views: Vec<PendingRetiredInlineView>,
@@ -322,6 +349,7 @@ impl InlineTextureCache {
                 lru: BTreeMap::new(),
                 by_texture_id: HashMap::new(),
                 tracked_srv_views: HashMap::new(),
+                refreshing_texture: None,
                 live_bytes: 0,
                 pending_retired: Vec::new(),
                 pending_retired_views: Vec::new(),
@@ -675,6 +703,14 @@ impl InlineTextureCache {
             if oldest_key == key {
                 break;
             }
+            if inner.refreshing_texture.is_some_and(|tex_id| {
+                inner
+                    .entries
+                    .get(&oldest_key)
+                    .is_some_and(|e| e.entry.texture_id == tex_id)
+            }) {
+                break;
+            }
             let Some((victim, _)) = self.retire_entry(&mut inner, oldest_key) else {
                 inner.lru.remove(&oldest_tick);
                 continue;
@@ -913,8 +949,8 @@ impl InlineTextureCache {
                 continue;
             };
             let still_live = {
-                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                !inner.closed
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let live = !inner.closed
                     && !inner.quiesce_failed
                     && inner.by_texture_id.contains_key(&texture_id)
                     && inner
@@ -925,76 +961,152 @@ impl InlineTextureCache {
                                 item.view_id == tracked.view_id
                                     && item.applied_base_mip == tracked.applied_base_mip
                             })
-                        })
+                        });
+                if live {
+                    inner.refreshing_texture = Some(texture_id);
+                }
+                live
             };
             if !still_live {
                 host.destroy_texture_view(new_view);
                 continue;
             }
-            let Some(_slots_rebound) =
-                descriptors.rebind_texture_view_and_retire(host, tracked.view_id, new_view)
-            else {
-                host.destroy_texture_view(new_view);
-                continue;
+            let _refreshing_guard = RefreshingTextureGuard { cache: self };
+            let outcome =
+                descriptors.rebind_texture_view_and_retire(host, tracked.view_id, new_view);
+            let retire_old_view = match outcome {
+                RebindOutcome::Refused => {
+                    host.destroy_texture_view(new_view);
+                    continue;
+                }
+                RebindOutcome::ReboundAndRetired(_) => true,
+                RebindOutcome::PartialUnscrubbed(_) => false,
             };
             // Strict `DeviceTimeline` invariant: read `current_epoch()` BEFORE `snapshot_tickets()`.
             let retire_epoch = self.timeline.current_epoch();
             let tickets = self.timeline.snapshot_tickets();
-            let mut moved_to_retired = false;
+            if self.finish_refreshed_view(
+                host,
+                descriptors,
+                texture_id,
+                tracked.view_id,
+                new_view,
+                new_base_mip,
+                retire_old_view,
+                retire_epoch,
+                tickets,
+            ) {
+                refreshed += 1;
+            }
+        }
+        refreshed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_refreshed_view(
+        &self,
+        host: &dyn HostGpu,
+        descriptors: &DescriptorRegistry,
+        texture_id: TextureId,
+        old_view: TextureViewId,
+        new_view: TextureViewId,
+        new_base_mip: u32,
+        retire_old_view: bool,
+        retire_epoch: u64,
+        tickets: TimelineTicketSnapshot,
+    ) -> bool {
+        let mut moved_to_retired = false;
+        let mut orphaned_after_evict = false;
+        let mut committed_live = false;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.closed || inner.quiesce_failed {
+                orphaned_after_evict = true;
+            } else if let Some(key) = inner.by_texture_id.get(&texture_id).copied()
+                && let Some(entry) = inner.entries.get_mut(&key)
             {
-                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if inner.closed || inner.quiesce_failed {
-                    inner.unindexed_views.push(new_view);
-                } else if let Some(key) = inner.by_texture_id.get(&texture_id).copied()
-                    && let Some(entry) = inner.entries.get_mut(&key)
-                {
-                    if let Some(pos) = entry
-                        .cached_views
-                        .iter()
-                        .position(|&v| v == tracked.view_id)
-                    {
+                if retire_old_view {
+                    if let Some(pos) = entry.cached_views.iter().position(|&v| v == old_view) {
                         entry.cached_views[pos] = new_view;
                     } else {
                         entry.cached_views.push(new_view);
-                    }
-                    if let Some(list) = inner.tracked_srv_views.get_mut(&texture_id)
-                        && let Some(item) =
-                            list.iter_mut().find(|item| item.view_id == tracked.view_id)
-                    {
-                        item.view_id = new_view;
-                        item.applied_base_mip = new_base_mip;
                     }
                     let retire_id = inner.next_retire_id;
                     inner.next_retire_id = inner.next_retire_id.saturating_add(1);
                     inner.pending_retired_views.push(PendingRetiredInlineView {
                         retire_id,
-                        view_id: tracked.view_id,
+                        view_id: old_view,
                         retire_epoch,
                         tickets,
                         reaping: false,
                     });
-                    refreshed += 1;
-                } else if let Some(pending) = inner
-                    .pending_retired
-                    .iter_mut()
-                    .rev()
-                    .find(|p| p.texture_id == texture_id)
-                {
-                    // Texture was concurrently LRU-evicted while rebinding; keep `old_view` in
-                    // `pending.view_ids` (no double-destroy) and attach `new_view` so both scrub
-                    // and destroy with the texture.
-                    pending.view_ids.push(new_view);
-                    moved_to_retired = true;
                 } else {
-                    inner.unindexed_views.push(new_view);
+                    // Partial host-write failure: keep both `old_view` and `new_view` live on the
+                    // entry so neither can be destroyed while still referenced by a host heap slot.
+                    if !entry.cached_views.contains(&old_view) {
+                        entry.cached_views.push(old_view);
+                    }
+                    if !entry.cached_views.contains(&new_view) {
+                        entry.cached_views.push(new_view);
+                    }
                 }
-            }
-            if moved_to_retired {
-                let single = HashSet::from([new_view]);
-                let _ = descriptors.invalidate_texture_view_tokens(&single);
+                if let Some(list) = inner.tracked_srv_views.get_mut(&texture_id)
+                    && let Some(item) = list.iter_mut().find(|item| item.view_id == old_view)
+                {
+                    item.view_id = new_view;
+                    item.applied_base_mip = new_base_mip;
+                }
+                committed_live = true;
+            } else if let Some(pending) = inner
+                .pending_retired
+                .iter_mut()
+                .rev()
+                .find(|p| p.texture_id == texture_id)
+            {
+                // Texture was concurrently evicted while rebinding; keep `old_view` in
+                // `pending.view_ids` (no double-destroy), attach `new_view`, and advance the
+                // pending entry's timeline snapshot so it cannot destroy either view or the
+                // texture before post-rebind work referencing `new_view` finishes.
+                if !pending.view_ids.contains(&new_view) {
+                    pending.view_ids.push(new_view);
+                }
+                if pending.armed {
+                    pending.retire_epoch = pending.retire_epoch.max(retire_epoch);
+                    merge_tickets(&mut pending.tickets, &tickets);
+                    pending.reaping = false;
+                }
+                moved_to_retired = true;
+            } else {
+                // Pending entry was already extracted/destroyed (or cache closed): scrub
+                // `new_view` from all live heaps/tokens outside `inner` and retire it behind a
+                // fresh post-scrub timeline snapshot.
+                orphaned_after_evict = true;
             }
         }
-        refreshed
+        if moved_to_retired {
+            let single = HashSet::from([new_view]);
+            let _ = descriptors.invalidate_texture_view_tokens(&single);
+        } else if orphaned_after_evict {
+            let single = HashSet::from([new_view]);
+            let _ = descriptors.scrub_texture_views(host, &single);
+            let post_epoch = self.timeline.current_epoch();
+            let post_tickets = self.timeline.snapshot_tickets();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.closed || inner.quiesce_failed {
+                inner.unindexed_views.push(new_view);
+            } else {
+                let retire_id = inner.next_retire_id;
+                inner.next_retire_id = inner.next_retire_id.saturating_add(1);
+                inner.pending_retired_views.push(PendingRetiredInlineView {
+                    retire_id,
+                    view_id: new_view,
+                    retire_epoch: post_epoch,
+                    tickets: post_tickets,
+                    reaping: false,
+                });
+            }
+        }
+        committed_live
     }
 
     /// Non-blockingly scrub and destroy any armed retired inline textures whose recording epoch
@@ -1063,7 +1175,7 @@ impl InlineTextureCache {
             let candidates = inner
                 .pending_retired
                 .iter()
-                .filter(|p| p.armed && !p.reaping)
+                .filter(|p| p.armed && !p.reaping && inner.refreshing_texture != Some(p.texture_id))
                 .map(|p| {
                     let same_group = groups.last().is_some_and(|(epoch, tickets)| {
                         *epoch == p.retire_epoch && same_tickets(tickets, &p.tickets)
@@ -1243,9 +1355,14 @@ impl InlineTextureCache {
             } else if ready_ids.is_empty() {
                 return 0;
             } else {
+                let refreshing = inner.refreshing_texture;
                 let mut reaping_ids = HashSet::new();
                 for pending in &mut inner.pending_retired {
-                    if pending.armed && !pending.reaping && ready_ids.contains(&pending.retire_id) {
+                    if pending.armed
+                        && !pending.reaping
+                        && refreshing != Some(pending.texture_id)
+                        && ready_ids.contains(&pending.retire_id)
+                    {
                         pending.reaping = true;
                         reaping_ids.insert(pending.retire_id);
                     }

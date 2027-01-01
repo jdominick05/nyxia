@@ -545,6 +545,20 @@ impl DescriptorTokenTable {
     }
 }
 
+/// Outcome of [`DescriptorRegistry::rebind_texture_view_and_retire`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RebindOutcome {
+    /// Refused before mutating any token or slot (`old_view == new_view` or `new_view` retired).
+    Refused,
+    /// Every live slot referencing `old_view` was rebound to `new_view` or scrubbed to null, and
+    /// `old_view` has been marked retired so it is safe to enqueue for deferred destruction.
+    ReboundAndRetired(usize),
+    /// At least one slot failed both the `new_view` write and the null-scrub fallback, so
+    /// `old_view` was left unretired (must not be destroyed prematurely) while `new_view` may
+    /// already be referenced by tokens or other live slots.
+    PartialUnscrubbed(usize),
+}
+
 /// Authoritative insertion failure for [`DescriptorRegistry::try_insert`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegistryInsertError {
@@ -1988,8 +2002,10 @@ impl DescriptorRegistry {
         old_view: TextureViewId,
         new_view: TextureViewId,
     ) -> usize {
-        self.rebind_texture_view_inner(host, old_view, new_view, false)
-            .unwrap_or(0)
+        match self.rebind_texture_view_inner(host, old_view, new_view, false) {
+            RebindOutcome::Refused => 0,
+            RebindOutcome::ReboundAndRetired(n) | RebindOutcome::PartialUnscrubbed(n) => n,
+        }
     }
 
     /// Atomically retarget every live non-storage texture SRV token and `CBV_SRV_UAV` heap slot
@@ -1998,15 +2014,19 @@ impl DescriptorRegistry {
     /// resurrect `old_view` before timeline-gated destruction.
     ///
     /// Precondition: `old_view` is an exclusively-SRV view being replaced for deferred
-    /// destruction (never shared with a `StorageTexture` descriptor). Returns `None` if
-    /// `old_view == new_view` or `new_view` is already retired; otherwise returns `Some(slots)`
-    /// (which may be `0` if the guest already overwrote every slot holding `old_view`).
+    /// destruction (never shared with a `StorageTexture` descriptor).
+    ///
+    /// If any host slot fails the `new_view` write, it is fail-closed scrubbed to the null
+    /// descriptor (with `last_synced` poisoned so the next sync re-resolves the unchanged token
+    /// to `new_view`). If even the null scrub fails, `old_view` is NOT marked retired and
+    /// [`RebindOutcome::PartialUnscrubbed`] is returned so callers never destroy a view that is
+    /// still live in a host heap slot.
     pub(crate) fn rebind_texture_view_and_retire(
         &self,
         host: &dyn HostGpu,
         old_view: TextureViewId,
         new_view: TextureViewId,
-    ) -> Option<usize> {
+    ) -> RebindOutcome {
         self.rebind_texture_view_inner(host, old_view, new_view, true)
     }
 
@@ -2016,28 +2036,19 @@ impl DescriptorRegistry {
         old_view: TextureViewId,
         new_view: TextureViewId,
         retire_old: bool,
-    ) -> Option<usize> {
+    ) -> RebindOutcome {
         if old_view == new_view {
-            return None;
+            return RebindOutcome::Refused;
         }
         let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
         let snapshot = self.snapshot_cbv_srv_uav_heaps();
-        if retire_old {
-            let mut retired = self
-                .retired_texture_views
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            if retired.contains(&new_view) {
-                return None;
-            }
-            retired.insert(old_view);
-        } else {
+        {
             let retired = self
                 .retired_texture_views
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
             if retired.contains(&new_view) {
-                return None;
+                return RebindOutcome::Refused;
             }
         }
         {
@@ -2045,7 +2056,9 @@ impl DescriptorRegistry {
             table.rebind_texture_view(old_view, new_view);
         }
         let new_desc = Descriptor::Texture(new_view);
+        let null_desc = null_descriptor_for_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         let mut rebound_total = 0usize;
+        let mut has_unscrubbed_old = false;
         for entry in snapshot {
             let _ordered = entry.order.all();
             let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
@@ -2071,8 +2084,9 @@ impl DescriptorRegistry {
             matching.sort_unstable();
             matching.dedup();
             let host_heap = entry.host_heap_id();
-            let accepted: Vec<u32> = if let Some(host_heap) = host_heap {
+            let (accepted, failed): (Vec<u32>, Vec<u32>) = if let Some(host_heap) = host_heap {
                 let mut accepted = Vec::with_capacity(matching.len());
+                let mut failed = Vec::new();
                 let mut i = 0usize;
                 while i < matching.len() {
                     let run_start = matching[i];
@@ -2096,16 +2110,33 @@ impl DescriptorRegistry {
                             if host.write_descriptors(host_heap, s, &[new_desc]).is_ok() {
                                 host.descriptors_written(DescriptorRange::new(host_heap, s, 1));
                                 accepted.push(s);
+                            } else {
+                                failed.push(s);
                             }
                         }
                     }
                     i += run_len as usize;
                 }
-                accepted
+                (accepted, failed)
             } else {
-                matching
+                (matching, Vec::new())
             };
-            if accepted.is_empty() {
+            let mut scrubbed_null: Vec<u32> = Vec::new();
+            if !failed.is_empty() {
+                if let (Some(host_heap), Some(null_desc)) = (host_heap, null_desc) {
+                    for s in failed {
+                        if host.write_descriptors(host_heap, s, &[null_desc]).is_ok() {
+                            host.descriptors_written(DescriptorRange::new(host_heap, s, 1));
+                            scrubbed_null.push(s);
+                        } else {
+                            has_unscrubbed_old = true;
+                        }
+                    }
+                } else {
+                    has_unscrubbed_old = true;
+                }
+            }
+            if accepted.is_empty() && scrubbed_null.is_empty() {
                 continue;
             }
             for &s in &accepted {
@@ -2116,6 +2147,19 @@ impl DescriptorRegistry {
                     }
                 }
             }
+            if let Some(null_desc) = null_desc {
+                for &s in &scrubbed_null {
+                    if let Some(target) = slots.get_mut(s as usize) {
+                        *target = CpuDescriptorSlot::Shader(null_desc);
+                        if host_heap.is_some() {
+                            entry.mark_slot_written(s);
+                        }
+                    }
+                    // Force the next sync to re-resolve the unchanged guest token to `new_view`.
+                    entry.tracking.note_stale(s..s.saturating_add(1));
+                    entry.set_last_synced_word(s, RETIRED_LAST_SYNCED_SENTINEL);
+                }
+            }
             {
                 let mut index = entry
                     .texture_view_slots
@@ -2124,10 +2168,23 @@ impl DescriptorRegistry {
                 for &s in &accepted {
                     apply_texture_view_slot_change(&mut index, s, Some(old_view), Some(new_view));
                 }
+                for &s in &scrubbed_null {
+                    apply_texture_view_slot_change(&mut index, s, Some(old_view), None);
+                }
             }
             rebound_total += accepted.len();
         }
-        Some(rebound_total)
+        if has_unscrubbed_old {
+            return RebindOutcome::PartialUnscrubbed(rebound_total);
+        }
+        if retire_old {
+            let mut retired = self
+                .retired_texture_views
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            retired.insert(old_view);
+        }
+        RebindOutcome::ReboundAndRetired(rebound_total)
     }
 
     /// Mark every [`TextureViewId`] in `dead_views` retired, invalidate their Xbox CPU descriptor

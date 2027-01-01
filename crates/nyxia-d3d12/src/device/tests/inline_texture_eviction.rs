@@ -23,6 +23,7 @@ mod reclaim;
 mod srv_refresh;
 
 type WriteDescriptorsHook = Box<dyn FnOnce(u32, &[Descriptor]) + Send>;
+type WriteDescriptorsFilter = Box<dyn Fn(u32, &[Descriptor]) -> bool + Send + Sync>;
 type DestroyTextureHook = Box<dyn FnOnce() + Send>;
 
 struct DestroyTrackingHost {
@@ -34,6 +35,7 @@ struct DestroyTrackingHost {
     written_ranges: Mutex<Vec<DescriptorRange>>,
     copy_calls: Mutex<Vec<Vec<DescriptorCopy>>>,
     write_hook: Mutex<Option<WriteDescriptorsHook>>,
+    write_filter: Mutex<Option<WriteDescriptorsFilter>>,
     destroy_hook: Mutex<Option<DestroyTextureHook>>,
     /// The next so many `create_texture` calls fail.
     fail_creates: std::sync::atomic::AtomicU32,
@@ -64,6 +66,7 @@ impl DestroyTrackingHost {
             written_ranges: Mutex::new(Vec::new()),
             copy_calls: Mutex::new(Vec::new()),
             write_hook: Mutex::new(None),
+            write_filter: Mutex::new(None),
             destroy_hook: Mutex::new(None),
             fail_creates: std::sync::atomic::AtomicU32::new(0),
             invalid_creates: std::sync::atomic::AtomicBool::new(false),
@@ -83,6 +86,10 @@ impl DestroyTrackingHost {
 
     fn set_write_hook(&self, hook: WriteDescriptorsHook) {
         *self.write_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    fn set_write_filter(&self, filter: Option<WriteDescriptorsFilter>) {
+        *self.write_filter.lock().unwrap_or_else(|p| p.into_inner()) = filter;
     }
 
     fn set_destroy_hook(&self, hook: DestroyTextureHook) {
@@ -225,6 +232,15 @@ impl HostGpu for DestroyTrackingHost {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
+        if self
+            .write_filter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|f| !f(first, descriptors))
+        {
+            return Err(GpuError::InvalidHandle);
+        }
         self.write_calls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
