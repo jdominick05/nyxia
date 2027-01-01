@@ -230,8 +230,11 @@ impl KernelContext {
                     return 0;
                 }
             };
-            let hint = if addr != 0 { Some(addr) } else { None };
-            let region = match self.memory.reserve_at(hint, reserve_size, alignment) {
+            let region = match if addr != 0 {
+                self.memory.reserve_at(Some(addr), reserve_size, alignment)
+            } else {
+                self.memory.reserve(reserve_size, alignment)
+            } {
                 Ok(r) => r,
                 Err(_) => {
                     set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -868,16 +871,27 @@ impl KernelContext {
         let result = retry_over_pins(PIN_WAIT, |is_last| {
             let res = attempt();
             let pinned = match res {
-                Err(FreeAttemptErr::Pinned { kind, start, end }) => {
+                Err(FreeAttemptErr::Pinned {
+                    kind: PinOverlap::Import,
+                    start,
+                    end,
+                }) => {
                     met_pin = true;
                     if !is_last {
-                        if kind == PinOverlap::Import {
-                            let req = [(start as u64, end as u64)];
-                            released.extend(self.release_guest_imports(&req, PinReleaseScope::All));
-                        }
+                        let req = [(start as u64, end as u64)];
+                        released.extend(self.release_guest_imports(&req, PinReleaseScope::All));
                         retries += 1;
                     }
                     true
+                }
+                Err(FreeAttemptErr::Pinned {
+                    kind: PinOverlap::Other,
+                    ..
+                }) => {
+                    // Non-evictable pin (with zero overlapping import pins): fail fast without
+                    // invoking import releasers or spinning for `PIN_WAIT`.
+                    met_pin = true;
+                    false
                 }
                 _ => false,
             };
@@ -918,8 +932,8 @@ impl KernelContext {
     ///
     /// Release and decommit operations that meet an import pin drop the `virtual_memory` lock,
     /// invoke registered guest pin releasers with [`PinReleaseScope::All`], and retry with full
-    /// re-validation up to the shared pin-wait bound. Non-import pins retry up to the bound
-    /// without invoking import releasers and fail closed.
+    /// re-validation up to the shared pin-wait bound. Ranges blocked only by non-evictable pins
+    /// fail fast without invoking import releasers or spinning.
     pub fn virtual_free(&self, addr: usize, size: usize, free_type: u32) -> bool {
         if free_type == MEM_RELEASE {
             if size != 0 {

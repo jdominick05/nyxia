@@ -405,15 +405,26 @@ impl GpuVaTableOwner {
             .or_else(|| self.latest_snapshot());
         let raw = self.buffer_addrs.snapshot_raw_state();
         let page_mask = !(FVA_DEMAND_IMPORT_PAGE_BYTES - 1);
-        let mut candidates: Vec<u64> = Vec::with_capacity(MAX_FVA_DEMAND_IMPORTS_PER_READBACK);
-        let push_candidate = |out: &mut Vec<u64>, page: u64| {
-            if page != 0 && out.len() < MAX_FVA_DEMAND_IMPORTS_PER_READBACK && !out.contains(&page)
+        let now = Instant::now();
+        let mut to_import: Vec<u64> = Vec::with_capacity(MAX_FVA_DEMAND_IMPORTS_PER_READBACK);
+        let mut backoff = self
+            .miss_import_backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let push_candidate = |out: &mut Vec<u64>, backoff: &mut FvaMissImportBackoff, page: u64| {
+            if page != 0
+                && out.len() < MAX_FVA_DEMAND_IMPORTS_PER_READBACK
+                && !out.contains(&page)
+                && backoff.should_try(page, now)
             {
                 out.push(page);
             }
         };
 
         for sample in samples {
+            if to_import.len() >= MAX_FVA_DEMAND_IMPORTS_PER_READBACK {
+                break;
+            }
             if sample.kind != FVA_MISS_KIND_NONZERO_READ_MISS || sample.guest_va == 0 {
                 continue;
             }
@@ -436,48 +447,23 @@ impl GpuVaTableOwner {
                     .backing_va
                     .saturating_add(sample.guest_va - alias.dest_va);
                 if backing_va != 0 && !raw_entries_cover(&raw.entries, backing_va) {
-                    push_candidate(&mut candidates, backing_va & page_mask);
+                    push_candidate(&mut to_import, &mut backoff, backing_va & page_mask);
                 }
             } else if let Some(resolver) = raw.backing_alias_resolver.as_ref()
                 && let BackingAlias::ContiguousBacking { backing_va } =
                     resolver(sample.guest_va, access)
             {
                 if backing_va != 0 && !raw_entries_cover(&raw.entries, backing_va) {
-                    push_candidate(&mut candidates, backing_va & page_mask);
+                    push_candidate(&mut to_import, &mut backoff, backing_va & page_mask);
                 }
             } else if !raw_entries_cover(&raw.entries, sample.guest_va) {
-                push_candidate(&mut candidates, sample.guest_va & page_mask);
+                push_candidate(&mut to_import, &mut backoff, sample.guest_va & page_mask);
             }
         }
-
-        if candidates.len() < MAX_FVA_DEMAND_IMPORTS_PER_READBACK {
-            for alias in &raw.sparse_aliases {
-                if candidates.len() >= MAX_FVA_DEMAND_IMPORTS_PER_READBACK {
-                    break;
-                }
-                if alias.backing_va != 0 && !raw_entries_cover(&raw.entries, alias.backing_va) {
-                    push_candidate(&mut candidates, alias.backing_va & page_mask);
-                }
-            }
-        }
-
-        if candidates.is_empty() {
-            return 0;
-        }
+        drop(backoff);
         drop(raw);
         drop(vt);
 
-        let now = Instant::now();
-        let to_import: Vec<u64> = {
-            let mut backoff = self
-                .miss_import_backoff
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            candidates
-                .into_iter()
-                .filter(|&page| backoff.should_try(page, now))
-                .collect()
-        };
         if to_import.is_empty() {
             return 0;
         }

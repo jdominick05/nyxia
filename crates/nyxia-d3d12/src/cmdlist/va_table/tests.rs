@@ -2069,40 +2069,44 @@ fn va_table_owner_demand_imports_readable_miss_and_sparse_backing_with_cap_and_b
         }
     }
 
-    let backing = vec![0u8; 5 * PAGE as usize];
+    let backing = vec![0u8; 7 * PAGE as usize];
     let aligned_base = (backing.as_ptr() as usize).next_multiple_of(PAGE as usize);
     let direct_va = aligned_base as u64;
-    // Leave an unmapped gap page so `UmaAutoImporter` cannot coalesce the two pages into one slab.
+    // Leave an unmapped gap page so `UmaAutoImporter` cannot coalesce the pages into one slab.
     let sparse_backing_va = direct_va + 2 * PAGE;
+    let late_readable_va = direct_va + 4 * PAGE;
     let sparse_dest_va = 0x5_0000_0000u64;
+    let unsampled_dest_va = 0x5_1000_0000u64;
+    let unsampled_backing_va = direct_va + 6 * PAGE;
     let unmapped_va = 0x6_0000_0000u64;
 
     let query_calls = Arc::new(AtomicUsize::new(0));
+    let queried_pages = Arc::new(Mutex::new(std::collections::HashSet::new()));
     let query_calls_c = Arc::clone(&query_calls);
+    let queried_pages_c = Arc::clone(&queried_pages);
     let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
         query_calls_c.fetch_add(1, Ordering::Relaxed);
-        if (direct_va as usize..direct_va as usize + PAGE as usize).contains(&addr) {
-            return Some(GuestVirtualAllocation {
-                allocation_base: direct_va as usize,
-                allocation_size: PAGE as usize,
-                region_base: direct_va as usize,
-                region_size: PAGE as usize,
-                committed: true,
-                protection: 0x04,
-                is_physical: false,
-            });
-        }
-        if (sparse_backing_va as usize..sparse_backing_va as usize + PAGE as usize).contains(&addr)
-        {
-            return Some(GuestVirtualAllocation {
-                allocation_base: sparse_backing_va as usize,
-                allocation_size: PAGE as usize,
-                region_base: sparse_backing_va as usize,
-                region_size: PAGE as usize,
-                committed: true,
-                protection: 0x04,
-                is_physical: false,
-            });
+        queried_pages_c
+            .lock()
+            .unwrap()
+            .insert(addr & !(PAGE as usize - 1));
+        for page_va in [
+            direct_va,
+            sparse_backing_va,
+            late_readable_va,
+            unsampled_backing_va,
+        ] {
+            if (page_va as usize..page_va as usize + PAGE as usize).contains(&addr) {
+                return Some(GuestVirtualAllocation {
+                    allocation_base: page_va as usize,
+                    allocation_size: PAGE as usize,
+                    region_base: page_va as usize,
+                    region_size: PAGE as usize,
+                    committed: true,
+                    protection: 0x04,
+                    is_physical: false,
+                });
+            }
         }
         None
     });
@@ -2122,12 +2126,19 @@ fn va_table_owner_demand_imports_readable_miss_and_sparse_backing_with_cap_and_b
     let owner = GpuVaTableOwner::new(Arc::clone(&host_dyn), Arc::clone(&reg), reaper);
     owner.attach_uma_importer(Arc::downgrade(&uma));
 
-    // Register a sparse alias whose backing VA is not yet imported into `base_map`.
-    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
-        dest_va: sparse_dest_va,
-        backing_va: sparse_backing_va,
-        byte_len: PAGE,
-    }]);
+    // Register one sampled sparse alias and one unsampled sparse alias (neither yet in `base_map`).
+    reg.apply_page_mapping_ops(&[
+        XboxPageMappingOp::Map {
+            dest_va: sparse_dest_va,
+            backing_va: sparse_backing_va,
+            byte_len: PAGE,
+        },
+        XboxPageMappingOp::Map {
+            dest_va: unsampled_dest_va,
+            backing_va: unsampled_backing_va,
+            byte_len: PAGE,
+        },
+    ]);
 
     // Empty / no read-miss samples are zero-overhead no-ops.
     assert_eq!(owner.demand_import_miss_samples(&[]), 0);
@@ -2167,31 +2178,46 @@ fn va_table_owner_demand_imports_readable_miss_and_sparse_backing_with_cap_and_b
         VaLookupResult::Hit { .. }
     ));
 
+    // Unsampled sparse alias must NOT have been speculatively imported.
+    assert!(matches!(
+        snap.lookup_guest_va(unsampled_dest_va + 64, 16),
+        VaLookupResult::Miss { .. }
+    ));
+
     // Immediate retry of the unimportable VA hits negative-cache backoff (zero extra queries).
     let queries_before = query_calls.load(Ordering::Relaxed);
     assert_eq!(owner.demand_import_miss_samples(&samples), 0);
     assert_eq!(query_calls.load(Ordering::Relaxed), queries_before);
 
-    // Per-readback cap limits distinct unimportable probes to at most 8 pages.
-    let many_aliases: Vec<XboxPageMappingOp> = (0..12u64)
-        .map(|i| XboxPageMappingOp::Map {
-            dest_va: 0x7_0000_0000 + i * PAGE,
-            backing_va: 0x8_0000_0000 + i * PAGE,
-            byte_len: PAGE,
-        })
-        .collect();
-    reg.apply_page_mapping_ops(&many_aliases);
-    let q_before_cap = query_calls.load(Ordering::Relaxed);
-    assert_eq!(
-        owner.demand_import_miss_samples(&[FvaMissSample {
-            guest_va: 0x7_0000_0000,
+    // Per-readback cap limits distinct unimportable sampled misses to exactly 8 pages.
+    let many_bad_samples: Vec<FvaMissSample> = (0..10u64)
+        .map(|i| FvaMissSample {
+            guest_va: 0x8_0000_0000 + i * PAGE,
             kind: FVA_MISS_KIND_NONZERO_READ_MISS,
             access_bytes: 4,
-        }]),
-        0
+        })
+        .collect();
+    queried_pages.lock().unwrap().clear();
+    assert_eq!(owner.demand_import_miss_samples(&many_bad_samples), 0);
+    assert_eq!(
+        queried_pages.lock().unwrap().len(),
+        8,
+        "demand-import must cap per-readback probes to 8 distinct pages"
     );
-    assert!(
-        query_calls.load(Ordering::Relaxed) - q_before_cap <= 8,
-        "demand-import must cap per-readback probes to 8 pages"
-    );
+
+    // Backoff non-starvation: with the first 8 bad pages in backoff, a trailing new readable page
+    // MUST still be admitted into the candidate batch and imported (never starved behind them).
+    let mut with_late_good = many_bad_samples;
+    with_late_good.push(FvaMissSample {
+        guest_va: late_readable_va + 16,
+        kind: FVA_MISS_KIND_NONZERO_READ_MISS,
+        access_bytes: 4,
+    });
+    assert_eq!(owner.demand_import_miss_samples(&with_late_good), 1);
+    let _binding = owner.sync_snapshot().expect("sync va table");
+    let snap2 = owner.latest_snapshot().expect("snapshot after late import");
+    assert!(matches!(
+        snap2.lookup_guest_va(late_readable_va + 16, 4),
+        VaLookupResult::Hit { .. }
+    ));
 }

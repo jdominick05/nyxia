@@ -915,23 +915,42 @@ fn xmem_alloc_default(size: usize, attributes: u64, kernel: Option<&KernelContex
         XMemBacking::Virtual => GuestCharge::default(),
     };
     let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.allocs.contains_key(&(ptr as usize)) {
-        drop(guard);
-        match backing {
-            XMemBacking::Virtual => {
-                if let Some(kernel) = kernel {
-                    let _ = kernel.virtual_free(ptr as usize, 0, MEM_RELEASE);
+    let key = ptr as usize;
+    if let Some(existing) = guard.allocs.get(&key) {
+        if matches!(backing, XMemBacking::Virtual)
+            && matches!(existing.backing, XMemBacking::Virtual)
+        {
+            // OS virtual memory guarantees two live reservations cannot share `key`; any prior
+            // `Virtual` entry here was freed externally via `VirtualFree` and is stale.
+            if let Some(stale) = guard.allocs.remove(&key) {
+                guard.allocated_virtual_bytes = guard
+                    .allocated_virtual_bytes
+                    .saturating_sub(stale.requested_size as u64);
+            }
+        } else {
+            drop(guard);
+            match backing {
+                XMemBacking::Virtual => {
+                    if let Some(kernel) = kernel
+                        && !kernel.virtual_free(key, 0, MEM_RELEASE)
+                    {
+                        emit_xmem_diag_warn(|t_ms| {
+                            format!(
+                                "[nyxia-xmem] warn t_ms={t_ms} op=XMemAllocDefault reason=collision_release_failed"
+                            )
+                        });
+                    }
+                }
+                heap => {
+                    // SAFETY: `ptr`/`heap` were just created above and never inserted.
+                    unsafe { xmem_release_backing(key, heap) };
                 }
             }
-            heap => {
-                // SAFETY: `ptr`/`heap` were just created above and never inserted.
-                unsafe { xmem_release_backing(ptr as usize, heap) };
-            }
+            return std::ptr::null_mut();
         }
-        return std::ptr::null_mut();
     }
     guard.allocs.insert(
-        ptr as usize,
+        key,
         XMemAllocationRecord {
             requested_size: requested,
             backing,
@@ -967,19 +986,27 @@ fn xmem_free_default(
     };
     match record.backing {
         XMemBacking::Virtual => {
-            let released = kernel.is_some_and(|ctx| ctx.virtual_free(key, 0, MEM_RELEASE));
-            if released {
-                return true;
-            }
-            // Fail closed: restore the tracking record if `virtual_free` failed (e.g. non-evictable
-            // pin) or no `KernelContext` is active so metadata stays consistent with live memory.
-            let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.allocs.contains_key(&key) {
-                guard.allocated_virtual_bytes = guard
-                    .allocated_virtual_bytes
-                    .saturating_add(record.requested_size as u64);
-                guard.update_peak();
-                guard.allocs.insert(key, record);
+            let still_tracked = match kernel {
+                Some(ctx) => {
+                    if ctx.virtual_free(key, 0, MEM_RELEASE) {
+                        return true;
+                    }
+                    // Do not restore a stale entry if the reservation was already freed externally.
+                    ctx.query_virtual_allocation(key).is_some()
+                }
+                None => true,
+            };
+            if still_tracked {
+                // Fail closed: restore the tracking record if `virtual_free` failed on a live
+                // allocation (e.g. non-evictable pin) or no `KernelContext` is active.
+                let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.allocs.contains_key(&key) {
+                    guard.allocated_virtual_bytes = guard
+                        .allocated_virtual_bytes
+                        .saturating_add(record.requested_size as u64);
+                    guard.update_peak();
+                    guard.allocs.insert(key, record);
+                }
             }
             false
         }
@@ -2419,6 +2446,18 @@ mod logical_extent_tests {
         assert!(xmem_free_default(ptr2, 0, Some(&ctx)));
         assert!(ctx.query_virtual_allocation(base2).is_none());
         assert!(!xmem_free_default(ptr2, 0, Some(&ctx)));
+
+        // External `virtual_free` followed by `xmem_free_default` drops the stale record cleanly
+        // instead of restoring it and poisoning the VA.
+        let ptr3 = xmem_alloc_default(XMEM_PAGE_SIZE_DEFAULT, 0, Some(&ctx));
+        assert!(!ptr3.is_null());
+        let base3 = ptr3 as usize;
+        assert!(ctx.virtual_free(base3, 0, MEM_RELEASE));
+        assert!(!xmem_free_default(ptr3, 0, Some(&ctx)));
+        {
+            let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!guard.allocs.contains_key(&base3));
+        }
     }
 
     #[test]

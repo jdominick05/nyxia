@@ -1027,7 +1027,12 @@ fn virtual_free_non_evictable_pin_fails_closed_without_invoking_releaser() {
     ctx.add_guest_pin_releaser(Arc::downgrade(&releaser));
 
     let pin = ctx.pin_virtual_range(base, PAGE).expect("host pin");
+    let start = std::time::Instant::now();
     assert!(!ctx.virtual_free(base, 0, MEM_RELEASE));
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "non-evictable Other pin must fail fast without waiting on PIN_WAIT"
+    );
     assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
     assert_eq!(calls.load(Ordering::Acquire), 0);
     assert_eq!(
