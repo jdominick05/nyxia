@@ -842,9 +842,18 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
                 }
             }
             if is_inline {
-                dev.state
-                    .xbox_inline_textures
-                    .register_view(target_id, view_id);
+                if dual.is_none() {
+                    dev.state.xbox_inline_textures.register_srv_view_if_tracked(
+                        target_id,
+                        view_id,
+                        view_desc,
+                        view_desc.base_mip,
+                    );
+                } else {
+                    dev.state
+                        .xbox_inline_textures
+                        .register_view(target_id, view_id);
+                }
             }
             crate::frame_inspect::register_shader_view_if_enabled(
                 &dev.state.host,

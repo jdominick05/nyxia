@@ -20,6 +20,7 @@ use crate::types::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
 
 mod idle;
 mod reclaim;
+mod srv_refresh;
 
 type WriteDescriptorsHook = Box<dyn FnOnce(u32, &[Descriptor]) + Send>;
 type DestroyTextureHook = Box<dyn FnOnce() + Send>;
@@ -30,6 +31,7 @@ struct DestroyTrackingHost {
     destroyed_views: Mutex<Vec<TextureViewId>>,
     write_calls: Mutex<Vec<(DescriptorHeapId, u32, usize)>>,
     write_descs: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
+    written_ranges: Mutex<Vec<DescriptorRange>>,
     copy_calls: Mutex<Vec<Vec<DescriptorCopy>>>,
     write_hook: Mutex<Option<WriteDescriptorsHook>>,
     destroy_hook: Mutex<Option<DestroyTextureHook>>,
@@ -59,6 +61,7 @@ impl DestroyTrackingHost {
             destroyed_views: Mutex::new(Vec::new()),
             write_calls: Mutex::new(Vec::new()),
             write_descs: Mutex::new(Vec::new()),
+            written_ranges: Mutex::new(Vec::new()),
             copy_calls: Mutex::new(Vec::new()),
             write_hook: Mutex::new(None),
             destroy_hook: Mutex::new(None),
@@ -114,6 +117,15 @@ impl DestroyTrackingHost {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         std::mem::take(&mut *self.write_descs.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn take_written_ranges(&self) -> Vec<DescriptorRange> {
+        std::mem::take(
+            &mut *self
+                .written_ranges
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
     }
 
     fn take_copy_calls(&self) -> Vec<Vec<DescriptorCopy>> {
@@ -242,7 +254,15 @@ impl HostGpu for DestroyTrackingHost {
     }
 
     fn descriptors_written(&self, range: DescriptorRange) {
+        self.written_ranges
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(range);
         self.inner.descriptors_written(range);
+    }
+
+    fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        self.inner.signal_fence(fence, value)
     }
 
     fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {

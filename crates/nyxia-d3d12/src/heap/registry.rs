@@ -40,7 +40,7 @@ use super::encoding::{
 use super::scan::{Found, new_scan_pool, scan_slots};
 use super::storage::{
     BufferViewMeta, CpuDescriptorSlot, HeapCpuBacking, HeapEntry, UavTextureSubresource,
-    slot_buffer_bda, slot_texture_view_id,
+    apply_texture_view_slot_change, slot_buffer_bda, slot_texture_view_id,
 };
 #[cfg(test)]
 use super::storage::{OwnedHeapBacking, try_alloc_descriptor_heap_storage};
@@ -420,6 +420,59 @@ impl DescriptorTokenTable {
             return false;
         }
         matches!(self.records.get((token_id - 1) as usize), Some(None))
+    }
+
+    fn rebind_texture_view(&mut self, old_view: TextureViewId, new_view: TextureViewId) -> usize {
+        if old_view == new_view || self.view_to_tokens.is_empty() {
+            return 0;
+        }
+        let Some(token_ids) = self.view_to_tokens.remove(&old_view) else {
+            return 0;
+        };
+        let mut kept_old: Vec<u32> = Vec::new();
+        let mut moved: Vec<u32> = Vec::new();
+        for token_id in token_ids {
+            let Some(Some(rec)) = self.records.get_mut((token_id - 1) as usize) else {
+                continue;
+            };
+            // Strictly retarget non-storage texture SRV tokens; never touch UAV/storage views.
+            if !matches!(rec.desc, Descriptor::Texture(v) if v == old_view) {
+                kept_old.push(token_id);
+                continue;
+            }
+            if let Some(old_key) = DescriptorTokenKey::from_parts(
+                rec.heap_type,
+                rec.desc,
+                rec.uav_subresource,
+                rec.buffer_view_meta,
+            ) && self.dedup.get(&old_key) == Some(&token_id)
+            {
+                self.dedup.remove(&old_key);
+            }
+            rec.desc = Descriptor::Texture(new_view);
+            if let Some(new_key) = DescriptorTokenKey::from_parts(
+                rec.heap_type,
+                rec.desc,
+                rec.uav_subresource,
+                rec.buffer_view_meta,
+            ) {
+                self.dedup.entry(new_key).or_insert(token_id);
+            }
+            moved.push(token_id);
+        }
+        if !kept_old.is_empty() {
+            self.view_to_tokens.insert(old_view, kept_old);
+        }
+        let moved_count = moved.len();
+        if moved_count > 0 {
+            let dest = self.view_to_tokens.entry(new_view).or_default();
+            for token_id in moved {
+                if !dest.contains(&token_id) {
+                    dest.push(token_id);
+                }
+            }
+        }
+        moved_count
     }
 
     fn invalidate_texture_views(&mut self, dead_views: &HashSet<TextureViewId>) -> usize {
@@ -1915,6 +1968,166 @@ impl DescriptorRegistry {
             true
         });
         snapshot
+    }
+
+    /// Retarget every live non-storage texture SRV token and `CBV_SRV_UAV` heap slot referencing
+    /// `old_view` in place to `new_view` while leaving guest-visible 32-byte token bytes and
+    /// `last_synced` words unchanged so future `sync_heap_range` calls resolve copied tokens to
+    /// `new_view`.
+    ///
+    /// Strictly skips `Descriptor::StorageTexture` (UAV/storage) views and refuses to rebind onto
+    /// a `new_view` already marked retired. Returns the number of live heap slots updated.
+    ///
+    /// Preserves strict lock ordering (`scrub_gate` write -> `heaps` snapshot+drop ->
+    /// `all_cbv_srv_uav_heaps` upgrade+prune+drop -> `retired_texture_views` -> `tokens` write+drop
+    /// -> per-heap `slots` write -> `texture_view_slots`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn rebind_texture_view(
+        &self,
+        host: &dyn HostGpu,
+        old_view: TextureViewId,
+        new_view: TextureViewId,
+    ) -> usize {
+        self.rebind_texture_view_inner(host, old_view, new_view, false)
+            .unwrap_or(0)
+    }
+
+    /// Atomically retarget every live non-storage texture SRV token and `CBV_SRV_UAV` heap slot
+    /// from `old_view` to `new_view` and mark `old_view` retired under the same `scrub_gate`
+    /// write hold so no concurrent `CopyDescriptors`, `sync_heap_range`, or late write can
+    /// resurrect `old_view` before timeline-gated destruction.
+    ///
+    /// Precondition: `old_view` is an exclusively-SRV view being replaced for deferred
+    /// destruction (never shared with a `StorageTexture` descriptor). Returns `None` if
+    /// `old_view == new_view` or `new_view` is already retired; otherwise returns `Some(slots)`
+    /// (which may be `0` if the guest already overwrote every slot holding `old_view`).
+    pub(crate) fn rebind_texture_view_and_retire(
+        &self,
+        host: &dyn HostGpu,
+        old_view: TextureViewId,
+        new_view: TextureViewId,
+    ) -> Option<usize> {
+        self.rebind_texture_view_inner(host, old_view, new_view, true)
+    }
+
+    fn rebind_texture_view_inner(
+        &self,
+        host: &dyn HostGpu,
+        old_view: TextureViewId,
+        new_view: TextureViewId,
+        retire_old: bool,
+    ) -> Option<usize> {
+        if old_view == new_view {
+            return None;
+        }
+        let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
+        let snapshot = self.snapshot_cbv_srv_uav_heaps();
+        if retire_old {
+            let mut retired = self
+                .retired_texture_views
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if retired.contains(&new_view) {
+                return None;
+            }
+            retired.insert(old_view);
+        } else {
+            let retired = self
+                .retired_texture_views
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if retired.contains(&new_view) {
+                return None;
+            }
+        }
+        {
+            let mut table = self.lock_tokens_write();
+            table.rebind_texture_view(old_view, new_view);
+        }
+        let new_desc = Descriptor::Texture(new_view);
+        let mut rebound_total = 0usize;
+        for entry in snapshot {
+            let _ordered = entry.order.all();
+            let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
+            let mut matching: Vec<u32> = {
+                let index = entry
+                    .texture_view_slots
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                let Some(slot_set) = index.get(&old_view) else {
+                    continue;
+                };
+                slot_set.iter().copied().collect()
+            };
+            // Strictly match non-storage texture SRVs; leave UAV/storage views untouched.
+            matching.retain(|&s| {
+                slots.get(s as usize).is_some_and(
+                    |slot| matches!(*slot, CpuDescriptorSlot::Shader(Descriptor::Texture(v)) if v == old_view),
+                )
+            });
+            if matching.is_empty() {
+                continue;
+            }
+            matching.sort_unstable();
+            matching.dedup();
+            let host_heap = entry.host_heap_id();
+            let accepted: Vec<u32> = if let Some(host_heap) = host_heap {
+                let mut accepted = Vec::with_capacity(matching.len());
+                let mut i = 0usize;
+                while i < matching.len() {
+                    let run_start = matching[i];
+                    let mut run_len = 1u32;
+                    while i + (run_len as usize) < matching.len()
+                        && matching[i + (run_len as usize)] == run_start + run_len
+                    {
+                        run_len += 1;
+                    }
+                    let descs = vec![new_desc; run_len as usize];
+                    if host.write_descriptors(host_heap, run_start, &descs).is_ok() {
+                        host.descriptors_written(DescriptorRange::new(
+                            host_heap, run_start, run_len,
+                        ));
+                        for offset in 0..run_len {
+                            accepted.push(run_start + offset);
+                        }
+                    } else {
+                        for offset in 0..run_len {
+                            let s = run_start + offset;
+                            if host.write_descriptors(host_heap, s, &[new_desc]).is_ok() {
+                                host.descriptors_written(DescriptorRange::new(host_heap, s, 1));
+                                accepted.push(s);
+                            }
+                        }
+                    }
+                    i += run_len as usize;
+                }
+                accepted
+            } else {
+                matching
+            };
+            if accepted.is_empty() {
+                continue;
+            }
+            for &s in &accepted {
+                if let Some(target) = slots.get_mut(s as usize) {
+                    *target = CpuDescriptorSlot::Shader(new_desc);
+                    if host_heap.is_some() {
+                        entry.mark_slot_written(s);
+                    }
+                }
+            }
+            {
+                let mut index = entry
+                    .texture_view_slots
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                for &s in &accepted {
+                    apply_texture_view_slot_change(&mut index, s, Some(old_view), Some(new_view));
+                }
+            }
+            rebound_total += accepted.len();
+        }
+        Some(rebound_total)
     }
 
     /// Mark every [`TextureViewId`] in `dead_views` retired, invalidate their Xbox CPU descriptor

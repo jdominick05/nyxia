@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
-use gantry_host_api::resource::MemoryClass;
+use gantry_host_api::resource::{MemoryClass, TextureViewDesc};
 use gantry_host_api::{GpuError, HostGpu, TextureId, TextureViewId};
 
 use crate::heap::DescriptorRegistry;
@@ -114,6 +114,62 @@ struct InlineTextureCacheEntry {
     token_held: bool,
 }
 
+/// Compute the effective resident `(base_mip, mip_count)` subrange for a requested
+/// `[requested_base, requested_base + requested_count)` mip span.
+///
+/// Prefers the smallest mip `m` in the requested range whose entire suffix `m..end` is
+/// resident (avoiding unmapped holes at lower mips while keeping the full mip tail). If the
+/// tail is not yet resident, falls back to the smallest resident mip in the range. Returns
+/// `None` when `requested_count == 0` or no mip in the range is resident.
+#[cfg_attr(not(test), allow(dead_code))]
+#[must_use]
+pub(crate) fn effective_resident_mip_range(
+    requested_base: u32,
+    requested_count: u32,
+    mut is_resident: impl FnMut(u32) -> bool,
+) -> Option<(u32, u32)> {
+    if requested_count == 0 {
+        return None;
+    }
+    let end = requested_base.saturating_add(requested_count);
+    if end <= requested_base {
+        return None;
+    }
+    let mut first_resident: Option<u32> = None;
+    let mut suffix_start: Option<u32> = None;
+    for mip in requested_base..end {
+        if is_resident(mip) {
+            if first_resident.is_none() {
+                first_resident = Some(mip);
+            }
+            if suffix_start.is_none() {
+                suffix_start = Some(mip);
+            }
+        } else {
+            suffix_start = None;
+        }
+    }
+    let effective_base = suffix_start.or(first_resident)?;
+    let effective_count = (end - effective_base).max(1);
+    Some((effective_base, effective_count))
+}
+
+/// Requested SRV metadata retained for inline textures opted into dynamic mip-floor refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackedSrvView {
+    pub(crate) view_id: TextureViewId,
+    pub(crate) requested_desc: TextureViewDesc,
+    pub(crate) applied_base_mip: u32,
+}
+
+struct PendingRetiredInlineView {
+    retire_id: u64,
+    view_id: TextureViewId,
+    retire_epoch: u64,
+    tickets: TimelineTicketSnapshot,
+    reaping: bool,
+}
+
 struct PendingRetiredInlineTexture {
     retire_id: u64,
     texture_id: TextureId,
@@ -140,6 +196,7 @@ pub(crate) struct InlineTextureDropBatch {
         Vec<TextureViewId>,
         u64,
     )>,
+    pub(crate) pending_retired_views: Vec<TextureViewId>,
 }
 
 impl InlineTextureDropBatch {
@@ -147,6 +204,7 @@ impl InlineTextureDropBatch {
         self.live_views.is_empty()
             && self.live_textures.is_empty()
             && self.pending_retired.is_empty()
+            && self.pending_retired_views.is_empty()
     }
 }
 
@@ -156,8 +214,13 @@ struct InlineTextureCacheInner {
     entries: HashMap<InlineTextureKey, InlineTextureCacheEntry>,
     lru: BTreeMap<u64, InlineTextureKey>,
     by_texture_id: HashMap<TextureId, InlineTextureKey>,
+    /// Optional side table mapping opted-in inline textures (e.g. sparse/reserved textures) to
+    /// their requested non-storage texture SRVs for dynamic mip-floor refresh. Empty for
+    /// non-opted-in inline textures (zero overhead).
+    tracked_srv_views: HashMap<TextureId, Vec<TrackedSrvView>>,
     live_bytes: u64,
     pending_retired: Vec<PendingRetiredInlineTexture>,
+    pending_retired_views: Vec<PendingRetiredInlineView>,
     unindexed_views: Vec<TextureViewId>,
     closed: bool,
     quiesce_failed: bool,
@@ -199,6 +262,7 @@ impl InlineTextureCacheInner {
 ///   and NEVER held when inserting into or looking up from `inner`.
 pub struct InlineTextureCache {
     drain_lock: Mutex<()>,
+    refresh_lock: Mutex<()>,
     /// While the thread of an idle pass destroys what the pass retired.
     pub(crate) draining: AtomicBool,
     timeline: Arc<DeviceTimeline>,
@@ -237,6 +301,7 @@ impl InlineTextureCache {
         telemetry.set_limits(budget_bytes, max_entries as u64);
         Self {
             drain_lock: Mutex::new(()),
+            refresh_lock: Mutex::new(()),
             draining: AtomicBool::new(false),
             timeline,
             descriptors,
@@ -256,8 +321,10 @@ impl InlineTextureCache {
                 entries: HashMap::new(),
                 lru: BTreeMap::new(),
                 by_texture_id: HashMap::new(),
+                tracked_srv_views: HashMap::new(),
                 live_bytes: 0,
                 pending_retired: Vec::new(),
+                pending_retired_views: Vec::new(),
                 unindexed_views: Vec::new(),
                 closed: false,
                 quiesce_failed: false,
@@ -341,6 +408,29 @@ impl InlineTextureCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn pending_retired_view_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_retired_views
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_srv_views_for_texture(
+        &self,
+        texture_id: TextureId,
+    ) -> Vec<TrackedSrvView> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tracked_srv_views
+            .get(&texture_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub(crate) fn live_view_count_for_texture(&self, texture_id: TextureId) -> usize {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(key) = inner.by_texture_id.get(&texture_id) else {
@@ -391,6 +481,7 @@ impl InlineTextureCache {
             ledger.retired_views += pending.view_ids.len() as u64;
             ledger.retired_estimated_bytes += pending.estimated_bytes;
         }
+        ledger.retired_views += inner.pending_retired_views.len() as u64;
         out.extend(inner.entries.iter().map(|(key, cached)| {
             ledger.live_views += cached.cached_views.len() as u64;
             if ledger.query.is_none() {
@@ -503,6 +594,7 @@ impl InlineTextureCache {
         let victim = inner.entries.remove(&key)?;
         inner.lru.remove(&victim.last_used_tick);
         inner.by_texture_id.remove(&victim.entry.texture_id);
+        inner.tracked_srv_views.remove(&victim.entry.texture_id);
         inner.live_bytes = inner.live_bytes.saturating_sub(victim.estimated_bytes);
         let purged_views = victim.cached_views.len() as u64;
         let retire_id = inner.next_retire_id;
@@ -648,6 +740,16 @@ impl InlineTextureCache {
         }
     }
 
+    /// Opt a live inline texture into dynamic SRV mip-floor tracking.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn enable_srv_view_tracking(&self, texture_id: TextureId) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.closed || inner.quiesce_failed || !inner.by_texture_id.contains_key(&texture_id) {
+            return;
+        }
+        inner.tracked_srv_views.entry(texture_id).or_default();
+    }
+
     /// Associate a newly created inline [`TextureViewId`] with its owning inline [`TextureId`].
     ///
     /// If the owning texture was concurrently evicted into `pending_retired` (whether armed,
@@ -655,6 +757,55 @@ impl InlineTextureCache {
     /// pending entry so it is scrubbed and destroyed with the texture only after the timeline
     /// completes.
     pub(crate) fn register_view(&self, texture_id: TextureId, view_id: TextureViewId) {
+        self.register_view_inner(texture_id, view_id, None);
+    }
+
+    /// Like [`Self::register_view`], and records `requested_desc` / `applied_base_mip` in the
+    /// `tracked_srv_views` side table only when `texture_id` has opted into SRV refresh tracking
+    /// (zero allocation/overhead for normal non-reserved inline textures).
+    ///
+    /// Strictly for non-storage texture SRVs (`Descriptor::Texture`); never call for UAV/storage
+    /// or dual-depth storage views.
+    pub(crate) fn register_srv_view_if_tracked(
+        &self,
+        texture_id: TextureId,
+        view_id: TextureViewId,
+        requested_desc: TextureViewDesc,
+        applied_base_mip: u32,
+    ) {
+        self.register_view_inner(
+            texture_id,
+            view_id,
+            Some((requested_desc, applied_base_mip, false)),
+        );
+    }
+
+    /// Like [`Self::register_view`], enabling SRV refresh tracking for `texture_id` if absent
+    /// and recording `requested_desc` / `applied_base_mip`.
+    ///
+    /// Strictly for non-storage texture SRVs (`Descriptor::Texture`); never call for UAV/storage
+    /// or dual-depth storage views.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn register_srv_view(
+        &self,
+        texture_id: TextureId,
+        view_id: TextureViewId,
+        requested_desc: TextureViewDesc,
+        applied_base_mip: u32,
+    ) {
+        self.register_view_inner(
+            texture_id,
+            view_id,
+            Some((requested_desc, applied_base_mip, true)),
+        );
+    }
+
+    fn register_view_inner(
+        &self,
+        texture_id: TextureId,
+        view_id: TextureViewId,
+        srv_meta: Option<(TextureViewDesc, u32, bool)>,
+    ) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.closed || inner.quiesce_failed {
             inner.unindexed_views.push(view_id);
@@ -668,6 +819,25 @@ impl InlineTextureCache {
             entry.token_held = false;
             if let Some(backing) = &entry.backing {
                 backing.set_referred(true);
+            }
+            if let Some((requested_desc, applied_base_mip, create_if_absent)) = srv_meta {
+                if create_if_absent {
+                    inner
+                        .tracked_srv_views
+                        .entry(texture_id)
+                        .or_default()
+                        .push(TrackedSrvView {
+                            view_id,
+                            requested_desc,
+                            applied_base_mip,
+                        });
+                } else if let Some(list) = inner.tracked_srv_views.get_mut(&texture_id) {
+                    list.push(TrackedSrvView {
+                        view_id,
+                        requested_desc,
+                        applied_base_mip,
+                    });
+                }
             }
             self.telemetry.record_view_registered_live();
             return;
@@ -684,6 +854,147 @@ impl InlineTextureCache {
         }
         inner.unindexed_views.push(view_id);
         self.telemetry.record_view_registered_live();
+    }
+
+    /// Refresh all tracked non-storage texture SRVs of `texture_id` whose effective resident mip
+    /// range changed.
+    ///
+    /// Runs `HostGpu::create_texture_view`, `DescriptorRegistry::rebind_texture_view_and_retire`,
+    /// and timeline snapshots strictly outside `inner`. Replaced views move into
+    /// `pending_retired_views` and are destroyed only by [`Self::reap_completed`] after both the
+    /// active recording epoch and submitted queue tickets complete.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn refresh_srv_views_for_texture(
+        &self,
+        host: &dyn HostGpu,
+        descriptors: &DescriptorRegistry,
+        texture_id: TextureId,
+        mut effective_mip_range: impl FnMut(u32, u32) -> Option<(u32, u32)>,
+    ) -> usize {
+        let _in_use = self.use_guard();
+        let _refresh_guard = self.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot: Vec<TrackedSrvView> = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.closed
+                || inner.quiesce_failed
+                || !inner.by_texture_id.contains_key(&texture_id)
+            {
+                return 0;
+            }
+            let Some(list) = inner.tracked_srv_views.get(&texture_id) else {
+                return 0;
+            };
+            if list.is_empty() {
+                return 0;
+            }
+            list.clone()
+        };
+        let mut refreshed = 0usize;
+        for tracked in snapshot {
+            let req_base = tracked.requested_desc.base_mip;
+            let req_count = tracked.requested_desc.mip_count;
+            let req_end = req_base.saturating_add(req_count);
+            if req_end <= req_base {
+                continue;
+            }
+            let (new_base_mip, _) =
+                effective_mip_range(req_base, req_count).unwrap_or((req_base, req_count));
+            let new_base_mip = new_base_mip.clamp(req_base, req_end - 1);
+            if new_base_mip == tracked.applied_base_mip {
+                continue;
+            }
+            let new_mip_count = (req_end - new_base_mip).max(1);
+            let new_desc = TextureViewDesc {
+                base_mip: new_base_mip,
+                mip_count: new_mip_count,
+                ..tracked.requested_desc
+            };
+            let Ok(new_view) = host.create_texture_view(&new_desc) else {
+                continue;
+            };
+            let still_live = {
+                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                !inner.closed
+                    && !inner.quiesce_failed
+                    && inner.by_texture_id.contains_key(&texture_id)
+                    && inner
+                        .tracked_srv_views
+                        .get(&texture_id)
+                        .is_some_and(|list| {
+                            list.iter().any(|item| {
+                                item.view_id == tracked.view_id
+                                    && item.applied_base_mip == tracked.applied_base_mip
+                            })
+                        })
+            };
+            if !still_live {
+                host.destroy_texture_view(new_view);
+                continue;
+            }
+            let Some(_slots_rebound) =
+                descriptors.rebind_texture_view_and_retire(host, tracked.view_id, new_view)
+            else {
+                host.destroy_texture_view(new_view);
+                continue;
+            };
+            // Strict `DeviceTimeline` invariant: read `current_epoch()` BEFORE `snapshot_tickets()`.
+            let retire_epoch = self.timeline.current_epoch();
+            let tickets = self.timeline.snapshot_tickets();
+            let mut moved_to_retired = false;
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.closed || inner.quiesce_failed {
+                    inner.unindexed_views.push(new_view);
+                } else if let Some(key) = inner.by_texture_id.get(&texture_id).copied()
+                    && let Some(entry) = inner.entries.get_mut(&key)
+                {
+                    if let Some(pos) = entry
+                        .cached_views
+                        .iter()
+                        .position(|&v| v == tracked.view_id)
+                    {
+                        entry.cached_views[pos] = new_view;
+                    } else {
+                        entry.cached_views.push(new_view);
+                    }
+                    if let Some(list) = inner.tracked_srv_views.get_mut(&texture_id)
+                        && let Some(item) =
+                            list.iter_mut().find(|item| item.view_id == tracked.view_id)
+                    {
+                        item.view_id = new_view;
+                        item.applied_base_mip = new_base_mip;
+                    }
+                    let retire_id = inner.next_retire_id;
+                    inner.next_retire_id = inner.next_retire_id.saturating_add(1);
+                    inner.pending_retired_views.push(PendingRetiredInlineView {
+                        retire_id,
+                        view_id: tracked.view_id,
+                        retire_epoch,
+                        tickets,
+                        reaping: false,
+                    });
+                    refreshed += 1;
+                } else if let Some(pending) = inner
+                    .pending_retired
+                    .iter_mut()
+                    .rev()
+                    .find(|p| p.texture_id == texture_id)
+                {
+                    // Texture was concurrently LRU-evicted while rebinding; keep `old_view` in
+                    // `pending.view_ids` (no double-destroy) and attach `new_view` so both scrub
+                    // and destroy with the texture.
+                    pending.view_ids.push(new_view);
+                    moved_to_retired = true;
+                } else {
+                    inner.unindexed_views.push(new_view);
+                }
+            }
+            if moved_to_retired {
+                let single = HashSet::from([new_view]);
+                let _ = descriptors.invalidate_texture_view_tokens(&single);
+            }
+        }
+        refreshed
     }
 
     /// Non-blockingly scrub and destroy any armed retired inline textures whose recording epoch
@@ -741,12 +1052,15 @@ impl InlineTextureCache {
         }
         // Neighbours mostly share their epoch and tickets; each such group is polled once.
         let mut groups: Vec<(u64, TimelineTicketSnapshot)> = Vec::new();
-        let candidates: Vec<(u64, usize)> = {
+        let (candidates, has_pending_views): (Vec<(u64, usize)>, bool) = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if inner.quiesce_failed || inner.closed || inner.pending_retired.is_empty() {
+            if inner.quiesce_failed
+                || inner.closed
+                || (inner.pending_retired.is_empty() && inner.pending_retired_views.is_empty())
+            {
                 return 0;
             }
-            inner
+            let candidates = inner
                 .pending_retired
                 .iter()
                 .filter(|p| p.armed && !p.reaping)
@@ -759,11 +1073,137 @@ impl InlineTextureCache {
                     }
                     (p.retire_id, groups.len() - 1)
                 })
+                .collect();
+            (candidates, !inner.pending_retired_views.is_empty())
+        };
+        if candidates.is_empty() && !has_pending_views {
+            return 0;
+        }
+        let destroyed_textures = if !candidates.is_empty() {
+            self.reap_pending_textures(host, max, groups, candidates)
+        } else {
+            0
+        };
+        if has_pending_views {
+            self.reap_pending_views(host, max);
+        }
+        destroyed_textures
+    }
+
+    fn reap_pending_views(&self, host: &dyn HostGpu, max: usize) {
+        let mut groups: Vec<(u64, TimelineTicketSnapshot)> = Vec::new();
+        let candidates: Vec<(u64, usize)> = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.quiesce_failed || inner.closed || inner.pending_retired_views.is_empty() {
+                return;
+            }
+            inner
+                .pending_retired_views
+                .iter()
+                .filter(|p| !p.reaping)
+                .map(|p| {
+                    let same_group = groups.last().is_some_and(|(epoch, tickets)| {
+                        *epoch == p.retire_epoch && same_tickets(tickets, &p.tickets)
+                    });
+                    if !same_group {
+                        groups.push((p.retire_epoch, p.tickets.clone()));
+                    }
+                    (p.retire_id, groups.len() - 1)
+                })
                 .collect()
         };
         if candidates.is_empty() {
-            return 0;
+            return;
         }
+        let mut completed: Vec<Option<bool>> = vec![None; groups.len()];
+        let mut ready_ids = HashSet::new();
+        let mut timeline_failed = false;
+        for (retire_id, group) in candidates {
+            if ready_ids.len() >= max {
+                break;
+            }
+            let ready = match completed[group] {
+                Some(ready) => ready,
+                None => {
+                    let (retire_epoch, tickets) = &groups[group];
+                    let result = match self.timeline.tickets_completed(tickets) {
+                        Ok(true) => self.timeline.epoch_completed(*retire_epoch),
+                        other => other,
+                    };
+                    let Ok(ready) = result else {
+                        timeline_failed = true;
+                        break;
+                    };
+                    completed[group] = Some(ready);
+                    ready
+                }
+            };
+            if ready {
+                ready_ids.insert(retire_id);
+            }
+        }
+        let (ready_views, failed_entries) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.quiesce_failed || inner.closed {
+                return;
+            }
+            if timeline_failed {
+                inner.quiesce_failed = true;
+                inner.pending_retired_views.clear();
+                (Vec::new(), std::mem::take(&mut inner.pending_retired))
+            } else if ready_ids.is_empty() {
+                return;
+            } else {
+                let mut extracted = Vec::new();
+                let mut i = 0;
+                while i < inner.pending_retired_views.len() {
+                    if !inner.pending_retired_views[i].reaping
+                        && ready_ids.contains(&inner.pending_retired_views[i].retire_id)
+                    {
+                        inner.pending_retired_views[i].reaping = true;
+                        extracted.push(inner.pending_retired_views.swap_remove(i).view_id);
+                    } else {
+                        i += 1;
+                    }
+                }
+                (extracted, Vec::new())
+            }
+        };
+        if !failed_entries.is_empty() {
+            let mut failed_count = 0u64;
+            let mut failed_bytes = 0u64;
+            for entry in failed_entries {
+                failed_count = failed_count.saturating_add(1);
+                failed_bytes = failed_bytes.saturating_add(entry.estimated_bytes);
+                if let Some(backing) = entry.backing.as_ref() {
+                    backing.mark_destroyed();
+                }
+            }
+            self.telemetry
+                .record_retired_failed_closed(failed_count, failed_bytes);
+            return;
+        }
+        if ready_views.is_empty() {
+            return;
+        }
+        for &view_id in &ready_views {
+            host.destroy_texture_view(view_id);
+        }
+        let destroyed_count = ready_views.len() as u64;
+        if let Some(registry) = self.descriptors.upgrade() {
+            registry.clear_retired_texture_views(ready_views);
+        }
+        self.telemetry
+            .record_view_retired_destroyed(destroyed_count);
+    }
+
+    fn reap_pending_textures(
+        &self,
+        host: &dyn HostGpu,
+        max: usize,
+        groups: Vec<(u64, TimelineTicketSnapshot)>,
+        candidates: Vec<(u64, usize)>,
+    ) -> usize {
         let mut completed: Vec<Option<bool>> = vec![None; groups.len()];
         let mut ready_ids = HashSet::new();
         let mut timeline_failed = false;
@@ -798,6 +1238,7 @@ impl InlineTextureCache {
             }
             if timeline_failed {
                 inner.quiesce_failed = true;
+                inner.pending_retired_views.clear();
                 (HashSet::new(), std::mem::take(&mut inner.pending_retired))
             } else if ready_ids.is_empty() {
                 return 0;
@@ -937,6 +1378,7 @@ impl InlineTextureCache {
         let live_entries = std::mem::take(&mut inner.entries);
         inner.lru.clear();
         inner.by_texture_id.clear();
+        inner.tracked_srv_views.clear();
         let live_bytes = std::mem::take(&mut inner.live_bytes);
         let live_count = live_entries.len() as u64;
         let mut live_textures = Vec::with_capacity(live_entries.len());
@@ -954,7 +1396,8 @@ impl InlineTextureCache {
             );
         }
         let pending = std::mem::take(&mut inner.pending_retired);
-        let pending_retired = if inner.quiesce_failed {
+        let pending_views = std::mem::take(&mut inner.pending_retired_views);
+        let (pending_retired, pending_retired_views) = if inner.quiesce_failed {
             let mut failed_count = 0u64;
             let mut failed_bytes = 0u64;
             for entry in pending {
@@ -968,17 +1411,21 @@ impl InlineTextureCache {
                 self.telemetry
                     .record_retired_failed_closed(failed_count, failed_bytes);
             }
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else {
-            pending
-                .into_iter()
-                .map(|p| (p.texture_id, p.backing, p.view_ids, p.estimated_bytes))
-                .collect()
+            (
+                pending
+                    .into_iter()
+                    .map(|p| (p.texture_id, p.backing, p.view_ids, p.estimated_bytes))
+                    .collect(),
+                pending_views.into_iter().map(|p| p.view_id).collect(),
+            )
         };
         InlineTextureDropBatch {
             live_views,
             live_textures,
             pending_retired,
+            pending_retired_views,
         }
     }
 

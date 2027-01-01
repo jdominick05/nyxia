@@ -627,6 +627,7 @@ impl Drop for DeviceState {
                 let mut dead_inline_views: std::collections::HashSet<
                     gantry_host_api::TextureViewId,
                 > = inline_drop.live_views.iter().copied().collect();
+                dead_inline_views.extend(inline_drop.pending_retired_views.iter().copied());
                 for (_, _, view_ids, _) in &inline_drop.pending_retired {
                     dead_inline_views.extend(view_ids.iter().copied());
                 }
@@ -636,6 +637,9 @@ impl Drop for DeviceState {
                         .scrub_texture_views(&*self.host, &dead_inline_views);
                 }
                 for view in inline_drop.live_views {
+                    self.host.destroy_texture_view(view);
+                }
+                for view in inline_drop.pending_retired_views {
                     self.host.destroy_texture_view(view);
                 }
                 for (entry, backing) in inline_drop.live_textures {

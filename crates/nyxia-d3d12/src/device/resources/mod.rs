@@ -30,7 +30,9 @@ pub use xbox_texture::{
     parse_inline_texture_budget_bytes, parse_inline_texture_max_entries,
 };
 #[cfg(test)]
-pub(super) use xbox_texture::{IDLE_AGE, IDLE_AGE_UNDER_PRESSURE, idle_age};
+pub(super) use xbox_texture::{
+    IDLE_AGE, IDLE_AGE_UNDER_PRESSURE, effective_resident_mip_range, idle_age,
+};
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HRESULT};
 use crate::trace::{CreateResourceFailureDiag, trace_create_resource_failure};
