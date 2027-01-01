@@ -117,7 +117,7 @@ pub(super) struct BoundTable {
 /// covering 64-slot word for `ranges`). Only when a range still has an untracked/unwritten slot
 /// does it take the `slots` read lock (and write lock if any `Empty` slot remains), re-checking
 /// under the write lock so concurrently populated descriptors are never overwritten.
-pub(super) fn ensure_table_ranges_written(
+pub(crate) fn ensure_table_ranges_written(
     host: &dyn HostGpu,
     heap: &HeapEntry,
     ranges: &[DescriptorRange],

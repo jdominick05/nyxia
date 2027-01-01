@@ -7,19 +7,17 @@
 
 use std::time::{Duration, Instant};
 
-use gantry_host_api::HostGpu;
 use gantry_host_api::descriptor::{Descriptor, DescriptorRange};
+use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
 
 use crate::frame_cost::DescriptorMirrorCost;
 
-use crate::resource::UploadPreparePool;
-
 use super::registry::{ClearedTokenCandidate, ResolvedMirrorEntry};
 use super::storage::{
-    CpuDescriptorSlot, HeapEntry, apply_buffer_bda_slot_change, apply_texture_view_slot_change,
-    slot_buffer_bda, slot_texture_view_id,
+    BufferViewMeta, CpuDescriptorSlot, HeapEntry, SlotMap, UavTextureSubresource,
+    apply_buffer_bda_slot_change, apply_texture_view_slot_change, slot_buffer_bda,
+    slot_texture_view_id,
 };
-use gantry_host_api::DescriptorHeapId;
 
 /// What a commit did.
 pub(super) struct Committed {
@@ -100,6 +98,72 @@ impl HostWrites<'_> {
     }
 }
 
+/// Returns whether an existing slot's [`BufferViewMeta`] matches the metadata decoded from an
+/// Xbox token.
+///
+/// Mutable `currently_shadow` state is ignored (matching token deduplication), and an inline
+/// buffer `view_token` (`token_meta.slab_id == None`) matches a richer `Create*View` entry when
+/// every encoded field agrees.
+pub(super) fn buffer_view_meta_matches_token(
+    existing: Option<BufferViewMeta>,
+    token_meta: Option<BufferViewMeta>,
+) -> bool {
+    match (existing, token_meta) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.size == b.size
+                && a.stride == b.stride
+                && a.format == b.format
+                && a.is_uav == b.is_uav
+                && a.is_rtas == b.is_rtas
+                && a.guest_va == b.guest_va
+                && a.guest_host_bda == b.guest_host_bda
+                && (b.slab_id.is_none()
+                    || (a.slab_id == b.slab_id && a.slab_offset == b.slab_offset))
+        }
+        _ => false,
+    }
+}
+
+/// Filter `resolved` and `cleared` for heaps without `last_synced` (e.g. non-shader-visible
+/// staging heaps), dropping entries whose CPU mirror, UAV subresource metadata, and buffer-view
+/// metadata already match the decoded token or null clear state.
+pub(super) fn retain_untracked_changes(
+    slots: &[CpuDescriptorSlot],
+    uavs: &SlotMap<UavTextureSubresource>,
+    buffers: &SlotMap<BufferViewMeta>,
+    null: Descriptor,
+    resolved: &mut Vec<ResolvedMirrorEntry>,
+    cleared: &mut Vec<ClearedTokenCandidate>,
+) {
+    resolved.retain(|item| {
+        let same_descriptor = slots
+            .get(item.slot as usize)
+            .is_some_and(|current| *current == CpuDescriptorSlot::Shader(item.desc));
+        let same_uav = uavs.get(&item.slot).copied() == item.uav_subresource;
+        let same_buf =
+            buffer_view_meta_matches_token(buffers.get(&item.slot).copied(), item.buffer_view_meta);
+        !(same_descriptor && same_uav && same_buf)
+    });
+    cleared.retain(|item| !slot_already_clear(slots, uavs, buffers, null, item.slot));
+}
+
+#[inline]
+fn slot_already_clear(
+    slots: &[CpuDescriptorSlot],
+    uavs: &SlotMap<UavTextureSubresource>,
+    buffers: &SlotMap<BufferViewMeta>,
+    null: Descriptor,
+    slot: u32,
+) -> bool {
+    slots.get(slot as usize).is_none_or(|current| {
+        matches!(current, CpuDescriptorSlot::Empty)
+            || (*current == CpuDescriptorSlot::Shader(null)
+                && !uavs.contains_key(&slot)
+                && !buffers.contains_key(&slot))
+    })
+}
+
 /// Keep the slots that still need writing. Returns `false` when another sync has brought one of
 /// them to something else than the scan read. Mostly it brought it to the same: threads sync the
 /// tables they bind while a submission scans the whole heap.
@@ -119,23 +183,8 @@ fn choose(
         .buffer_view_meta
         .read()
         .unwrap_or_else(|p| p.into_inner());
-    let already_clear = |slot: u32| {
-        slots.get(slot as usize).is_none_or(|current| {
-            matches!(current, CpuDescriptorSlot::Empty)
-                || (*current == CpuDescriptorSlot::Shader(null)
-                    && !uavs.contains_key(&slot)
-                    && !buffers.contains_key(&slot))
-        })
-    };
     if !uses_last_synced {
-        // Staging slots that already hold both the descriptor and the subresource are left.
-        resolved.retain(|item| {
-            let same_descriptor = slots
-                .get(item.slot as usize)
-                .is_some_and(|current| *current == CpuDescriptorSlot::Shader(item.desc));
-            !(same_descriptor && uavs.get(&item.slot).copied() == item.uav_subresource)
-        });
-        cleared.retain(|item| !already_clear(item.slot));
+        retain_untracked_changes(slots, &uavs, &buffers, null, resolved, cleared);
         return true;
     }
     let mut undisturbed = true;
@@ -151,7 +200,7 @@ fn choose(
             undisturbed &= now == item.judged_w1;
             return false;
         }
-        if !already_clear(item.slot) {
+        if !slot_already_clear(slots, &uavs, &buffers, null, item.slot) {
             return true;
         }
         if item.prev_w1 != item.judged_w1 {
@@ -163,6 +212,9 @@ fn choose(
 }
 
 /// Record the written slots in the CPU mirror and its side tables.
+///
+/// Only acquires exclusive write locks for side tables that actually gain, change, or lose entries
+/// in this batch.
 fn record(
     entry: &HeapEntry,
     null: Descriptor,
@@ -174,73 +226,153 @@ fn record(
         return;
     }
     // Lock order: `slots` -> `texture_view_slots` -> `buffer_bda_slots` -> `uav_subresources` ->
-    // `buffer_view_meta`.
+    // `buffer_view_meta` -> `last_synced.set`.
     let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
-    let mut views = entry
-        .texture_view_slots
-        .write()
-        .unwrap_or_else(|p| p.into_inner());
-    let mut buffer_bdas = entry
-        .buffer_bda_slots
-        .write()
-        .unwrap_or_else(|p| p.into_inner());
-    let mut uavs = entry
-        .uav_subresources
-        .write()
-        .unwrap_or_else(|p| p.into_inner());
-    let mut buffers = entry
-        .buffer_view_meta
-        .write()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut tex_changes: Vec<(u32, Option<TextureViewId>, Option<TextureViewId>)> = Vec::new();
+    let mut bda_changes: Vec<(u32, Option<u64>, Option<u64>)> = Vec::new();
+    let mut uav_inserts = false;
+    let mut uav_maybe_removes = false;
+    let mut buf_meta_inserts = false;
+    let mut buf_meta_maybe_removes = false;
 
-    let mut put = |slot: u32, descriptor: Descriptor| {
-        if let Some(current) = slots.get_mut(slot as usize) {
-            let new = CpuDescriptorSlot::Shader(descriptor);
-            let (old_view, new_view) = (slot_texture_view_id(*current), slot_texture_view_id(new));
-            let (old_bda, new_bda) = (slot_buffer_bda(*current), slot_buffer_bda(new));
-            *current = new;
-            entry.mark_slot_written(slot);
-            apply_texture_view_slot_change(&mut views, slot, old_view, new_view);
-            apply_buffer_bda_slot_change(&mut buffer_bdas, slot, old_bda, new_bda);
+    let mut apply_slot = |slot: u32, descriptor: Descriptor| -> Option<CpuDescriptorSlot> {
+        let current = slots.get_mut(slot as usize)?;
+        let old = *current;
+        let new = CpuDescriptorSlot::Shader(descriptor);
+        let (old_view, new_view) = (slot_texture_view_id(old), slot_texture_view_id(new));
+        let (old_bda, new_bda) = (slot_buffer_bda(old), slot_buffer_bda(new));
+        *current = new;
+        entry.mark_slot_written(slot);
+        if old_view != new_view {
+            tex_changes.push((slot, old_view, new_view));
         }
+        if old_bda != new_bda {
+            bda_changes.push((slot, old_bda, new_bda));
+        }
+        Some(old)
     };
-    let mut new_buffer_view = false;
+
     for item in resolved {
-        put(item.slot, item.desc);
-        // A removal from an empty table is skipped without hashing the slot.
-        match item.uav_subresource {
-            Some(subresource) => {
-                uavs.insert(item.slot, subresource);
-            }
-            None if !uavs.is_empty() => {
-                uavs.remove(&item.slot);
-            }
-            None => {}
+        let Some(old) = apply_slot(item.slot, item.desc) else {
+            continue;
+        };
+        if item.uav_subresource.is_some() {
+            uav_inserts = true;
+        } else if slot_texture_view_id(old).is_some() {
+            uav_maybe_removes = true;
         }
-        match item.buffer_view_meta {
-            Some(meta) => {
-                buffers.insert(item.slot, meta);
-                new_buffer_view = true;
-            }
-            None if !buffers.is_empty() => {
-                buffers.remove(&item.slot);
-            }
-            None => {}
+        if item.buffer_view_meta.is_some() {
+            buf_meta_inserts = true;
+        } else if matches!(old, CpuDescriptorSlot::Shader(Descriptor::Buffer(_))) {
+            buf_meta_maybe_removes = true;
         }
     }
     for item in cleared {
-        put(item.slot, null);
+        let Some(old) = apply_slot(item.slot, null) else {
+            continue;
+        };
+        if !matches!(old, CpuDescriptorSlot::Empty) {
+            uav_maybe_removes = true;
+            buf_meta_maybe_removes = true;
+        }
+    }
+
+    if !tex_changes.is_empty() {
+        let mut views = entry
+            .texture_view_slots
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for (slot, old_view, new_view) in tex_changes {
+            apply_texture_view_slot_change(&mut views, slot, old_view, new_view);
+        }
+    }
+    if !bda_changes.is_empty() {
+        let mut buffer_bdas = entry
+            .buffer_bda_slots
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for (slot, old_bda, new_bda) in bda_changes {
+            apply_buffer_bda_slot_change(&mut buffer_bdas, slot, old_bda, new_bda);
+        }
+    }
+
+    // Because `SlotOrder` and `slots.write()` are held, no other writer can change these maps for
+    // any slot in this batch between the read probe and the write lock.
+    let needs_uav_write = uav_inserts
+        || (uav_maybe_removes && {
+            let uavs = entry
+                .uav_subresources
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            !uavs.is_empty()
+                && (resolved
+                    .iter()
+                    .any(|item| item.uav_subresource.is_none() && uavs.contains_key(&item.slot))
+                    || cleared.iter().any(|item| uavs.contains_key(&item.slot)))
+        });
+    if needs_uav_write {
+        let mut uavs = entry
+            .uav_subresources
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for item in resolved {
+            match item.uav_subresource {
+                Some(subresource) => {
+                    uavs.insert(item.slot, subresource);
+                }
+                None if !uavs.is_empty() => {
+                    uavs.remove(&item.slot);
+                }
+                None => {}
+            }
+        }
         if !uavs.is_empty() {
-            uavs.remove(&item.slot);
+            for item in cleared {
+                uavs.remove(&item.slot);
+            }
+        }
+    }
+
+    let needs_buf_meta_write = buf_meta_inserts
+        || (buf_meta_maybe_removes && {
+            let buffers = entry
+                .buffer_view_meta
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            !buffers.is_empty()
+                && (resolved.iter().any(|item| {
+                    item.buffer_view_meta.is_none() && buffers.contains_key(&item.slot)
+                }) || cleared.iter().any(|item| buffers.contains_key(&item.slot)))
+        });
+    if needs_buf_meta_write {
+        let mut new_buffer_view = false;
+        let mut buffers = entry
+            .buffer_view_meta
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for item in resolved {
+            match item.buffer_view_meta {
+                Some(meta) => {
+                    buffers.insert(item.slot, meta);
+                    new_buffer_view = true;
+                }
+                None if !buffers.is_empty() => {
+                    buffers.remove(&item.slot);
+                }
+                None => {}
+            }
         }
         if !buffers.is_empty() {
-            buffers.remove(&item.slot);
+            for item in cleared {
+                buffers.remove(&item.slot);
+            }
+        }
+        if new_buffer_view {
+            // The next shadow reconciliation has to look at the newly written slots.
+            entry.clear_reconciled_shadow_gen_preserving_patched();
         }
     }
-    if new_buffer_view {
-        // The next shadow reconciliation has to look at the newly written slots.
-        entry.clear_reconciled_shadow_gen_preserving_patched();
-    }
+
     // Store `last_synced` words last, after the mirror and every side table (`SyncedWords`).
     if uses_last_synced {
         for item in resolved {
@@ -292,10 +424,8 @@ fn empty_refused(
     emptied.len() as u64
 }
 
-/// Slots a commit holds at once.
-const PIECE_SLOTS: usize = 32;
-/// Slots a thread takes at once.
-const JOB_SLOTS: usize = 4 * PIECE_SLOTS;
+/// Slots a commit holds in `SlotOrder` at once.
+const PIECE_SLOTS: usize = 256;
 
 /// Where the slots of a sync go.
 #[derive(Clone, Copy)]
@@ -323,77 +453,43 @@ impl Committed {
 }
 
 impl Target<'_> {
-    /// [`commit`], holding the slots in the heap's `order`. A sync of a whole heap finds
-    /// thousands of them all over it. Held together they would keep every thread that records
-    /// from its few, so they are committed a piece at a time, and by several threads of `pool`.
+    /// [`commit`], holding the slots in the heap's `order` in [`PIECE_SLOTS`]-slot pieces.
+    ///
     /// At the pinned Gantry revision, `write_descriptors` serializes inside Gantry's heap write
-    /// lock, so the concurrency gain here is shorter per-piece `SlotOrder` holds and parallel
-    /// Nyxia-side work rather than parallel host writes.
+    /// lock and `slots.write()` is heap-wide, so committing serially with a single pair of reused
+    /// scratch buffers avoids `scan_pool` dispatch overhead, double `.to_vec()` copies, and
+    /// cross-thread lock bouncing while still releasing `SlotOrder` between pieces.
     pub(super) fn commit_all(
         self,
-        pool: &UploadPreparePool,
-        resolved: Vec<ResolvedMirrorEntry>,
-        cleared: Vec<ClearedTokenCandidate>,
+        mut resolved: Vec<ResolvedMirrorEntry>,
+        mut cleared: Vec<ClearedTokenCandidate>,
         cost: &mut DescriptorMirrorCost,
     ) -> Committed {
         if resolved.len() + cleared.len() <= PIECE_SLOTS {
-            return self.commit_piece(resolved, cleared, cost);
+            return self.commit_piece(&mut resolved, &mut cleared, cost);
         }
-        let resolved_jobs = resolved.chunks(JOB_SLOTS).map(|some| Job {
-            target: (&raw const self).cast(),
-            resolved: some.to_vec(),
-            cleared: Vec::new(),
-        });
-        let cleared_jobs = cleared.chunks(JOB_SLOTS).map(|some| Job {
-            target: (&raw const self).cast(),
-            resolved: Vec::new(),
-            cleared: some.to_vec(),
-        });
-        let jobs: Vec<Job> = resolved_jobs.chain(cleared_jobs).collect();
-        let done = pool.execute_batch(
-            jobs,
-            pool.max_workers(),
-            crate::frame_cost::Category::Descriptors,
-            |job: &Job| {
-                // SAFETY: `target` points to this call's `self`, and `execute_batch` returns only
-                // when every job is done.
-                let target: &Target<'_> = unsafe { &*job.target };
-                Some(target.commit_job(job))
-            },
-            |_| None,
-        );
         let mut all = Committed::NOTHING;
-        for one in done {
-            // The slots of a job that did not finish still differ for the next sync.
-            let Some((committed, spent)) = one else {
-                all.undisturbed = false;
-                continue;
-            };
-            all.add(&committed);
-            cost.host_writes += spent.host_writes;
-            cost.lock += spent.lock;
-            cost.commit += spent.commit;
-            cost.host += spent.host;
+        let mut piece_resolved = Vec::with_capacity(resolved.len().min(PIECE_SLOTS));
+        let mut piece_cleared = Vec::with_capacity(cleared.len().min(PIECE_SLOTS));
+        for chunk in resolved.chunks(PIECE_SLOTS) {
+            piece_resolved.clear();
+            piece_resolved.extend_from_slice(chunk);
+            piece_cleared.clear();
+            all.add(&self.commit_piece(&mut piece_resolved, &mut piece_cleared, cost));
+        }
+        for chunk in cleared.chunks(PIECE_SLOTS) {
+            piece_resolved.clear();
+            piece_cleared.clear();
+            piece_cleared.extend_from_slice(chunk);
+            all.add(&self.commit_piece(&mut piece_resolved, &mut piece_cleared, cost));
         }
         all
     }
 
-    fn commit_job(self, job: &Job) -> (Committed, DescriptorMirrorCost) {
-        let mut cost = DescriptorMirrorCost::default();
-        let mut all = Committed::NOTHING;
-        for some in job.resolved.chunks(PIECE_SLOTS) {
-            all.add(&self.commit_piece(some.to_vec(), Vec::new(), &mut cost));
-        }
-        for some in job.cleared.chunks(PIECE_SLOTS) {
-            all.add(&self.commit_piece(Vec::new(), some.to_vec(), &mut cost));
-        }
-        (all, cost)
-    }
-
     fn commit_piece(
         self,
-        resolved: Vec<ResolvedMirrorEntry>,
-        cleared: Vec<ClearedTokenCandidate>,
+        resolved: &mut Vec<ResolvedMirrorEntry>,
+        cleared: &mut Vec<ClearedTokenCandidate>,
         cost: &mut DescriptorMirrorCost,
     ) -> Committed {
         let clock = || self.timing.then(Instant::now);
@@ -420,21 +516,6 @@ impl Target<'_> {
     }
 }
 
-/// Some slots of one sync, for one thread.
-struct Job {
-    target: *const Target<'static>,
-    resolved: Vec<ResolvedMirrorEntry>,
-    cleared: Vec<ClearedTokenCandidate>,
-}
-
-// SAFETY: What `target` points to is only read, and everything in it may be shared by threads.
-unsafe impl Send for Job {}
-
-const _: () = {
-    const fn shared<T: Sync>() {}
-    shared::<Target<'static>>();
-};
-
 /// Write `resolved` descriptors and a `null` one for each of `cleared` to the host, and record
 /// what it accepted. The caller holds all their slots in the heap's `order`.
 #[allow(clippy::too_many_arguments)]
@@ -444,8 +525,8 @@ pub(super) fn commit(
     entry: &HeapEntry,
     null: Descriptor,
     uses_last_synced: bool,
-    mut resolved: Vec<ResolvedMirrorEntry>,
-    mut cleared: Vec<ClearedTokenCandidate>,
+    resolved: &mut Vec<ResolvedMirrorEntry>,
+    cleared: &mut Vec<ClearedTokenCandidate>,
     timing: bool,
     cost: &mut DescriptorMirrorCost,
 ) -> Committed {
@@ -454,8 +535,8 @@ pub(super) fn commit(
         &entry.slots.read().unwrap_or_else(|p| p.into_inner()),
         null,
         uses_last_synced,
-        &mut resolved,
-        &mut cleared,
+        resolved,
+        cleared,
     );
     let mut writes = HostWrites {
         host,
@@ -463,12 +544,12 @@ pub(super) fn commit(
         timing,
         cost,
     };
-    let refused = writes.write_runs(&mut resolved, |item| item.slot, |item| item.desc);
+    let refused = writes.write_runs(resolved, |item| item.slot, |item| item.desc);
     undisturbed &= refused.is_empty();
     undisturbed &= writes
-        .write_runs(&mut cleared, |item| item.slot, |_| null)
+        .write_runs(cleared, |item| item.slot, |_| null)
         .is_empty();
-    record(entry, null, uses_last_synced, &resolved, &cleared);
+    record(entry, null, uses_last_synced, resolved, cleared);
     let emptied = empty_refused(&mut writes, entry, null, uses_last_synced, refused);
     Committed {
         mirrored: resolved.len() as u64,
@@ -516,5 +597,336 @@ mod tests {
         assert_eq!(kept, [0, 2, 4]);
         // The refused run of three, each of its slots alone, and the run of one.
         assert_eq!(cost.host_writes, 5);
+    }
+
+    fn make_test_heap(
+        host: &std::sync::Arc<dyn HostGpu>,
+        count: u32,
+    ) -> (std::sync::Arc<HeapEntry>, DescriptorHeapId) {
+        use crate::host_handle::OwnedDescriptorHeap;
+        use crate::types::{
+            D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        };
+        let mut desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, count);
+        desc.shader_visible = true;
+        let host_heap = host.create_descriptor_heap(&desc).expect("heap");
+        let (storage, slots) =
+            super::super::storage::try_alloc_descriptor_heap_storage(count).expect("storage");
+        let entry = std::sync::Arc::new(HeapEntry {
+            order: super::super::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: count,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(std::sync::Arc::new(OwnedDescriptorHeap::new_detached(
+                std::sync::Arc::clone(host),
+                host_heap,
+            ))),
+            slots: std::sync::RwLock::new(slots),
+            texture_view_slots: Default::default(),
+            buffer_bda_slots: Default::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
+            last_reconciled_shadow_gen: std::sync::atomic::AtomicU64::new(0),
+            last_synced: vec![0u64; count as usize].into(),
+            cpu_backing: super::super::storage::HeapCpuBacking::Owned(
+                super::super::storage::OwnedHeapBacking::Heap(storage),
+            ),
+            com_ptr: std::sync::atomic::AtomicUsize::new(0),
+        });
+        (entry, host_heap)
+    }
+
+    fn make_buf_meta(bda: u64, size: u64, is_uav: bool) -> BufferViewMeta {
+        BufferViewMeta {
+            slab_id: None,
+            slab_offset: 0,
+            size,
+            stride: 0,
+            format: None,
+            is_uav,
+            is_rtas: false,
+            guest_va: bda,
+            guest_host_bda: bda,
+            currently_shadow: false,
+        }
+    }
+
+    #[test]
+    fn buffer_view_meta_matches_token_ignores_shadow_and_accepts_inline_slab_none() {
+        let host = MockHost::new();
+        let buf = host
+            .create_buffer(&BufferDesc::new(
+                256,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("buf");
+        let bda = host.buffer_address(buf).expect("bda");
+        let rich = BufferViewMeta {
+            slab_id: Some(buf),
+            slab_offset: 64,
+            currently_shadow: true,
+            ..make_buf_meta(bda, 128, true)
+        };
+        let inline_tok = make_buf_meta(bda, 128, true);
+        let table_tok = BufferViewMeta {
+            slab_id: Some(buf),
+            slab_offset: 64,
+            currently_shadow: false,
+            ..make_buf_meta(bda, 128, true)
+        };
+        let wrong_uav = make_buf_meta(bda, 128, false);
+        let wrong_off = BufferViewMeta {
+            slab_id: Some(buf),
+            slab_offset: 128,
+            ..make_buf_meta(bda, 128, true)
+        };
+
+        assert!(buffer_view_meta_matches_token(None, None));
+        assert!(buffer_view_meta_matches_token(Some(rich), Some(inline_tok)));
+        assert!(buffer_view_meta_matches_token(Some(rich), Some(table_tok)));
+        assert!(!buffer_view_meta_matches_token(Some(rich), Some(wrong_uav)));
+        assert!(!buffer_view_meta_matches_token(Some(rich), Some(wrong_off)));
+        assert!(!buffer_view_meta_matches_token(Some(rich), None));
+        assert!(!buffer_view_meta_matches_token(None, Some(inline_tok)));
+    }
+
+    #[test]
+    fn record_updates_only_touched_side_tables_and_handles_replacements() {
+        use gantry_host_api::resource::{Format, TextureDesc, TextureUsage, TextureViewDesc};
+        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(MockHost::new());
+        let (entry, _host_heap) = make_test_heap(&host, 8);
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+
+        let buf = host
+            .create_buffer(&BufferDesc::new(
+                512,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("buf");
+        let bda = host.buffer_address(buf).expect("bda");
+        let buf_desc = Descriptor::Buffer(BufferView::raw(bda, 128));
+        let buf_meta = make_buf_meta(bda, 128, true);
+
+        let tex = host
+            .create_texture(&TextureDesc::texture_2d(
+                4,
+                4,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    unordered_access: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .expect("tex");
+        let tex_view = host
+            .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .expect("view");
+        let tex_desc = Descriptor::StorageTexture(tex_view);
+        let uav_sub = UavTextureSubresource {
+            base_mip: 0,
+            base_layer: 1,
+            layer_count: 2,
+        };
+
+        // 1. Pure buffer run updates `buffer_bda_slots` + `buffer_view_meta` and clears shadow gen
+        //    while preserving the patched MSB flag.
+        entry.set_reconciled_shadow_state(42, true);
+        record(
+            &entry,
+            null,
+            true,
+            &[ResolvedMirrorEntry {
+                slot: 0,
+                prev_w1: 0,
+                packed_w1: 11,
+                desc: buf_desc,
+                uav_subresource: None,
+                buffer_view_meta: Some(buf_meta),
+            }],
+            &[],
+        );
+        assert_eq!(entry.last_reconciled_shadow_gen(), 0);
+        assert!(entry.has_shadow_patched_slots());
+        assert_eq!(
+            entry.buffer_bda_slots.read().unwrap().get(&bda),
+            Some(&std::iter::once(0u32).collect())
+        );
+        assert_eq!(entry.get_buffer_view_meta(0), Some(buf_meta));
+        assert!(entry.texture_view_slots.read().unwrap().is_empty());
+        assert!(entry.uav_subresources.read().unwrap().is_empty());
+        assert_eq!(entry.last_synced.get(0), Some(11));
+
+        // 2. Pure texture run updates `texture_view_slots` + `uav_subresources` without touching
+        //    `buffer_bda_slots` or clearing `last_reconciled_shadow_gen`.
+        entry.set_reconciled_shadow_state(77, false);
+        record(
+            &entry,
+            null,
+            true,
+            &[ResolvedMirrorEntry {
+                slot: 1,
+                prev_w1: 0,
+                packed_w1: 22,
+                desc: tex_desc,
+                uav_subresource: Some(uav_sub),
+                buffer_view_meta: None,
+            }],
+            &[],
+        );
+        assert_eq!(entry.last_reconciled_shadow_gen(), 77);
+        assert!(!entry.has_shadow_patched_slots());
+        assert_eq!(
+            entry.texture_view_slots.read().unwrap().get(&tex_view),
+            Some(&std::iter::once(1u32).collect())
+        );
+        assert_eq!(entry.get_uav_subresource(1), Some(uav_sub));
+        assert_eq!(
+            entry.buffer_bda_slots.read().unwrap().get(&bda),
+            Some(&std::iter::once(0u32).collect())
+        );
+        assert_eq!(entry.get_buffer_view_meta(0), Some(buf_meta));
+
+        // 3. Swap: replace buffer at slot 0 with texture, and texture at slot 1 with buffer.
+        let buf_desc_2 = Descriptor::Buffer(BufferView::raw(bda + 128, 64));
+        let buf_meta_2 = make_buf_meta(bda + 128, 64, false);
+        record(
+            &entry,
+            null,
+            true,
+            &[
+                ResolvedMirrorEntry {
+                    slot: 0,
+                    prev_w1: 11,
+                    packed_w1: 33,
+                    desc: tex_desc,
+                    uav_subresource: None,
+                    buffer_view_meta: None,
+                },
+                ResolvedMirrorEntry {
+                    slot: 1,
+                    prev_w1: 22,
+                    packed_w1: 44,
+                    desc: buf_desc_2,
+                    uav_subresource: None,
+                    buffer_view_meta: Some(buf_meta_2),
+                },
+            ],
+            &[],
+        );
+        assert_eq!(entry.get_buffer_view_meta(0), None);
+        assert!(!entry.buffer_bda_slots.read().unwrap().contains_key(&bda));
+        assert_eq!(
+            entry.buffer_bda_slots.read().unwrap().get(&(bda + 128)),
+            Some(&std::iter::once(1u32).collect())
+        );
+        assert_eq!(entry.get_buffer_view_meta(1), Some(buf_meta_2));
+        assert_eq!(entry.get_uav_subresource(1), None);
+        assert_eq!(
+            entry.texture_view_slots.read().unwrap().get(&tex_view),
+            Some(&std::iter::once(0u32).collect())
+        );
+        assert_eq!(entry.last_reconciled_shadow_gen(), 0);
+        assert_eq!(entry.last_synced.get(0), Some(33));
+        assert_eq!(entry.last_synced.get(1), Some(44));
+
+        // 4. Clearing slot 1 removes `buffer_bda_slots` and `buffer_view_meta`.
+        record(
+            &entry,
+            null,
+            true,
+            &[],
+            &[ClearedTokenCandidate {
+                slot: 1,
+                prev_w1: 44,
+                judged_w1: 0,
+            }],
+        );
+        assert!(entry.buffer_bda_slots.read().unwrap().is_empty());
+        assert_eq!(entry.get_buffer_view_meta(1), None);
+        assert_eq!(entry.last_synced.get(1), Some(0));
+    }
+
+    #[test]
+    fn commit_all_splits_large_batches_across_pieces_without_dropping_slots() {
+        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(MockHost::new());
+        let total = (PIECE_SLOTS + 64) as u32;
+        let (entry, host_heap) = make_test_heap(&host, total);
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+        let buf = host
+            .create_buffer(&BufferDesc::new(
+                512,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("buf");
+        let bda = host.buffer_address(buf).expect("bda");
+
+        let resolved: Vec<ResolvedMirrorEntry> = (0..(PIECE_SLOTS + 32) as u32)
+            .map(|slot| ResolvedMirrorEntry {
+                slot,
+                prev_w1: 0,
+                packed_w1: u64::from(slot) + 100,
+                desc: Descriptor::Buffer(BufferView::raw(bda, 16)),
+                uav_subresource: None,
+                buffer_view_meta: Some(make_buf_meta(bda, 16, false)),
+            })
+            .collect();
+        let cleared: Vec<ClearedTokenCandidate> = ((PIECE_SLOTS + 32) as u32..total)
+            .map(|slot| {
+                entry.set_last_synced_word(slot, 999);
+                ClearedTokenCandidate {
+                    slot,
+                    prev_w1: 999,
+                    judged_w1: 0,
+                }
+            })
+            .collect();
+        // Seed cleared slots non-empty so `choose` retains them.
+        for item in &cleared {
+            entry.set_slot_tracked(
+                item.slot,
+                CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(bda, 16))),
+            );
+        }
+
+        let target = Target {
+            host: &*host,
+            host_heap,
+            entry: &entry,
+            null,
+            uses_last_synced: true,
+            timing: false,
+        };
+        let mut cost = DescriptorMirrorCost::default();
+        let committed = target.commit_all(resolved, cleared, &mut cost);
+        assert!(committed.undisturbed);
+        assert_eq!(committed.mirrored, (PIECE_SLOTS + 32) as u64);
+        assert_eq!(committed.cleared, 32);
+        assert_eq!(
+            entry
+                .buffer_bda_slots
+                .read()
+                .unwrap()
+                .get(&bda)
+                .map(std::collections::HashSet::len),
+            Some(PIECE_SLOTS + 32)
+        );
+        for slot in (PIECE_SLOTS + 32) as u32..total {
+            assert_eq!(entry.last_synced.get(slot as usize), Some(0));
+            assert_eq!(entry.get_buffer_view_meta(slot), None);
+        }
     }
 }

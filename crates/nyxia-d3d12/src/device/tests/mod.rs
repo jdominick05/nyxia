@@ -12970,13 +12970,17 @@ fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
             crate::heap::encode_gpu_handle(placed.state.heap_id, 2),
         );
     }
-    // Case A: mirrored immediately by record_root_table!
-    assert_eq!(host.last_write(placed_host_heap, 2), Some(cbv_desc));
+    // Case A: deferred at recording time (recorded in `bound_table_ranges`, not eagerly synced).
+    assert_eq!(host.last_write(placed_host_heap, 2), None);
+    assert_eq!(host.last_write(placed_host_heap, 3), None);
     assert_eq!(
-        CpuDescriptorSlot::Shader(host.last_write(placed_host_heap, 3).unwrap()),
-        expected_uav_slot
+        cmd.state
+            .snapshot_bound_table_ranges()
+            .into_iter()
+            .map(|(h, s, c)| (Arc::as_ptr(&h), s, c))
+            .collect::<Vec<_>>(),
+        vec![(Arc::as_ptr(&placed.state.entry), 2, 4)]
     );
-    assert_eq!(placed.state.entry.get_uav_subresource(3), expected_uav_sub);
 
     // Case B: direct CPU memcpy AFTER SetGraphicsRootDescriptorTable (slot 5 inside table,
     // slot 10 bindless outside table), plus corrupted checksum (slot 11) and wrong heap type
@@ -12992,6 +12996,13 @@ fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
         let list_arr = [cmd.as_void_ptr()];
         ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_arr.as_ptr());
     }
+    // Case A and Case B are both mirrored at `ExecuteCommandLists` before `HostGpu::submit`.
+    assert_eq!(host.last_write(placed_host_heap, 2), Some(cbv_desc));
+    assert_eq!(
+        CpuDescriptorSlot::Shader(host.last_write(placed_host_heap, 3).unwrap()),
+        expected_uav_slot
+    );
+    assert_eq!(placed.state.entry.get_uav_subresource(3), expected_uav_sub);
     assert_eq!(host.last_write(placed_host_heap, 5), Some(cbv_desc));
     assert_eq!(host.last_write(placed_host_heap, 10), Some(persistent_cbv));
     assert_eq!(host.write_count(placed_host_heap, 11), writes_before_11);
@@ -13091,6 +13102,366 @@ fn xbox_chained_create_memcpy_copy_descriptors_coherent() {
         sv_dst.state.entry.slots.read().unwrap()[3],
         CpuDescriptorSlot::Shader(null_cbv)
     );
+    host.destroy_buffer(buf_id);
+}
+
+#[test]
+fn xbox_deferred_root_table_with_ensure_written_and_clear_uav_raw_token() {
+    let host = Arc::new(MirrorTestHost::new());
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let staging = make_owned_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, 0);
+    let mut backing = vec![AlignedDescSlot([0u64; 4]); 8];
+    let base = backing.as_mut_ptr() as usize;
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(RangePinner {
+        base,
+        len: backing.len() * size_of::<AlignedDescSlot>(),
+        writable: true,
+    });
+    dev.state.descriptors.set_memory_hooks(None, Some(pinner));
+    let placed = make_placed_heap(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        8,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        base,
+    );
+    let placed_host_heap = placed.state.entry.host_heap_id().unwrap();
+
+    // Create a UAV buffer view in `staging` slot 0 and raw-copy its token into `placed` slot 2.
+    let buf_id = host
+        .create_buffer(&BufferDesc::new(
+            256,
+            BufferUsage {
+                unordered_access: true,
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .unwrap();
+    let buf_addr = host.buffer_address(buf_id).unwrap();
+    dev.state.buffer_addrs.insert(buf_addr, 256, buf_id);
+    let res = new_resource(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        ResourceHandle::Buffer(buf_id),
+        D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            width: 256,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        },
+        D3D12_HEAP_PROPERTIES::default(),
+        0,
+        MemoryClass::Device,
+        buf_addr,
+        &dev.state.upload_tracker,
+    );
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: 1, // D3D12_UAV_DIMENSION_BUFFER
+        first_element_or_mip: 0,
+        num_elements_or_plane: 64,
+        structure_byte_stride: 4,
+    };
+    unsafe {
+        dev_create_unordered_access_view(
+            dev.as_void_ptr(),
+            res.as_void_ptr(),
+            std::ptr::null_mut(),
+            &uav_desc,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: staging.state.entry.cpu_base(),
+            },
+        );
+    }
+    let tok = unsafe { *(staging.state.entry.cpu_base() as *const [u64; 4]) };
+    backing[2].0 = tok;
+
+    // 1. SetComputeRootDescriptorTable must NOT eagerly sync the placed heap.
+    let root_sig = new_root_signature(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        host.create_root_signature(&RootSignatureDesc::new(&[]))
+            .unwrap(),
+        vec![crate::root_sig::RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![gantry_host_api::pipeline::TableRange::new(
+                DescriptorKind::UnorderedAccessView,
+                4,
+            )],
+        }],
+        Vec::new(),
+    );
+    let cmd = crate::cmdlist::new_xbox_command_list(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&dev.state.descriptors),
+        Arc::clone(&dev.state.buffer_addrs),
+        Arc::clone(&dev.state.dual_depth_uav_textures),
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    let queue = crate::queue::new_command_queue_for_origin_with_descriptors(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&dev.state.upload_tracker),
+        Arc::clone(&dev.state.descriptors),
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        DeviceOrigin::Xbox,
+    );
+    unsafe {
+        let xvtbl = &*(cmd.vtbl as *const crate::cmdlist::ID3D12GraphicsCommandListVtbl
+            as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvtbl.set_compute_root_signature)(cmd.as_void_ptr(), root_sig.as_void_ptr());
+        (xvtbl.set_compute_root_descriptor_table)(
+            cmd.as_void_ptr(),
+            0,
+            crate::heap::encode_gpu_handle(placed.state.heap_id, 2),
+        );
+    }
+    assert_eq!(host.write_count(placed_host_heap, 2), 0);
+    assert_eq!(
+        cmd.state
+            .snapshot_bound_table_ranges()
+            .into_iter()
+            .map(|(h, s, c)| (Arc::as_ptr(&h), s, c))
+            .collect::<Vec<_>>(),
+        vec![(Arc::as_ptr(&placed.state.entry), 2, 4)]
+    );
+
+    // 2. `ensure_table_ranges_written` (run by draw/dispatch before submit) fills null_desc
+    //    without touching `last_synced`, so submit-time sync MUST still overwrite with the real
+    //    descriptor!
+    crate::cmdlist::ensure_table_ranges_written(
+        &*host,
+        &placed.state.entry,
+        &[DescriptorRange::new(placed_host_heap, 2, 4)],
+    )
+    .expect("ensure_table_ranges_written");
+    let null_desc = Descriptor::Buffer(BufferView::raw(0, 0));
+    assert_eq!(host.last_write(placed_host_heap, 2), Some(null_desc));
+    assert_eq!(placed.state.entry.last_synced.get(2), Some(0));
+
+    // 3. ClearUnorderedAccessViewUint on a raw-token slot (slot 1 of staging, whose mirror is
+    //    still `Empty`) must sync that 1 slot on demand and record the clear!
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            staging.state.entry.cpu_base() as *const u8,
+            (staging.state.entry.cpu_base() + DESCRIPTOR_HANDLE_INCREMENT) as *mut u8,
+            DESCRIPTOR_HANDLE_INCREMENT,
+        );
+    }
+    assert!(matches!(
+        staging.state.entry.slots.read().unwrap()[1],
+        CpuDescriptorSlot::Empty
+    ));
+    let clear_vals = [0x1122_3344u32; 4];
+    unsafe {
+        let xvtbl = &*(cmd.vtbl as *const crate::cmdlist::ID3D12GraphicsCommandListVtbl
+            as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+        (xvtbl.clear_unordered_access_view_uint)(
+            cmd.as_void_ptr(),
+            crate::heap::encode_gpu_handle(placed.state.heap_id, 2),
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: staging.state.entry.cpu_base() + DESCRIPTOR_HANDLE_INCREMENT,
+            },
+            res.as_void_ptr(),
+            &clear_vals,
+            0,
+            std::ptr::null(),
+        );
+        assert_eq!(((*cmd.vtbl).close)(cmd.as_void_ptr()), S_OK);
+        let list_arr = [cmd.as_void_ptr()];
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_arr.as_ptr());
+    }
+    let expected_uav = Descriptor::Buffer(BufferView::structured(buf_addr, 256, 4));
+    assert_eq!(
+        staging.state.entry.slots.read().unwrap()[1],
+        CpuDescriptorSlot::Shader(expected_uav)
+    );
+    assert_eq!(host.last_write(placed_host_heap, 2), Some(expected_uav));
+    assert!(placed.state.entry.last_synced.get(2).unwrap() != 0);
+    drop(res);
+    host.destroy_buffer(buf_id);
+}
+
+#[test]
+fn xbox_copy_src_fast_path_skips_mirrored_and_catches_raw_memcpy() {
+    let host = Arc::new(MirrorTestHost::new());
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let src = make_owned_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, 0);
+    let donor = make_owned_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, 0);
+    let dst = make_owned_heap(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let src_host_heap = src.state.entry.host_heap_id().unwrap();
+
+    let buf_id = host
+        .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
+        .unwrap();
+    let buf_addr = host.buffer_address(buf_id).unwrap();
+    dev.state.buffer_addrs.insert(buf_addr, 512, buf_id);
+    write_test_cbv(&dev, buf_addr, 128, src.state.entry.cpu_base());
+    write_test_cbv(&dev, buf_addr + 128, 128, donor.state.entry.cpu_base());
+
+    let tex_id = host
+        .create_texture(&TextureDesc {
+            width: 4,
+            height: 4,
+            depth: 1,
+            array_layers: 4,
+            mip_levels: 2,
+            format: Format::R8G8B8A8Unorm,
+            sample_count: 1,
+            usage: gantry_host_api::resource::TextureUsage {
+                sampled: true,
+                unordered_access: true,
+                ..Default::default()
+            },
+            dimension: gantry_host_api::resource::TextureDimension::D2,
+            memory: MemoryClass::Device,
+            initial_state: gantry_host_api::resource::ResourceState::UnorderedAccess,
+        })
+        .unwrap();
+    let tex_res = new_resource(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        ResourceHandle::Texture {
+            id: tex_id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            width: 4,
+            height: 4,
+            depth_or_array_size: 4,
+            mip_levels: 2,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        },
+        D3D12_HEAP_PROPERTIES::default(),
+        0,
+        MemoryClass::Device,
+        0,
+        &dev.state.upload_tracker,
+    );
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: 5, // D3D12_UAV_DIMENSION_TEXTURE2DARRAY
+        first_element_or_mip: 1u64 | (1u64 << 32),
+        num_elements_or_plane: 2,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        dev_create_unordered_access_view(
+            dev.as_void_ptr(),
+            tex_res.as_void_ptr(),
+            std::ptr::null_mut(),
+            &uav_desc,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: src.state.entry.cpu_base() + DESCRIPTOR_HANDLE_INCREMENT,
+            },
+        );
+    }
+
+    let writes_before = host
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(h, _, _)| *h == src_host_heap)
+        .count();
+
+    // Case A: copying already-mirrored `Create*View` slots (CBV with BufferViewMeta + UAV with
+    // UavTextureSubresource + Empty slots 2..4) triggers ZERO redundant `write_descriptors` calls
+    // on the source staging heap.
+    unsafe {
+        dev_copy_descriptors_simple(
+            dev.as_void_ptr(),
+            4,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: dst.state.entry.cpu_base(),
+            },
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: src.state.entry.cpu_base(),
+            },
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    let writes_after = host
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(h, _, _)| *h == src_host_heap)
+        .count();
+    assert_eq!(writes_after, writes_before);
+    assert_eq!(
+        dst.state.entry.get_uav_subresource(1),
+        src.state.entry.get_uav_subresource(1)
+    );
+    assert_eq!(
+        dst.state.entry.get_buffer_view_meta(0),
+        src.state.entry.get_buffer_view_meta(0)
+    );
+
+    // Case B: raw guest memcpy overwriting slot 0 with a different CBV token and zeroing slot 1
+    // MUST still be detected, mirrored onto `src`, and copied into `dst`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            donor.state.entry.cpu_base() as *const u8,
+            src.state.entry.cpu_base() as *mut u8,
+            DESCRIPTOR_HANDLE_INCREMENT,
+        );
+        std::ptr::write_bytes(
+            (src.state.entry.cpu_base() + DESCRIPTOR_HANDLE_INCREMENT) as *mut u8,
+            0,
+            DESCRIPTOR_HANDLE_INCREMENT,
+        );
+        dev_copy_descriptors_simple(
+            dev.as_void_ptr(),
+            2,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: dst.state.entry.cpu_base() + 2 * DESCRIPTOR_HANDLE_INCREMENT,
+            },
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: src.state.entry.cpu_base(),
+            },
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    let expected_donor = Descriptor::Buffer(BufferView::structured(buf_addr + 128, 128, 16));
+    let null_cbv = Descriptor::Buffer(BufferView::raw(0, 0));
+    assert_eq!(
+        dst.state.entry.slots.read().unwrap()[2],
+        CpuDescriptorSlot::Shader(expected_donor)
+    );
+    assert_eq!(
+        dst.state.entry.slots.read().unwrap()[3],
+        CpuDescriptorSlot::Shader(null_cbv)
+    );
+    assert_eq!(dst.state.entry.get_uav_subresource(3), None);
+    drop(tex_res);
     host.destroy_buffer(buf_id);
 }
 

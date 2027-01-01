@@ -12,6 +12,8 @@ mod placed_extents;
 mod queries;
 mod readback;
 mod recording;
+#[cfg(test)]
+pub(crate) use recording::ensure_table_ranges_written;
 mod replay;
 mod replay_log;
 #[cfg(test)]

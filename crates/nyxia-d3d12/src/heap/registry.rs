@@ -1554,7 +1554,7 @@ impl DescriptorRegistry {
             let _scrub_guard = self.lock_scrub_read();
             cost.lock = spent(locking);
             let resolving = clock();
-            let resolved: Vec<ResolvedMirrorEntry> = {
+            let mut resolved: Vec<ResolvedMirrorEntry> = {
                 // Preserve strict lock order: `retired_texture_views` -> `dead_buffer_ranges` ->
                 // `tokens`.
                 let retired = self
@@ -1622,6 +1622,25 @@ impl DescriptorRegistry {
                 out
             };
             cost.resolve = spent(resolving);
+            if !uses_last_synced {
+                let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
+                let uavs = entry
+                    .uav_subresources
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                let buffers = entry
+                    .buffer_view_meta
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                super::commit::retain_untracked_changes(
+                    &slots,
+                    &uavs,
+                    &buffers,
+                    null_desc,
+                    &mut resolved,
+                    &mut cleared,
+                );
+            }
             if resolved.is_empty() && cleared.is_empty() {
                 crate::frame_cost::add_descriptor_slot_results(0, 0, differing);
                 crate::frame_cost::add_descriptor_mirror_cost(&cost);
@@ -1635,7 +1654,7 @@ impl DescriptorRegistry {
                 uses_last_synced,
                 timing,
             };
-            let committed = target.commit_all(&self.scan_pool, resolved, cleared, &mut cost);
+            let committed = target.commit_all(resolved, cleared, &mut cost);
             mirrored_count = committed.mirrored;
             cleared_count = committed.cleared;
             undisturbed &= committed.undisturbed;

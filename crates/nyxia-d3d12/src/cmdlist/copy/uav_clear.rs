@@ -96,6 +96,39 @@ unsafe fn record_clear_uav(
     if resolved.entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
         return;
     }
+    if obj.state.is_xbox {
+        let should_sync = if !resolved.entry.last_synced.is_empty() {
+            true
+        } else {
+            let is_empty = matches!(
+                resolved
+                    .entry
+                    .slots
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(resolved.slot as usize),
+                Some(CpuDescriptorSlot::Empty)
+            );
+            let has_token = matches!(
+                &resolved.entry.cpu_backing,
+                crate::heap::HeapCpuBacking::Owned(storage)
+                    if storage
+                        .get(resolved.slot as usize)
+                        .is_some_and(|cell| crate::heap::is_token_word(cell.load_word0()))
+            );
+            is_empty || has_token
+        };
+        if should_sync {
+            let _apart = crate::frame_cost::off_submit_sync();
+            obj.state.descriptors.sync_heap_range(
+                &*obj.state.host,
+                &resolved.entry,
+                resolved.slot,
+                1,
+                "clear_uav",
+            );
+        }
+    }
     let buffer_view_meta = resolved.entry.get_buffer_view_meta(resolved.slot);
     let uav_slot = {
         let slots = resolved
