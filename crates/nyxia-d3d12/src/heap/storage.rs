@@ -1,7 +1,8 @@
 //! CPU descriptor slot storage, backing allocations, and `HeapEntry`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map, hash_map};
-use std::mem::{align_of, size_of};
+use std::marker::PhantomData;
+use std::mem::{MaybeUninit, align_of, size_of};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -420,42 +421,240 @@ pub(crate) const SHADOW_RECONCILED_PATCHED_FLAG: u64 = 1u64 << 63;
 /// [`HeapEntry::last_reconciled_shadow_gen`] (`#1084`).
 pub(crate) const SHADOW_RECONCILED_GEN_MASK: u64 = !SHADOW_RECONCILED_PATCHED_FLAG;
 
-/// Number of slot bits covered by one [`SlotMap`] page (`1 << 12` = 4,096 slots).
-const SLOT_MAP_PAGE_SHIFT: u32 = 12;
+/// Number of slot bits covered by one [`SlotMap`] page (`1 << 8` = 256 slots).
+const SLOT_MAP_PAGE_SHIFT: u32 = 8;
 const SLOT_MAP_PAGE_LEN: usize = 1 << SLOT_MAP_PAGE_SHIFT;
 const SLOT_MAP_PAGE_MASK: usize = SLOT_MAP_PAGE_LEN - 1;
-/// Upper bound on outer page pointers for a descriptor heap (`MAX_DESCRIPTOR_HEAP_DESCRIPTORS / 4096`).
+/// Number of `u64` words in a page's occupancy bitmask (`256 / 64 = 4`).
+const SLOT_MAP_MASK_WORDS: usize = SLOT_MAP_PAGE_LEN / 64;
+/// Maximum number of empty pages retained in [`SlotMap`]'s freelist to avoid alloc/free churn.
+const SLOT_MAP_FREELIST_CAP: usize = 2;
+/// Upper bound on outer page pointers for a descriptor heap (`MAX_DESCRIPTOR_HEAP_DESCRIPTORS / 256`).
 const MAX_SLOT_MAP_PAGES: usize =
     (MAX_DESCRIPTOR_HEAP_DESCRIPTORS as usize).div_ceil(SLOT_MAP_PAGE_LEN);
 
-#[derive(Clone, Debug)]
 struct SlotPage<V> {
+    /// Occupancy bitmask: bit `offset & 63` of `mask[offset >> 6]` is `1` iff `entries[offset]`
+    /// holds an initialized `(slot, value)`.
+    mask: [u64; SLOT_MAP_MASK_WORDS],
     /// Stores `(slot, value)` per slot so `iter()` can return `(&u32, &V)` matching the previous
     /// `HashMap` side-table contract without changing external callers.
-    entries: Box<[Option<(u32, V)>]>,
-    count: u16,
+    entries: Box<[MaybeUninit<(u32, V)>; SLOT_MAP_PAGE_LEN]>,
 }
 
 impl<V> SlotPage<V> {
-    fn new() -> Self {
-        let mut entries = Vec::with_capacity(SLOT_MAP_PAGE_LEN);
-        entries.resize_with(SLOT_MAP_PAGE_LEN, || None);
+    fn new_uninit() -> Self {
+        let mut entries = Vec::<MaybeUninit<(u32, V)>>::with_capacity(SLOT_MAP_PAGE_LEN);
+        // SAFETY: `MaybeUninit<T>` requires no initialization; slots remain logically
+        // uninitialized until their occupancy bit is set in `mask`.
+        unsafe { entries.set_len(SLOT_MAP_PAGE_LEN) };
+        let entries: Box<[MaybeUninit<(u32, V)>; SLOT_MAP_PAGE_LEN]> = entries
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
         Self {
-            entries: entries.into_boxed_slice(),
-            count: 0,
+            mask: [0; SLOT_MAP_MASK_WORDS],
+            entries,
         }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.mask == [0; SLOT_MAP_MASK_WORDS]
+    }
+
+    #[inline]
+    fn get(&self, offset: usize) -> Option<&V> {
+        let word = offset >> 6;
+        let bit = 1u64 << (offset & 63);
+        if self.mask[word] & bit == 0 {
+            return None;
+        }
+        // SAFETY: The occupancy bit is set, so `entries[offset]` is initialized.
+        Some(unsafe { &self.entries[offset].assume_init_ref().1 })
+    }
+
+    #[inline]
+    fn get_mut(&mut self, offset: usize) -> Option<&mut V> {
+        let word = offset >> 6;
+        let bit = 1u64 << (offset & 63);
+        if self.mask[word] & bit == 0 {
+            return None;
+        }
+        // SAFETY: The occupancy bit is set, so `entries[offset]` is initialized.
+        Some(unsafe { &mut self.entries[offset].assume_init_mut().1 })
+    }
+
+    #[inline]
+    fn insert(&mut self, offset: usize, slot: u32, value: V) -> Option<V> {
+        let word = offset >> 6;
+        let bit = 1u64 << (offset & 63);
+        if self.mask[word] & bit != 0 {
+            // SAFETY: The occupancy bit is set, so `entries[offset]` is initialized.
+            let entry = unsafe { self.entries[offset].assume_init_mut() };
+            entry.0 = slot;
+            Some(std::mem::replace(&mut entry.1, value))
+        } else {
+            self.entries[offset].write((slot, value));
+            self.mask[word] |= bit;
+            None
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, offset: usize) -> Option<V> {
+        let word = offset >> 6;
+        let bit = 1u64 << (offset & 63);
+        if self.mask[word] & bit == 0 {
+            return None;
+        }
+        self.mask[word] &= !bit;
+        // SAFETY: Bit was set before clearing; clearing first transfers ownership cleanly.
+        let (_, old) = unsafe { self.entries[offset].assume_init_read() };
+        Some(old)
+    }
+
+    #[inline]
+    fn iter(&self) -> SlotPageIter<'_, V> {
+        SlotPageIter {
+            mask: self.mask,
+            word_idx: 0,
+            entries: &self.entries,
+        }
+    }
+
+    #[inline]
+    fn values_mut(&mut self) -> SlotPageValuesMut<'_, V> {
+        SlotPageValuesMut {
+            mask: self.mask,
+            word_idx: 0,
+            entries: self.entries.as_mut_ptr(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<V> Drop for SlotPage<V> {
+    fn drop(&mut self) {
+        for word_idx in 0..SLOT_MAP_MASK_WORDS {
+            let mut bits = self.mask[word_idx];
+            self.mask[word_idx] = 0;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (word_idx << 6) | bit;
+                // SAFETY: Bit `idx` was set in `self.mask`, so `self.entries[idx]` is
+                // initialized. Clearing the mask word first prevents double-drop on unwind.
+                unsafe { self.entries[idx].assume_init_drop() };
+            }
+        }
+    }
+}
+
+impl<V: Clone> Clone for SlotPage<V> {
+    fn clone(&self) -> Self {
+        let mut cloned = Self::new_uninit();
+        for word_idx in 0..SLOT_MAP_MASK_WORDS {
+            let mut bits = self.mask[word_idx];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (word_idx << 6) | bit;
+                // SAFETY: Bit `idx` is set in `self.mask`, so `self.entries[idx]` is initialized.
+                let (slot, value) = unsafe { self.entries[idx].assume_init_ref() };
+                cloned.entries[idx].write((*slot, value.clone()));
+                // Set occupancy bit only after `value.clone()` succeeds for unwind safety.
+                cloned.mask[word_idx] |= 1u64 << bit;
+            }
+        }
+        cloned
+    }
+}
+
+struct SlotPageIter<'a, V> {
+    mask: [u64; SLOT_MAP_MASK_WORDS],
+    word_idx: usize,
+    entries: &'a [MaybeUninit<(u32, V)>; SLOT_MAP_PAGE_LEN],
+}
+
+impl<'a, V> Iterator for SlotPageIter<'a, V> {
+    type Item = (&'a u32, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.word_idx < SLOT_MAP_MASK_WORDS {
+            let bits = self.mask[self.word_idx];
+            if bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                self.mask[self.word_idx] = bits & (bits - 1);
+                let idx = (self.word_idx << 6) | bit;
+                // SAFETY: Bit `idx` was copied from the page's occupancy mask and is cleared
+                // before yielding, so `entries[idx]` is initialized and visited once.
+                let (slot, value) = unsafe { self.entries[idx].assume_init_ref() };
+                return Some((slot, value));
+            }
+            self.word_idx += 1;
+        }
+        None
+    }
+}
+
+struct SlotPageValuesMut<'a, V> {
+    mask: [u64; SLOT_MAP_MASK_WORDS],
+    word_idx: usize,
+    entries: *mut MaybeUninit<(u32, V)>,
+    _marker: PhantomData<&'a mut SlotPage<V>>,
+}
+
+impl<'a, V> Iterator for SlotPageValuesMut<'a, V> {
+    type Item = &'a mut V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.word_idx < SLOT_MAP_MASK_WORDS {
+            let bits = self.mask[self.word_idx];
+            if bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                self.mask[self.word_idx] = bits & (bits - 1);
+                let idx = (self.word_idx << 6) | bit;
+                // SAFETY: `self.mask` starts as a copy of the page's occupancy mask and each bit
+                // is cleared before yielding, so `idx` is initialized, in bounds (< 256), and
+                // yielded at most once, guaranteeing disjoint `&mut V` references for `'a`.
+                let entry = unsafe { (*self.entries.add(idx)).assume_init_mut() };
+                return Some(&mut entry.1);
+            }
+            self.word_idx += 1;
+        }
+        None
     }
 }
 
 /// Two-level paged direct-indexed side table keyed by descriptor slot index.
 ///
-/// Allocates 4,096-slot pages lazily with zero hashing or probing, frees a page when its last
-/// live entry is removed, and rejects slots at or above [`MAX_DESCRIPTOR_HEAP_DESCRIPTORS`] so the
-/// outer page vector stays bounded (`<= 512` slots, ~4 KiB max on 64-bit targets).
-#[derive(Clone, Debug)]
+/// Allocates 256-slot bitmask-tracked `MaybeUninit` pages lazily with zero hashing, probing, or
+/// page zero-initialization, retains up to [`SLOT_MAP_FREELIST_CAP`] empty pages for reuse across
+/// cycling descriptor rings, and rejects slots at or above [`MAX_DESCRIPTOR_HEAP_DESCRIPTORS`] so
+/// the outer page pointer vector stays bounded.
 pub(crate) struct SlotMap<V> {
-    pages: Vec<Option<SlotPage<V>>>,
+    pages: Vec<Option<Box<SlotPage<V>>>>,
+    freelist: Vec<Box<SlotPage<V>>>,
     len: usize,
+}
+
+impl<V: Clone> Clone for SlotMap<V> {
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            freelist: Vec::new(),
+            len: self.len,
+        }
+    }
+}
+
+impl<V: std::fmt::Debug> std::fmt::Debug for SlotMap<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
 }
 
 impl<V> Default for SlotMap<V> {
@@ -469,6 +668,7 @@ impl<V> SlotMap<V> {
     pub(crate) const fn new() -> Self {
         Self {
             pages: Vec::new(),
+            freelist: Vec::new(),
             len: 0,
         }
     }
@@ -490,14 +690,18 @@ impl<V> SlotMap<V> {
         self.pages.iter().filter(|page| page.is_some()).count()
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn freelist_len(&self) -> usize {
+        self.freelist.len()
+    }
+
     #[inline]
     pub(crate) fn get(&self, slot: &u32) -> Option<&V> {
         let s = *slot;
         let page_idx = (s >> SLOT_MAP_PAGE_SHIFT) as usize;
         let offset = (s as usize) & SLOT_MAP_PAGE_MASK;
-        self.pages.get(page_idx)?.as_ref()?.entries[offset]
-            .as_ref()
-            .map(|(_, value)| value)
+        self.pages.get(page_idx)?.as_deref()?.get(offset)
     }
 
     #[inline]
@@ -505,9 +709,10 @@ impl<V> SlotMap<V> {
         let s = *slot;
         let page_idx = (s >> SLOT_MAP_PAGE_SHIFT) as usize;
         let offset = (s as usize) & SLOT_MAP_PAGE_MASK;
-        self.pages.get_mut(page_idx)?.as_mut()?.entries[offset]
-            .as_mut()
-            .map(|(_, value)| value)
+        self.pages
+            .get_mut(page_idx)?
+            .as_deref_mut()?
+            .get_mut(offset)
     }
 
     #[inline]
@@ -525,15 +730,17 @@ impl<V> SlotMap<V> {
         if page_idx >= self.pages.len() {
             self.pages.resize_with(page_idx + 1, || None);
         }
-        let page = self.pages[page_idx].get_or_insert_with(SlotPage::new);
-        match page.entries[offset].replace((slot, value)) {
-            Some((_, old)) => Some(old),
-            None => {
-                page.count += 1;
-                self.len += 1;
-                None
-            }
+        let freelist = &mut self.freelist;
+        let page = self.pages[page_idx].get_or_insert_with(|| {
+            freelist
+                .pop()
+                .unwrap_or_else(|| Box::new(SlotPage::new_uninit()))
+        });
+        let old = page.insert(offset, slot, value);
+        if old.is_none() {
+            self.len += 1;
         }
+        old
     }
 
     #[inline]
@@ -541,12 +748,17 @@ impl<V> SlotMap<V> {
         let s = *slot;
         let page_idx = (s >> SLOT_MAP_PAGE_SHIFT) as usize;
         let offset = (s as usize) & SLOT_MAP_PAGE_MASK;
-        let page = self.pages.get_mut(page_idx)?.as_mut()?;
-        let (_, old) = page.entries[offset].take()?;
-        page.count -= 1;
+        let (old, became_empty) = {
+            let page = self.pages.get_mut(page_idx)?.as_deref_mut()?;
+            let old = page.remove(offset)?;
+            (old, page.is_empty())
+        };
         self.len -= 1;
-        if page.count == 0 {
-            self.pages[page_idx] = None;
+        if became_empty
+            && let Some(empty_page) = self.pages[page_idx].take()
+            && self.freelist.len() < SLOT_MAP_FREELIST_CAP
+        {
+            self.freelist.push(empty_page);
         }
         Some(old)
     }
@@ -555,16 +767,13 @@ impl<V> SlotMap<V> {
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.pages.clear();
+        self.freelist.clear();
         self.len = 0;
     }
 
     #[inline]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&u32, &V)> {
-        self.pages.iter().flatten().flat_map(|page| {
-            page.entries
-                .iter()
-                .filter_map(|entry| entry.as_ref().map(|(slot, value)| (slot, value)))
-        })
+        self.pages.iter().flatten().flat_map(|page| page.iter())
     }
 
     #[inline]
@@ -574,21 +783,30 @@ impl<V> SlotMap<V> {
 
     #[inline]
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.pages.iter_mut().flatten().flat_map(|page| {
-            page.entries
-                .iter_mut()
-                .filter_map(|entry| entry.as_mut().map(|(_, value)| value))
-        })
+        self.pages
+            .iter_mut()
+            .flatten()
+            .flat_map(|page| page.values_mut())
     }
 }
 
+/// Inline capacity for [`SlotSet`] before spilling to a heap-allocated `HashSet`.
+const SLOT_SET_INLINE_CAP: usize = 4;
+/// Demote [`SlotSet::Many`] back to [`SlotSet::Inline`] only at or below this count so
+/// oscillation around the inline boundary does not reallocate.
+const SLOT_SET_DEMOTE_LEN: usize = 2;
+
 /// Inline small set of descriptor slot indices for reverse indexes (`texture_view_slots`,
-/// `buffer_bda_slots`). Avoids a heap-allocated `HashSet` for the common single-slot case.
+/// `buffer_bda_slots`). Keeps up to [`SLOT_SET_INLINE_CAP`] aliases inline with zero heap
+/// allocation and demotes back from `Many` only at `<= SLOT_SET_DEMOTE_LEN` for hysteresis.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum SlotSet {
     #[default]
     Empty,
-    One(u32),
+    /// Invariant: `1 <= len as usize <= SLOT_SET_INLINE_CAP`, distinct entries in `slots[..len]`,
+    /// unused tail entries zeroed.
+    Inline([u32; SLOT_SET_INLINE_CAP], u8),
+    /// Invariant: `set.len() > SLOT_SET_DEMOTE_LEN`.
     Many(Box<HashSet<u32, FxBuildHasher>>),
 }
 
@@ -598,7 +816,7 @@ impl SlotSet {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::One(_) => 1,
+            Self::Inline(_, len) => *len as usize,
             Self::Many(set) => set.len(),
         }
     }
@@ -613,7 +831,7 @@ impl SlotSet {
     pub(crate) fn contains(&self, slot: u32) -> bool {
         match self {
             Self::Empty => false,
-            Self::One(only) => *only == slot,
+            Self::Inline(slots, len) => slots[..*len as usize].contains(&slot),
             Self::Many(set) => set.contains(&slot),
         }
     }
@@ -622,15 +840,26 @@ impl SlotSet {
     pub(crate) fn insert(&mut self, slot: u32) -> bool {
         match self {
             Self::Empty => {
-                *self = Self::One(slot);
+                let mut slots = [0u32; SLOT_SET_INLINE_CAP];
+                slots[0] = slot;
+                *self = Self::Inline(slots, 1);
                 true
             }
-            Self::One(existing) => {
-                if *existing == slot {
+            Self::Inline(slots, len_byte) => {
+                let len = *len_byte as usize;
+                if slots[..len].contains(&slot) {
                     return false;
                 }
-                let mut set = HashSet::with_capacity_and_hasher(2, FxBuildHasher);
-                set.insert(*existing);
+                if len < SLOT_SET_INLINE_CAP {
+                    slots[len] = slot;
+                    *len_byte = (len + 1) as u8;
+                    return true;
+                }
+                let mut set =
+                    HashSet::with_capacity_and_hasher(SLOT_SET_INLINE_CAP * 2, FxBuildHasher);
+                for &existing in slots.iter() {
+                    set.insert(existing);
+                }
                 set.insert(slot);
                 *self = Self::Many(Box::new(set));
                 true
@@ -643,26 +872,34 @@ impl SlotSet {
     pub(crate) fn remove(&mut self, slot: u32) -> bool {
         match self {
             Self::Empty => false,
-            Self::One(existing) => {
-                if *existing == slot {
+            Self::Inline(slots, len_byte) => {
+                let len = *len_byte as usize;
+                let Some(pos) = slots[..len].iter().position(|&existing| existing == slot) else {
+                    return false;
+                };
+                let last = len - 1;
+                if last == 0 {
                     *self = Self::Empty;
-                    true
                 } else {
-                    false
+                    slots[pos] = slots[last];
+                    slots[last] = 0;
+                    *len_byte = last as u8;
                 }
+                true
             }
             Self::Many(set) => {
                 if !set.remove(&slot) {
                     return false;
                 }
-                match set.len() {
-                    0 => *self = Self::Empty,
-                    1 => {
-                        if let Some(&only) = set.iter().next() {
-                            *self = Self::One(only);
-                        }
+                let len = set.len();
+                if len == 0 {
+                    *self = Self::Empty;
+                } else if len <= SLOT_SET_DEMOTE_LEN {
+                    let mut slots = [0u32; SLOT_SET_INLINE_CAP];
+                    for (dst, &val) in slots.iter_mut().zip(set.iter()) {
+                        *dst = val;
                     }
-                    _ => {}
+                    *self = Self::Inline(slots, len as u8);
                 }
                 true
             }
@@ -673,7 +910,7 @@ impl SlotSet {
     pub(crate) fn iter(&self) -> SlotSetIter<'_> {
         match self {
             Self::Empty => SlotSetIter::Empty,
-            Self::One(slot) => SlotSetIter::One(std::iter::once(*slot)),
+            Self::Inline(slots, len) => SlotSetIter::Inline(slots[..*len as usize].iter().copied()),
             Self::Many(set) => SlotSetIter::Many(set.iter()),
         }
     }
@@ -681,7 +918,7 @@ impl SlotSet {
 
 pub(crate) enum SlotSetIter<'a> {
     Empty,
-    One(std::iter::Once<u32>),
+    Inline(std::iter::Copied<std::slice::Iter<'a, u32>>),
     Many(std::collections::hash_set::Iter<'a, u32>),
 }
 
@@ -692,7 +929,7 @@ impl Iterator for SlotSetIter<'_> {
     fn next(&mut self) -> Option<u32> {
         match self {
             Self::Empty => None,
-            Self::One(iter) => iter.next(),
+            Self::Inline(iter) => iter.next(),
             Self::Many(iter) => iter.next().copied(),
         }
     }
@@ -701,7 +938,7 @@ impl Iterator for SlotSetIter<'_> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
             Self::Empty => (0, Some(0)),
-            Self::One(iter) => iter.size_hint(),
+            Self::Inline(iter) => iter.size_hint(),
             Self::Many(iter) => iter.size_hint(),
         }
     }
@@ -711,7 +948,11 @@ impl ExactSizeIterator for SlotSetIter<'_> {}
 
 pub(crate) enum SlotSetIntoIter {
     Empty,
-    One(std::iter::Once<u32>),
+    Inline {
+        slots: [u32; SLOT_SET_INLINE_CAP],
+        idx: u8,
+        len: u8,
+    },
     Many(std::collections::hash_set::IntoIter<u32>),
 }
 
@@ -722,7 +963,15 @@ impl Iterator for SlotSetIntoIter {
     fn next(&mut self) -> Option<u32> {
         match self {
             Self::Empty => None,
-            Self::One(iter) => iter.next(),
+            Self::Inline { slots, idx, len } => {
+                if *idx < *len {
+                    let value = slots[*idx as usize];
+                    *idx += 1;
+                    Some(value)
+                } else {
+                    None
+                }
+            }
             Self::Many(iter) => iter.next(),
         }
     }
@@ -731,7 +980,10 @@ impl Iterator for SlotSetIntoIter {
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
             Self::Empty => (0, Some(0)),
-            Self::One(iter) => iter.size_hint(),
+            Self::Inline { idx, len, .. } => {
+                let rem = len.saturating_sub(*idx) as usize;
+                (rem, Some(rem))
+            }
             Self::Many(iter) => iter.size_hint(),
         }
     }
@@ -757,7 +1009,7 @@ impl IntoIterator for SlotSet {
     fn into_iter(self) -> Self::IntoIter {
         match self {
             Self::Empty => SlotSetIntoIter::Empty,
-            Self::One(slot) => SlotSetIntoIter::One(std::iter::once(slot)),
+            Self::Inline(slots, len) => SlotSetIntoIter::Inline { slots, idx: 0, len },
             Self::Many(set) => SlotSetIntoIter::Many((*set).into_iter()),
         }
     }
@@ -899,6 +1151,128 @@ impl BufferBdaSlots {
         }
         if let Some(next) = new_bda {
             self.insert_slot(next, slot);
+        }
+    }
+
+    #[inline]
+    fn remove_slot_from_bucket(
+        bucket: &mut HashMap<u64, SlotSet, FxBuildHasher>,
+        bda: u64,
+        slot: u32,
+    ) {
+        if let hash_map::Entry::Occupied(mut slot_entry) = bucket.entry(bda) {
+            slot_entry.get_mut().remove(slot);
+            if slot_entry.get().is_empty() {
+                slot_entry.remove();
+            }
+        }
+    }
+
+    fn drain_bucket_changes(
+        bucket: &mut HashMap<u64, SlotSet, FxBuildHasher>,
+        key: u64,
+        changes: &[(u32, Option<u64>, Option<u64>)],
+        mut i: usize,
+    ) -> usize {
+        while i < changes.len() {
+            let (s, old_b, new_b) = changes[i];
+            if old_b == new_b {
+                i += 1;
+                continue;
+            }
+            let p = old_b.filter(|&a| a != 0);
+            let n = new_b.filter(|&a| a != 0);
+            match (p, n) {
+                (Some(pa), Some(na)) if bda_bucket(pa) == key && bda_bucket(na) == key => {
+                    Self::remove_slot_from_bucket(bucket, pa, s);
+                    bucket.entry(na).or_default().insert(s);
+                }
+                (None, Some(na)) if bda_bucket(na) == key => {
+                    bucket.entry(na).or_default().insert(s);
+                }
+                (Some(pa), None) if bda_bucket(pa) == key => {
+                    Self::remove_slot_from_bucket(bucket, pa, s);
+                }
+                (None, None) => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        i
+    }
+
+    fn skip_absent_bucket_removes(
+        key: u64,
+        changes: &[(u32, Option<u64>, Option<u64>)],
+        mut i: usize,
+    ) -> usize {
+        while i < changes.len() {
+            let (_, old_b, new_b) = changes[i];
+            if old_b == new_b {
+                i += 1;
+                continue;
+            }
+            let p = old_b.filter(|&a| a != 0);
+            let n = new_b.filter(|&a| a != 0);
+            if matches!((p, n), (Some(pa), None) if bda_bucket(pa) == key) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        i
+    }
+
+    /// Apply a batch of `(slot, old_bda, new_bda)` transitions while caching the active bucket
+    /// lookup across consecutive entries targeting the same 4 MiB slab.
+    pub(crate) fn apply_changes(&mut self, changes: &[(u32, Option<u64>, Option<u64>)]) {
+        let mut i = 0;
+        while i < changes.len() {
+            let (slot, old_bda, new_bda) = changes[i];
+            if old_bda == new_bda {
+                i += 1;
+                continue;
+            }
+            let prev = old_bda.filter(|&a| a != 0);
+            let next = new_bda.filter(|&a| a != 0);
+            let key = match (prev, next) {
+                (Some(p), Some(n)) if bda_bucket(p) == bda_bucket(n) => bda_bucket(n),
+                (None, Some(n)) => bda_bucket(n),
+                (Some(p), None) => bda_bucket(p),
+                (Some(p), Some(n)) => {
+                    self.remove_slot(p, slot);
+                    self.insert_slot(n, slot);
+                    i += 1;
+                    continue;
+                }
+                (None, None) => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let remove_empty = match self.buckets.entry(key) {
+                btree_map::Entry::Occupied(mut occ) => {
+                    let bucket = occ.get_mut();
+                    i = Self::drain_bucket_changes(bucket, key, changes, i);
+                    if bucket.is_empty() {
+                        occ.remove();
+                    }
+                    false
+                }
+                btree_map::Entry::Vacant(vac) => {
+                    if next.is_some() {
+                        let bucket = vac.insert(HashMap::with_hasher(FxBuildHasher));
+                        i = Self::drain_bucket_changes(bucket, key, changes, i);
+                        bucket.is_empty()
+                    } else {
+                        i = Self::skip_absent_bucket_removes(key, changes, i + 1);
+                        false
+                    }
+                }
+            };
+            if remove_empty {
+                self.buckets.remove(&key);
+            }
         }
     }
 
@@ -1506,10 +1880,10 @@ pub(crate) fn apply_buffer_bda_slot_change(
 
 #[cfg(test)]
 mod slot_set_tests {
-    use super::SlotSet;
+    use super::{SLOT_SET_DEMOTE_LEN, SLOT_SET_INLINE_CAP, SlotSet};
 
     #[test]
-    fn slot_set_transitions_and_duplicates() {
+    fn slot_set_transitions_hysteresis_and_duplicates() {
         let mut set = SlotSet::default();
         assert!(set.is_empty());
         assert_eq!(set.len(), 0);
@@ -1517,70 +1891,109 @@ mod slot_set_tests {
         assert!(!set.remove(10));
         assert_eq!(set.iter().collect::<Vec<_>>(), Vec::<u32>::new());
 
-        // 0 -> 1
-        assert!(set.insert(10));
-        assert!(matches!(set, SlotSet::One(10)));
-        assert!(!set.is_empty());
-        assert_eq!(set.len(), 1);
-        assert!(set.contains(10));
-        assert!(!set.contains(20));
+        // 0 -> 1..=4 stay Inline with zero heap allocation.
+        for (i, slot) in [10u32, 20, 30, 40].into_iter().enumerate() {
+            assert!(set.insert(slot));
+            assert!(matches!(set, SlotSet::Inline(_, _)));
+            assert!(!set.is_empty());
+            assert_eq!(set.len(), i + 1);
+            assert!(set.contains(slot));
+        }
+        assert_eq!(set.len(), SLOT_SET_INLINE_CAP);
+        assert!(!set.contains(50));
 
-        // Duplicate insert in One & remove non-member
-        assert!(!set.insert(10));
-        assert!(!set.remove(20));
-        assert!(matches!(set, SlotSet::One(10)));
-        assert_eq!(set.iter().collect::<Vec<_>>(), vec![10]);
-
-        // 1 -> 2 (promote to Many)
-        assert!(set.insert(20));
-        assert!(matches!(set, SlotSet::Many(_)));
-        assert_eq!(set.len(), 2);
-        assert!(set.contains(10) && set.contains(20));
-
-        // Duplicate insert in Many & remove non-member
+        // Duplicate insert in Inline & remove non-member.
         assert!(!set.insert(20));
-        assert!(!set.remove(30));
-        assert_eq!(set.len(), 2);
+        assert!(!set.remove(99));
+        assert!(matches!(set, SlotSet::Inline(_, 4)));
+        let mut inline_items: Vec<u32> = set.iter().collect();
+        inline_items.sort_unstable();
+        assert_eq!(inline_items, vec![10, 20, 30, 40]);
 
-        // 2 -> 3 -> 2
-        assert!(set.insert(30));
+        // Swap-remove inside Inline preserves remaining entries.
+        assert!(set.remove(20));
+        assert!(matches!(set, SlotSet::Inline(_, 3)));
+        assert!(!set.contains(20));
+        assert!(set.insert(25));
+        assert!(matches!(set, SlotSet::Inline(_, 4)));
+
+        // 4 -> 5 promotes to Many.
+        assert!(set.insert(50));
+        assert!(matches!(set, SlotSet::Many(_)));
+        assert_eq!(set.len(), 5);
+        assert!(
+            set.contains(10)
+                && set.contains(25)
+                && set.contains(30)
+                && set.contains(40)
+                && set.contains(50)
+        );
+
+        // Duplicate insert in Many & remove non-member.
+        assert!(!set.insert(50));
+        assert!(!set.remove(99));
+        assert_eq!(set.len(), 5);
+
+        // Hysteresis: 5 -> 4 -> 3 stay Many so oscillation around 4/5 does not reallocate.
+        assert!(set.remove(25));
+        assert_eq!(set.len(), 4);
+        assert!(matches!(set, SlotSet::Many(_)));
+        assert!(set.insert(60));
+        assert_eq!(set.len(), 5);
+        assert!(matches!(set, SlotSet::Many(_)));
+        assert!(set.remove(60));
+        assert!(set.remove(10));
         assert_eq!(set.len(), 3);
+        assert!(matches!(set, SlotSet::Many(_)));
+
         let mut items: Vec<u32> = (&set).into_iter().collect();
         items.sort_unstable();
-        assert_eq!(items, vec![10, 20, 30]);
-        assert!(set.remove(20));
+        assert_eq!(items, vec![30, 40, 50]);
+
+        // 3 -> 2 demotes back to Inline at SLOT_SET_DEMOTE_LEN.
+        assert!(set.remove(40));
+        assert_eq!(set.len(), SLOT_SET_DEMOTE_LEN);
+        assert!(matches!(set, SlotSet::Inline(_, 2)));
+        assert!(set.contains(30) && set.contains(50));
+        assert!(!set.contains(40));
+
+        // Duplicate remove of already-removed member.
+        assert!(!set.remove(40));
         assert_eq!(set.len(), 2);
-        assert!(matches!(set, SlotSet::Many(_)));
 
-        // 2 -> 1 (demote back to One)
-        assert!(set.remove(10));
-        assert!(matches!(set, SlotSet::One(30)));
-        assert_eq!(set.len(), 1);
-        assert!(set.contains(30));
-        assert!(!set.contains(10));
-
-        // Duplicate remove of already-removed member
-        assert!(!set.remove(10));
-        assert_eq!(set.len(), 1);
-
-        // 1 -> 0
+        // 2 -> 1 -> 0
         assert!(set.remove(30));
+        assert!(matches!(set, SlotSet::Inline(_, 1)));
+        assert!(set.contains(50));
+        assert!(set.remove(50));
         assert!(matches!(set, SlotSet::Empty));
         assert!(set.is_empty());
         assert_eq!(set.len(), 0);
         assert_eq!(set.into_iter().collect::<Vec<_>>(), Vec::<u32>::new());
 
-        // IntoIterator for One and Many
-        let mut one = SlotSet::default();
-        one.insert(7);
-        assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![7]);
+        // ExactSizeIterator for Inline and Many (both borrowed and owned).
+        let mut inline = SlotSet::default();
+        inline.insert(7);
+        inline.insert(11);
+        inline.insert(13);
+        let mut iter = inline.iter();
+        assert_eq!(iter.len(), 3);
+        assert_eq!(iter.next(), Some(7));
+        assert_eq!(iter.len(), 2);
+        let mut owned_iter = inline.into_iter();
+        assert_eq!(owned_iter.len(), 3);
+        assert_eq!(owned_iter.next(), Some(7));
+        assert_eq!(owned_iter.len(), 2);
+        assert_eq!(owned_iter.collect::<Vec<_>>(), vec![11, 13]);
 
         let mut many = SlotSet::default();
-        many.insert(3);
-        many.insert(9);
+        for s in [3u32, 9, 15, 21, 27] {
+            many.insert(s);
+        }
+        assert!(matches!(many, SlotSet::Many(_)));
         let mut out: Vec<u32> = many.into_iter().collect();
         out.sort_unstable();
-        assert_eq!(out, vec![3, 9]);
+        assert_eq!(out, vec![3, 9, 15, 21, 27]);
     }
 }
 
@@ -1762,6 +2175,52 @@ mod buffer_bda_slots_tests {
     }
 
     #[test]
+    fn apply_changes_batches_same_bucket_cross_bucket_and_prunes_empty() {
+        let mut index = BufferBdaSlots::default();
+        let b1_a = BUCKET_SIZE + 0x10;
+        let b1_b = BUCKET_SIZE + 0x20;
+        let b1_c = BUCKET_SIZE + 0x30;
+        let b2_a = BUCKET_SIZE * 2 + 0x10;
+        let b3_absent = BUCKET_SIZE * 3 + 0x40;
+
+        index.apply_changes(&[
+            (0, None, Some(b1_a)),
+            (1, None, Some(b1_a)),
+            (2, None, Some(b1_b)),
+            (0, Some(b1_a), Some(b1_c)),
+            (1, Some(b1_a), Some(b2_a)),
+            (3, Some(b3_absent), None),
+            (4, Some(b3_absent + 0x10), None),
+            (5, Some(b1_b), Some(b1_b)), // no-op
+            (6, None, Some(0)),          // zero BDA ignored
+        ]);
+        assert_eq!(index.bucket_count(), 2);
+        assert!(!index.contains_key(&b1_a));
+        assert_eq!(
+            index.get(&b1_b).map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![2])
+        );
+        assert_eq!(
+            index.get(&b1_c).map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![0])
+        );
+        assert_eq!(
+            index.get(&b2_a).map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![1])
+        );
+
+        // Removing all entries in bucket 1 prunes it cleanly, leaving bucket 2.
+        index.apply_changes(&[(2, Some(b1_b), None), (0, Some(b1_c), None)]);
+        assert_eq!(index.bucket_count(), 1);
+        assert!(index.contains_key(&b2_a));
+
+        // Removing last entry in bucket 2 prunes everything.
+        index.apply_changes(&[(1, Some(b2_a), None)]);
+        assert!(index.is_empty());
+        assert_eq!(index.bucket_count(), 0);
+    }
+
+    #[test]
     fn apply_texture_view_slot_change_prunes_empty_entries() {
         let mut views = ViewSlots::default();
         let v1 = TextureViewId::new(1, 1);
@@ -1827,12 +2286,21 @@ mod slot_map_tests {
         assert_eq!(map.len(), 1);
         assert_eq!(map.allocated_pages(), 1);
 
-        // Removing the last entry frees the page.
+        // Removing the last entry frees the page into the bounded freelist.
         assert_eq!(map.remove(&7), Some(205));
         assert!(map.is_empty());
         assert_eq!(map.len(), 0);
         assert_eq!(map.allocated_pages(), 0);
+        assert_eq!(map.freelist_len(), 1);
         assert_eq!(map.remove(&7), None);
+
+        // Reinserting reuses the freelist page instead of allocating a fresh one.
+        assert_eq!(map.insert(SLOT_MAP_PAGE_LEN as u32 + 3, 99), None);
+        assert_eq!(map.allocated_pages(), 1);
+        assert_eq!(map.freelist_len(), 0);
+        assert_eq!(map.remove(&(SLOT_MAP_PAGE_LEN as u32 + 3)), Some(99));
+        assert_eq!(map.allocated_pages(), 0);
+        assert_eq!(map.freelist_len(), 1);
 
         // Out-of-range slots are rejected cleanly without growing pages.
         assert_eq!(map.insert(MAX_DESCRIPTOR_HEAP_DESCRIPTORS, 1), None);
@@ -1846,8 +2314,8 @@ mod slot_map_tests {
     #[test]
     fn page_boundaries_multi_page_iteration_deallocation_and_clear() {
         let mut map = SlotMap::<u32>::new();
-        let last_p0 = (SLOT_MAP_PAGE_LEN - 1) as u32; // 4095
-        let first_p1 = SLOT_MAP_PAGE_LEN as u32; // 4096
+        let last_p0 = (SLOT_MAP_PAGE_LEN - 1) as u32; // 255
+        let first_p1 = SLOT_MAP_PAGE_LEN as u32; // 256
         let p3_slot = (SLOT_MAP_PAGE_LEN * 3 + 17) as u32;
 
         map.insert(p3_slot, 30);
@@ -1909,5 +2377,103 @@ mod slot_map_tests {
         assert_eq!(map.allocated_pages(), 2);
         assert!(map.remove(&4096).is_some());
         assert_eq!(map.allocated_pages(), 1);
+    }
+
+    #[test]
+    fn maybe_uninit_drop_runs_exactly_once_for_occupied_slots_and_freelist_is_capped() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropCounter {
+            slot: u32,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                let _ = self.slot;
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut map = SlotMap::<DropCounter>::new();
+
+        // Populate across 3 pages (plus overwrite one slot, which must drop the replaced value).
+        for page in 0..3u32 {
+            let slot = page * SLOT_MAP_PAGE_LEN as u32 + (page * 7);
+            map.insert(
+                slot,
+                DropCounter {
+                    slot,
+                    drops: Arc::clone(&drops),
+                },
+            );
+        }
+        // Overwrite slot 0.
+        let replaced = map.insert(
+            0,
+            DropCounter {
+                slot: 0,
+                drops: Arc::clone(&drops),
+            },
+        );
+        assert!(replaced.is_some());
+        drop(replaced);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        // Drain all 3 pages; freelist must cap at SLOT_MAP_FREELIST_CAP (2).
+        for page in 0..3u32 {
+            let slot = page * SLOT_MAP_PAGE_LEN as u32 + (page * 7);
+            assert!(map.remove(&slot).is_some());
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 4);
+        assert_eq!(map.allocated_pages(), 0);
+        assert_eq!(map.freelist_len(), super::SLOT_MAP_FREELIST_CAP);
+
+        // Populate again across multiple word boundaries inside page 0 and drop the whole map.
+        for offset in [0u32, 63, 64, 127, 128, 191, 192, 255] {
+            map.insert(
+                offset,
+                DropCounter {
+                    slot: offset,
+                    drops: Arc::clone(&drops),
+                },
+            );
+        }
+        assert_eq!(map.len(), 8);
+        assert_eq!(map.allocated_pages(), 1);
+        drop(map);
+        assert_eq!(drops.load(Ordering::Relaxed), 12);
+    }
+
+    #[test]
+    fn clone_and_debug_preserve_occupied_entries_only() {
+        let mut map = SlotMap::<u32>::new();
+        map.insert(0, 10);
+        map.insert(65, 20);
+        map.insert(SLOT_MAP_PAGE_LEN as u32 + 129, 30);
+        let cloned = map.clone();
+        assert_eq!(cloned.len(), 3);
+        assert_eq!(cloned.freelist_len(), 0);
+        assert_eq!(
+            cloned.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+            map.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>()
+        );
+        let dbg = format!("{cloned:?}");
+        assert!(dbg.contains("65: 20"));
+    }
+
+    #[test]
+    fn slot_and_buffer_meta_sizes() {
+        use super::{CpuDescriptorSlot, Descriptor};
+        assert_eq!(std::mem::size_of::<CpuDescriptorSlot>(), 48);
+        assert_eq!(std::mem::size_of::<Option<Descriptor>>(), 48);
+        assert_eq!(std::mem::size_of::<Descriptor>(), 48);
+        assert_eq!(std::mem::size_of::<super::BufferViewMeta>(), 56);
+        assert_eq!(
+            super::SLOT_MAP_PAGE_LEN,
+            256,
+            "SlotMap pages must be 256 slots"
+        );
     }
 }
