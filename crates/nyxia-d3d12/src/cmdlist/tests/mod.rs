@@ -1761,6 +1761,9 @@ impl HostGpu for ReplayTestHost {
     fn fence_value(&self, fence: gantry_host_api::FenceId) -> GpuResult<u64> {
         self.inner.fence_value(fence)
     }
+    fn signal_fence(&self, fence: gantry_host_api::FenceId, value: u64) -> GpuResult<()> {
+        self.inner.signal_fence(fence, value)
+    }
     fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
         if self.allow_deferred_waits.load(Ordering::Acquire)
             && let Some(wait) = desc.wait

@@ -20,7 +20,7 @@ pub struct SyncedWords(Box<[AtomicU64]>);
 
 impl SyncedWords {
     /// `count` words of `0`, or `None` when there is no memory for them.
-    pub(super) fn try_new(count: usize) -> Option<Self> {
+    pub(crate) fn try_new(count: usize) -> Option<Self> {
         let mut words = Vec::new();
         words.try_reserve_exact(count).ok()?;
         words.resize_with(count, AtomicU64::default);

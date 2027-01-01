@@ -137,6 +137,7 @@ pub(crate) use recording::recheck_loop3_late_writes;
 pub(crate) use recording::{Bindings, PendingCompute, PendingTable, SkipTextures};
 pub(crate) use recording::{
     InlineUploadBlock, PendingBottomOfPipeWrite, PendingGuestUmaCopy, PendingValueWait,
+    retire_inline_upload_blocks,
 };
 pub(crate) use replay::ReplayEpochPinGuard;
 #[cfg(test)]
@@ -591,21 +592,27 @@ impl CommandListState {
             return;
         }
         if !inline.is_empty() {
-            for block in &inline {
-                self.buffer_addrs.remove_by_id(block.buf_id);
-            }
-            let mut all_ok = true;
-            for (r, t) in &tickets {
-                if r.wait_and_reap_ticket(*t).is_err() {
-                    all_ok = false;
-                    break;
+            let deferred_reaper = self.deferred_buffer_reaper();
+            let has_timeline_reaper = deferred_reaper.as_ref().is_some_and(|r| r.has_timeline());
+            if has_timeline_reaper {
+                retire_inline_upload_blocks(
+                    &*self.host,
+                    &self.buffer_addrs,
+                    deferred_reaper.as_deref(),
+                    inline,
+                    false,
+                );
+                self.retire_scratch_buffers(scratch, tickets, false);
+            } else {
+                let mut all_ok = true;
+                for (r, t) in &tickets {
+                    if r.wait_and_reap_ticket(*t).is_err() {
+                        all_ok = false;
+                        break;
+                    }
                 }
-            }
-            if all_ok {
-                for block in inline {
-                    block.destroy_after_quiesce(&*self.host);
-                }
-                if !scratch.is_empty() {
+                retire_inline_upload_blocks(&*self.host, &self.buffer_addrs, None, inline, !all_ok);
+                if all_ok && !scratch.is_empty() {
                     if let Some((last_reaper, last_ticket)) = tickets.pop() {
                         last_reaper.retire(last_ticket, scratch);
                     } else {
@@ -614,27 +621,47 @@ impl CommandListState {
                         }
                     }
                 }
-            } else {
-                for block in inline {
-                    block.leak_on_quiesce_failure();
+            }
+        } else {
+            self.retire_scratch_buffers(scratch, tickets, false);
+        }
+    }
+
+    /// Retire scratch buffers against `tickets` (or via `wait_idle` / immediate destroy when no
+    /// tickets are recorded).
+    fn retire_scratch_buffers(
+        &self,
+        scratch: Vec<BufferId>,
+        mut tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
+        was_submitted: bool,
+    ) {
+        if scratch.is_empty() {
+            return;
+        }
+        if let Some((last_reaper, last_ticket)) = tickets.pop() {
+            let mut earlier_ok = true;
+            for (r, t) in tickets {
+                if r.wait_and_reap_ticket(t).is_err() {
+                    earlier_ok = false;
+                    break;
                 }
             }
-        } else if !scratch.is_empty() {
-            if let Some((last_reaper, last_ticket)) = tickets.pop() {
-                let mut earlier_ok = true;
-                for (r, t) in tickets {
-                    if r.wait_and_reap_ticket(t).is_err() {
-                        earlier_ok = false;
-                        break;
-                    }
-                }
-                if earlier_ok {
-                    last_reaper.retire(last_ticket, scratch);
-                }
-            } else {
+            if earlier_ok {
+                last_reaper.retire(last_ticket, scratch);
+            }
+        } else if was_submitted {
+            // Fallback for command lists submitted directly via raw `HostGpu::submit` outside
+            // `CommandQueue`: confirm GPU quiescence before destroying scratch buffers. On
+            // failure (e.g. device loss) skip destroying potentially in-flight handles.
+            if self.host.wait_idle().is_ok() {
+                flush_b4g4r4a4_readbacks_for_staging(&self.host, &scratch);
                 for buf_id in scratch {
                     self.host.destroy_buffer(buf_id);
                 }
+            }
+        } else {
+            for buf_id in scratch {
+                self.host.destroy_buffer(buf_id);
             }
         }
     }
@@ -1212,6 +1239,17 @@ impl CommandListState {
             })
     }
 
+    /// Resolve the owning device's [`crate::resource::DeferredBufferReaper`] so Xbox slot-148
+    /// inline upload blocks retire safely across active recording epochs, queues, and descriptor
+    /// heaps.
+    pub(crate) fn deferred_buffer_reaper(
+        &self,
+    ) -> Option<Arc<crate::resource::DeferredBufferReaper>> {
+        self.uma_importer
+            .as_ref()
+            .and_then(|u| u.deferred_buffer_reaper())
+    }
+
     /// Resolve the active `GuestResourceAllocator` from the command list or the current
     /// `D3D12RuntimeContext` for Xbox slot-148 inline command-buffer upload allocations.
     pub(crate) fn resource_allocator(
@@ -1722,22 +1760,34 @@ impl Drop for CommandListState {
                 deferred_tickets,
             )
         };
+        let deferred_reaper = self.deferred_buffer_reaper();
+        let has_timeline_reaper = deferred_reaper.as_ref().is_some_and(|r| r.has_timeline());
         if !deferred_inline.is_empty() {
-            for block in &deferred_inline {
-                self.buffer_addrs.remove_by_id(block.buf_id);
-            }
-            let mut all_ok = true;
-            for (r, t) in &deferred_tickets {
-                if r.wait_and_reap_ticket(*t).is_err() {
-                    all_ok = false;
-                    break;
+            if has_timeline_reaper {
+                retire_inline_upload_blocks(
+                    &*self.host,
+                    &self.buffer_addrs,
+                    deferred_reaper.as_deref(),
+                    deferred_inline,
+                    false,
+                );
+                self.retire_scratch_buffers(deferred_scratch, deferred_tickets, false);
+            } else {
+                let mut all_ok = true;
+                for (r, t) in &deferred_tickets {
+                    if r.wait_and_reap_ticket(*t).is_err() {
+                        all_ok = false;
+                        break;
+                    }
                 }
-            }
-            if all_ok {
-                for block in deferred_inline {
-                    block.destroy_after_quiesce(&*self.host);
-                }
-                if !deferred_scratch.is_empty() {
+                retire_inline_upload_blocks(
+                    &*self.host,
+                    &self.buffer_addrs,
+                    None,
+                    deferred_inline,
+                    !all_ok,
+                );
+                if all_ok && !deferred_scratch.is_empty() {
                     if let Some((last_reaper, last_ticket)) = deferred_tickets.pop() {
                         last_reaper.retire(last_ticket, deferred_scratch);
                     } else {
@@ -1746,28 +1796,9 @@ impl Drop for CommandListState {
                         }
                     }
                 }
-            } else {
-                for block in deferred_inline {
-                    block.leak_on_quiesce_failure();
-                }
             }
-        } else if !deferred_scratch.is_empty() {
-            if let Some((last_reaper, last_ticket)) = deferred_tickets.pop() {
-                let mut earlier_ok = true;
-                for (r, t) in deferred_tickets {
-                    if r.wait_and_reap_ticket(t).is_err() {
-                        earlier_ok = false;
-                        break;
-                    }
-                }
-                if earlier_ok {
-                    last_reaper.retire(last_ticket, deferred_scratch);
-                }
-            } else {
-                for buf_id in deferred_scratch {
-                    self.host.destroy_buffer(buf_id);
-                }
-            }
+        } else {
+            self.retire_scratch_buffers(deferred_scratch, deferred_tickets, false);
         }
         if !unsubmitted_rt_ts.is_empty()
             && let Some(collector) = self.rt_timestamps.as_ref()
@@ -1787,28 +1818,39 @@ impl Drop for CommandListState {
             }
         }
         if !inline_blocks.is_empty() {
-            for block in &inline_blocks {
-                self.buffer_addrs.remove_by_id(block.buf_id);
-            }
-            let quiesced = if !retire_tickets.is_empty() {
-                let mut all_ok = true;
-                for (reaper, ticket) in &retire_tickets {
-                    if reaper.wait_and_reap_ticket(*ticket).is_err() {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                all_ok
-            } else if was_submitted {
-                self.host.wait_idle().is_ok()
+            let submitted_without_tickets = retire_tickets.is_empty() && was_submitted;
+            if has_timeline_reaper && !submitted_without_tickets {
+                retire_inline_upload_blocks(
+                    &*self.host,
+                    &self.buffer_addrs,
+                    deferred_reaper.as_deref(),
+                    inline_blocks,
+                    false,
+                );
+                self.retire_scratch_buffers(pending, retire_tickets, was_submitted);
             } else {
-                true
-            };
-            if quiesced {
-                for block in inline_blocks {
-                    block.destroy_after_quiesce(&*self.host);
-                }
-                if !pending.is_empty() {
+                let quiesced = if !retire_tickets.is_empty() {
+                    let mut all_ok = true;
+                    for (reaper, ticket) in &retire_tickets {
+                        if reaper.wait_and_reap_ticket(*ticket).is_err() {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    all_ok
+                } else if was_submitted {
+                    self.host.wait_idle().is_ok()
+                } else {
+                    true
+                };
+                retire_inline_upload_blocks(
+                    &*self.host,
+                    &self.buffer_addrs,
+                    deferred_reaper.as_deref(),
+                    inline_blocks,
+                    !quiesced,
+                );
+                if quiesced && !pending.is_empty() {
                     if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
                         last_reaper.retire(last_ticket, pending);
                     } else if was_submitted {
@@ -1822,39 +1864,9 @@ impl Drop for CommandListState {
                         }
                     }
                 }
-            } else {
-                for block in inline_blocks {
-                    block.leak_on_quiesce_failure();
-                }
             }
-        } else if !pending.is_empty() {
-            if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
-                let mut earlier_ok = true;
-                for (reaper, ticket) in retire_tickets {
-                    if reaper.wait_and_reap_ticket(ticket).is_err() {
-                        earlier_ok = false;
-                        break;
-                    }
-                }
-                if earlier_ok {
-                    last_reaper.retire(last_ticket, pending);
-                }
-            } else if was_submitted {
-                // Fallback for command lists submitted directly via raw `HostGpu::submit` outside
-                // `CommandQueue`: confirm GPU quiescence before destroying scratch buffers. On
-                // failure (e.g. device loss) skip destroying potentially in-flight handles.
-                if self.host.wait_idle().is_ok() {
-                    flush_b4g4r4a4_readbacks_for_staging(&self.host, &pending);
-                    for buf_id in pending {
-                        self.host.destroy_buffer(buf_id);
-                    }
-                }
-            } else {
-                // Never submitted: destroy scratch buffers immediately with zero `wait_idle()`.
-                for buf_id in pending {
-                    self.host.destroy_buffer(buf_id);
-                }
-            }
+        } else {
+            self.retire_scratch_buffers(pending, retire_tickets, was_submitted);
         }
     }
 }

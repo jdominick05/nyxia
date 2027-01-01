@@ -2615,3 +2615,557 @@ fn an_xbox_list_counts_the_calls_of_slots_27_to_31() {
         assert_eq!(argument_shape(heap.as_ptr().addr()), "readable_pointer");
     }
 }
+
+struct TrackingGuestAllocator {
+    live: Mutex<HashMap<usize, (Vec<u8>, u64)>>,
+    alloc_calls: AtomicUsize,
+    free_calls: AtomicUsize,
+}
+
+impl TrackingGuestAllocator {
+    fn new() -> Self {
+        Self {
+            live: Mutex::new(HashMap::new()),
+            alloc_calls: AtomicUsize::new(0),
+            free_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl GuestResourceAllocator for TrackingGuestAllocator {
+    fn allocate(&self, size: usize, attributes: u64) -> GuestAllocationOutcome {
+        self.alloc_calls.fetch_add(1, Ordering::Relaxed);
+        let mut buf = vec![0u8; size + 4096];
+        let raw_addr = buf.as_mut_ptr() as usize;
+        self.live
+            .lock()
+            .unwrap()
+            .insert(raw_addr, (buf, attributes));
+        GuestAllocationOutcome::Allocated(raw_addr)
+    }
+
+    fn free(&self, address: usize, attributes: u64) {
+        self.free_calls.fetch_add(1, Ordering::Relaxed);
+        let removed = self
+            .live
+            .lock()
+            .unwrap()
+            .remove(&address)
+            .expect("free must match exact allocated raw_addr");
+        assert_eq!(removed.1, attributes, "free attributes must match allocate");
+    }
+}
+
+struct InlineReaperTestEnv {
+    host: Arc<ReplayTestHost>,
+    dyn_host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    timeline: Arc<crate::resource::DeviceTimeline>,
+    reaper: Arc<crate::resource::DeferredBufferReaper>,
+    uma: Arc<UmaAutoImporter>,
+    allocator: Arc<TrackingGuestAllocator>,
+}
+
+impl InlineReaperTestEnv {
+    fn new() -> Self {
+        let host = Arc::new(ReplayTestHost::new());
+        *host.import_align.lock().unwrap() = Some(4096);
+        let dyn_host: Arc<dyn HostGpu> = host.clone();
+        let descriptors = Arc::new(DescriptorRegistry::new());
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let timeline = Arc::new(crate::resource::DeviceTimeline::new());
+        let reaper = Arc::new(
+            crate::resource::DeferredBufferReaper::with_descriptors_and_timeline(
+                Arc::downgrade(&descriptors),
+                Arc::clone(&timeline),
+            ),
+        );
+        reaper.set_live_reclaim_watermarks(0, 0);
+        let uma = Arc::new(
+            UmaAutoImporter::new(
+                Arc::clone(&dyn_host),
+                Arc::clone(&buffer_addrs),
+                None,
+                None,
+                true,
+            )
+            .with_device_timeline(Arc::clone(&timeline))
+            .with_deferred_buffer_reaper(Arc::clone(&reaper)),
+        );
+        let allocator = Arc::new(TrackingGuestAllocator::new());
+        Self {
+            host,
+            dyn_host,
+            descriptors,
+            buffer_addrs,
+            timeline,
+            reaper,
+            uma,
+            allocator,
+        }
+    }
+
+    fn make_list(&self) -> ComPtr<ID3D12GraphicsCommandList> {
+        new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&self.dyn_host),
+            Arc::clone(&self.descriptors),
+            Arc::clone(&self.buffer_addrs),
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(Arc::clone(&self.uma)),
+            Some(self.allocator.clone()),
+            Arc::new(crate::host_handle::DeferredHostHandleReaper::new()),
+            Some(Arc::clone(&self.timeline)),
+            None,
+            Arc::new(crate::rt_control::RtControlState::from_env()),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("xbox cmdlist with reaper and timeline")
+    }
+
+    fn make_queue(&self) -> (FenceId, Arc<crate::queue::ScratchBufferReaper>) {
+        let fence = self.dyn_host.create_fence(0).expect("queue fence");
+        let q = Arc::new(crate::queue::ScratchBufferReaper::new(
+            Arc::clone(&self.dyn_host),
+            fence,
+        ));
+        self.timeline.register_queue(&q);
+        (fence, q)
+    }
+
+    fn alloc_inline(&self, cl: &ComPtr<ID3D12GraphicsCommandList>) -> (*mut u8, BufferId) {
+        let cl_ptr = cl.as_void_ptr();
+        let vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
+        let slot148: InlineUploadAllocFn = unsafe { std::mem::transmute(*vtbl_words.add(148)) };
+        let ptr = unsafe { slot148(cl_ptr, 128, 256) };
+        assert!(!ptr.is_null(), "slot 148 allocation failed");
+        let (buf_id, _, _) = self
+            .buffer_addrs
+            .resolve(ptr as u64)
+            .expect("slot 148 block must be registered in buffer_addrs");
+        (ptr, buf_id)
+    }
+
+    fn submit_list_on_queue(
+        &self,
+        cl: &ComPtr<ID3D12GraphicsCommandList>,
+        q: &Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+    ) {
+        assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+        q.record_submitted(ticket);
+        cl.state.record_scratch_retire(Arc::clone(q), ticket);
+        cl.state.mark_submitted();
+        cl.state.transition_recording_epoch_to_submitted(q, ticket);
+    }
+}
+
+#[test]
+fn xbox_slot_148_reset_protects_cross_list_active_recording_epoch() {
+    let env = InlineReaperTestEnv::new();
+    let (fence1, q1) = env.make_queue();
+    let (fence2, q2) = env.make_queue();
+    let list_a = env.make_list();
+    let list_b = env.make_list();
+
+    // list_a allocates an inline upload block and pins its own recording epoch.
+    let (ptr_a, buf_id) = env.alloc_inline(&list_a);
+    assert!(
+        list_a
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .recording_epoch
+            .is_some(),
+        "slot 148 allocation must pin recording_epoch"
+    );
+    let gen_before = env.buffer_addrs.mutation_generation();
+
+    // list_b pins an active recording epoch after resolving list_a's inline block BDA.
+    assert!(env.buffer_addrs.resolve(ptr_a as u64).is_some());
+    list_b
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .ensure_recording_epoch();
+
+    // list_a closes, submits on q1 (ticket 1), q1 completes, and list_a resets.
+    env.submit_list_on_queue(&list_a, &q1, 1);
+    env.dyn_host.signal_fence(fence1, 1).expect("signal fence1");
+    assert_eq!(
+        unsafe {
+            cmd_reset_inner(
+                list_a.as_void_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        S_OK
+    );
+
+    // Immediately after list_a.Reset(): unreachable via buffer_addrs, yet host buffer and guest
+    // allocation MUST remain alive because list_b still holds an active recording epoch.
+    assert!(env.buffer_addrs.resolve(ptr_a as u64).is_none());
+    assert!(env.buffer_addrs.mutation_generation() > gen_before);
+    assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 0);
+    assert!(env.dyn_host.buffer_desc(buf_id).is_ok());
+    assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(env.reaper.pending_count(), 1);
+
+    // list_b submits on q2 (ticket 1, unfinished): still protected!
+    env.submit_list_on_queue(&list_b, &q2, 1);
+    assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 0);
+    assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 0);
+    assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 0);
+
+    // q2 completes ticket 1 -> reap destroys buffer and frees guest allocation once.
+    env.dyn_host.signal_fence(fence2, 1).expect("signal fence2");
+    assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 1);
+    assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 1);
+    assert!(env.dyn_host.buffer_desc(buf_id).is_err());
+    assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 1);
+    assert!(env.allocator.live.lock().unwrap().is_empty());
+}
+
+#[test]
+fn xbox_slot_148_reset_protects_cross_queue_inflight_ticket() {
+    let env = InlineReaperTestEnv::new();
+    let (fence1, q1) = env.make_queue();
+    let (fence2, q2) = env.make_queue();
+    let list_a = env.make_list();
+
+    let (ptr_a, buf_id) = env.alloc_inline(&list_a);
+    env.submit_list_on_queue(&list_a, &q1, 1);
+
+    // Unrelated queue q2 has an in-flight submission (ticket 1, fence2 still 0).
+    q2.record_submitted(1);
+
+    // q1 finishes and list_a resets.
+    env.dyn_host.signal_fence(fence1, 1).expect("signal fence1");
+    assert_eq!(
+        unsafe {
+            cmd_reset_inner(
+                list_a.as_void_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        S_OK
+    );
+    assert!(env.buffer_addrs.resolve(ptr_a as u64).is_none());
+    assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 0);
+    assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(env.reaper.pending_count(), 1);
+    assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 0);
+
+    // Completing q2 releases the buffer and guest allocation.
+    env.dyn_host.signal_fence(fence2, 1).expect("signal fence2");
+    assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 1);
+    assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 1);
+    assert!(env.dyn_host.buffer_desc(buf_id).is_err());
+    assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn xbox_slot_148_reset_invalidates_and_scrubs_shader_visible_descriptors() {
+    let env = InlineReaperTestEnv::new();
+    let list_a = env.make_list();
+    let list_b = env.make_list();
+
+    let (ptr_a, buf_id) = env.alloc_inline(&list_a);
+    let host_bda = env
+        .dyn_host
+        .buffer_address(buf_id)
+        .expect("inline block host BDA");
+    assert_ne!(host_bda, 0);
+
+    // Build a shader-visible CBV_SRV_UAV heap referencing the inline block's host BDA at slot 0.
+    let heap_desc = crate::types::D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 2,
+        flags: crate::types::D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let host_heap = env
+        .dyn_host
+        .create_descriptor_heap(&gantry_host_api::descriptor::DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            2,
+        ))
+        .expect("host heap");
+    let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new());
+    let (cpu_ptr, _) = crate::heap::try_alloc_descriptor_heap_storage(2).expect("heap storage");
+    let heap = Arc::new(crate::heap::HeapEntry {
+        order: crate::heap::SlotOrder::default(),
+        desc: heap_desc,
+        host_heap: Some(Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
+            Arc::clone(&env.dyn_host),
+            host_heap,
+            handle_reaper,
+        ))),
+        slots: RwLock::new(vec![crate::heap::CpuDescriptorSlot::Empty; 2]),
+        texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
+        uav_subresources: Default::default(),
+        buffer_view_meta: Default::default(),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
+        last_synced: crate::heap::SyncedWords::try_new(2).unwrap(),
+        cpu_backing: crate::heap::HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(
+            cpu_ptr,
+        )),
+        com_ptr: AtomicUsize::new(0),
+    });
+    let _heap_id = env
+        .descriptors
+        .insert(Arc::clone(&heap))
+        .expect("insert heap");
+    let view = gantry_host_api::descriptor::BufferView::raw(host_bda, 256);
+    let desc = gantry_host_api::descriptor::Descriptor::Buffer(view);
+    let tok = env
+        .descriptors
+        .intern_xbox_token_with_meta(
+            crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            desc,
+            None,
+            None,
+        )
+        .expect("intern token");
+    heap.set_slot_tracked(0, crate::heap::CpuDescriptorSlot::Shader(desc));
+    assert!(env.descriptors.write_xbox_slot_token(&heap, 0, tok));
+    env.dyn_host
+        .write_descriptors(host_heap, 0, &[desc])
+        .expect("write live descriptor");
+
+    // Hold list_b open so Phase 1 (invalidation) and Phase 2 (scrub before destroy) are distinct.
+    list_b
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .ensure_recording_epoch();
+    env.host.write_descriptor_calls.lock().unwrap().clear();
+
+    assert_eq!(
+        unsafe {
+            cmd_reset_inner(
+                list_a.as_void_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        S_OK
+    );
+
+    // Phase 1: BDA invalidated immediately while buffer stays alive and not yet scrubbed.
+    assert!(env.buffer_addrs.resolve(ptr_a as u64).is_none());
+    assert!(env.descriptors.is_buffer_bda_dead(host_bda));
+    assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 0);
+    assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 0);
+    assert!(env.host.write_descriptor_calls.lock().unwrap().is_empty());
+
+    // Release list_b's epoch and reap -> Phase 2 scrubs slot 0 to null BEFORE destroy_buffer.
+    list_b
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .release_recording_epoch();
+    assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 1);
+    let writes = env.host.write_descriptor_calls.lock().unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, host_heap);
+    assert_eq!(writes[0].1, 0);
+    assert!(matches!(
+        writes[0].2.as_slice(),
+        [gantry_host_api::descriptor::Descriptor::Buffer(v)] if v.address == 0 && v.size == 0
+    ));
+    drop(writes);
+    assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 1);
+    assert!(env.dyn_host.buffer_desc(buf_id).is_err());
+    assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn xbox_slot_148_deferred_reset_and_drop_route_through_reaper() {
+    // Part A: Reset while deferred_in_flight > 0, completed via DeferredBufferRetire::wait_and_retire_sync.
+    {
+        let env = InlineReaperTestEnv::new();
+        let (fence1, q1) = env.make_queue();
+        let list_a = env.make_list();
+        let list_b = env.make_list();
+
+        let (ptr_a, buf_id) = env.alloc_inline(&list_a);
+        assert_eq!(unsafe { cmd_close(list_a.as_void_ptr()) }, S_OK);
+        let reset_gen = list_a.state.begin_deferred_submission();
+        list_b
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .ensure_recording_epoch();
+
+        // Reset moves inline block into deferred_reset_inline instead of destroying.
+        assert_eq!(
+            unsafe {
+                cmd_reset_inner(
+                    list_a.as_void_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 0);
+        assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 0);
+
+        q1.record_submitted(1);
+        let bufs = list_a
+            .state
+            .finish_deferred_submission_submitted(&q1, 1, true, reset_gen)
+            .expect("deferred reset buffers");
+        let ret = crate::queue::completion::DeferredBufferRetire {
+            buffer_addrs: list_a.state.buffer_addrs(),
+            deferred_reaper: list_a.state.deferred_buffer_reaper(),
+            inline_blocks: bufs.inline_blocks,
+            scratch_buffers: bufs.scratch_buffers,
+            extra_tickets: bufs.tickets,
+        };
+        // Even with fence1 unsignaled and list_b open, wait_and_retire_sync hands off non-blockingly
+        // to DeferredBufferReaper without destroying or freeing.
+        ret.wait_and_retire_sync(&env.dyn_host);
+        assert!(env.buffer_addrs.resolve(ptr_a as u64).is_none());
+        assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 0);
+        assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(env.reaper.pending_count(), 1);
+
+        env.dyn_host.signal_fence(fence1, 1).expect("signal fence1");
+        assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 0);
+        list_b
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .release_recording_epoch();
+        assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 1);
+        assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 1);
+        assert!(env.dyn_host.buffer_desc(buf_id).is_err());
+        assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 1);
+    }
+
+    // Part B: Aborted deferred submission after Reset routes through DeferredBufferReaper.
+    {
+        let env = InlineReaperTestEnv::new();
+        let list_a = env.make_list();
+        let list_b = env.make_list();
+
+        let (ptr_a, buf_id) = env.alloc_inline(&list_a);
+        let _reset_gen = list_a.state.begin_deferred_submission();
+        list_b
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .ensure_recording_epoch();
+        assert_eq!(
+            unsafe {
+                cmd_reset_inner(
+                    list_a.as_void_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            S_OK
+        );
+        list_a.state.finish_deferred_submission_aborted();
+        assert!(env.buffer_addrs.resolve(ptr_a as u64).is_none());
+        assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 0);
+        assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(env.reaper.pending_count(), 1);
+
+        list_b
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .release_recording_epoch();
+        assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 1);
+        assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 1);
+        assert!(env.dyn_host.buffer_desc(buf_id).is_err());
+        assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 1);
+    }
+
+    // Part C: CommandListState::drop routes through DeferredBufferReaper.
+    {
+        let env = InlineReaperTestEnv::new();
+        let list_a = env.make_list();
+        let list_b = env.make_list();
+
+        let (ptr_a, buf_id) = env.alloc_inline(&list_a);
+        list_b
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .ensure_recording_epoch();
+        drop(list_a);
+
+        assert!(env.buffer_addrs.resolve(ptr_a as u64).is_none());
+        assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 0);
+        assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(env.reaper.pending_count(), 1);
+
+        list_b
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .release_recording_epoch();
+        assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 1);
+        assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 1);
+        assert!(env.dyn_host.buffer_desc(buf_id).is_err());
+        assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn xbox_slot_148_reset_does_not_block_on_unfinished_ticket() {
+    let env = InlineReaperTestEnv::new();
+    let (fence1, q1) = env.make_queue();
+    let list_a = env.make_list();
+
+    let (ptr_a, buf_id) = env.alloc_inline(&list_a);
+    env.submit_list_on_queue(&list_a, &q1, 1);
+
+    // fence1 stays at 0 (unfinished). Reset must return S_OK immediately without blocking.
+    let cl_addr = list_a.as_void_ptr() as usize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let hr = unsafe {
+            cmd_reset_inner(
+                cl_addr as *mut c_void,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        let _ = tx.send(hr);
+    });
+    let hr = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("Reset() must not block waiting on unfinished queue fence");
+    handle.join().expect("reset thread join");
+    assert_eq!(hr, S_OK);
+    assert!(env.buffer_addrs.resolve(ptr_a as u64).is_none());
+    assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 0);
+    assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(env.reaper.pending_count(), 1);
+
+    env.dyn_host.signal_fence(fence1, 1).expect("signal fence1");
+    assert_eq!(env.reaper.reap_completed(&*env.dyn_host), 1);
+    assert_eq!(env.host.destroyed_buffers.load(Ordering::Relaxed), 1);
+    assert!(env.dyn_host.buffer_desc(buf_id).is_err());
+    assert_eq!(env.allocator.free_calls.load(Ordering::Relaxed), 1);
+}

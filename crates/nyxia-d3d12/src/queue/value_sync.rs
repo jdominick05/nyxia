@@ -500,6 +500,7 @@ impl SharedListSubmissionMeta {
                         .collect();
                     DeferredBufferRetire {
                         buffer_addrs: cl.state.buffer_addrs(),
+                        deferred_reaper: cl.state.deferred_buffer_reaper(),
                         inline_blocks: bufs.inline_blocks,
                         scratch_buffers: bufs.scratch_buffers,
                         extra_tickets,
@@ -579,6 +580,7 @@ impl Drop for SharedListSubmissionMeta {
                 ) {
                     let ret = DeferredBufferRetire {
                         buffer_addrs: cl.state.buffer_addrs(),
+                        deferred_reaper: cl.state.deferred_buffer_reaper(),
                         inline_blocks: bufs.inline_blocks,
                         scratch_buffers: bufs.scratch_buffers,
                         extra_tickets: bufs.tickets,

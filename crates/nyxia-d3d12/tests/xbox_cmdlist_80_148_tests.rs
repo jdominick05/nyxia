@@ -743,14 +743,18 @@ fn xbox_slot_148_create_command_list_and_create_command_list_x_use_guest_allocat
     dev.state.buffer_addrs.remove_by_id(dst_buf);
     host.destroy_buffer(dst_buf);
 
-    // Clear lifecycle log before teardown, then Reset cl12 and Release both lists; verify
-    // `destroy_buffer` strictly precedes `guest_free` for every imported chunk.
+    // Clear lifecycle log before teardown, then Reset cl12 and Release both lists; verify cl12's
+    // block is deferred while cl73 holds an active recording epoch, and once cl73 releases,
+    // `DeferredBufferReaper` destroys both host buffers before freeing either guest allocation.
     host_impl.lifecycle_log.lock().unwrap().clear();
     assert_eq!(unsafe { (xvt12.close)(cl12_ptr) }, S_OK);
     assert_eq!(
         unsafe { (xvt12.reset)(cl12_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
         S_OK
     );
+    assert_eq!(allocator.free_count.load(Ordering::Relaxed), 0);
+    assert!(host_impl.lifecycle_log.lock().unwrap().is_empty());
+    assert_eq!(host_impl.live_buffer_count(), 2);
     unsafe {
         (xvt12.unknown.release)(cl12_ptr);
         (xvt73.unknown.release)(cl73_ptr);
@@ -764,8 +768,8 @@ fn xbox_slot_148_create_command_list_and_create_command_list_x_use_guest_allocat
         *host_impl.lifecycle_log.lock().unwrap(),
         vec![
             "destroy_buffer",
-            "guest_free",
             "destroy_buffer",
+            "guest_free",
             "guest_free"
         ]
     );

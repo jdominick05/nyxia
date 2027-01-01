@@ -301,6 +301,7 @@ pub(crate) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
 /// queued; retired strictly after the covering queue timeline ticket(s) complete.
 pub(crate) struct DeferredBufferRetire {
     pub(crate) buffer_addrs: Arc<crate::cmdlist::BufferAddressRegistry>,
+    pub(crate) deferred_reaper: Option<Arc<crate::resource::DeferredBufferReaper>>,
     pub(crate) inline_blocks: Vec<crate::cmdlist::InlineUploadBlock>,
     pub(crate) scratch_buffers: Vec<BufferId>,
     /// Additional `(reaper, ticket)` pairs (beyond the worker's own `fence_value`) that must
@@ -319,26 +320,32 @@ impl DeferredBufferRetire {
     }
 
     pub(crate) fn wait_and_retire_sync(self, host: &Arc<dyn HostGpu>) {
-        for block in &self.inline_blocks {
-            self.buffer_addrs.remove_by_id(block.buf_id);
-        }
+        let has_timeline_reaper = self
+            .deferred_reaper
+            .as_ref()
+            .is_some_and(|r| r.has_timeline());
+        let need_wait = !self.extra_tickets.is_empty()
+            && (!self.scratch_buffers.is_empty()
+                || (!self.inline_blocks.is_empty() && !has_timeline_reaper));
         let mut all_ok = true;
-        for (r, t) in &self.extra_tickets {
-            if r.wait_and_reap_ticket(*t).is_err() {
-                all_ok = false;
-                break;
+        if need_wait {
+            for (r, t) in &self.extra_tickets {
+                if r.wait_and_reap_ticket(*t).is_err() {
+                    all_ok = false;
+                    break;
+                }
             }
         }
+        crate::cmdlist::retire_inline_upload_blocks(
+            &**host,
+            &self.buffer_addrs,
+            self.deferred_reaper.as_deref(),
+            self.inline_blocks,
+            !all_ok,
+        );
         if all_ok {
-            for block in self.inline_blocks {
-                block.destroy_after_quiesce(&**host);
-            }
             for buf_id in self.scratch_buffers {
                 host.destroy_buffer(buf_id);
-            }
-        } else {
-            for block in self.inline_blocks {
-                block.leak_on_quiesce_failure();
             }
         }
     }
@@ -1177,30 +1184,32 @@ impl QueueCompletionWorker {
                         execute_bop_writes(&item.bop_writes);
                     }
                     for mut ret in item.deferred_retires {
-                        for block in &ret.inline_blocks {
-                            ret.buffer_addrs.remove_by_id(block.buf_id);
-                        }
+                        let has_timeline_reaper = ret
+                            .deferred_reaper
+                            .as_ref()
+                            .is_some_and(|r| r.has_timeline());
+                        let need_wait = !ret.extra_tickets.is_empty()
+                            && (!ret.scratch_buffers.is_empty()
+                                || (!ret.inline_blocks.is_empty() && !has_timeline_reaper));
                         let mut all_ok = true;
-                        for (r, t) in &ret.extra_tickets {
-                            if r.wait_and_reap_ticket(*t).is_err() {
-                                all_ok = false;
-                                break;
+                        if need_wait {
+                            for (r, t) in &ret.extra_tickets {
+                                if r.wait_and_reap_ticket(*t).is_err() {
+                                    all_ok = false;
+                                    break;
+                                }
                             }
                         }
-                        if all_ok {
-                            for block in ret.inline_blocks {
-                                block.destroy_after_quiesce(&*worker_host);
-                            }
-                            if !ret.scratch_buffers.is_empty() {
-                                worker_reaper.retire(
-                                    item.fence_value,
-                                    std::mem::take(&mut ret.scratch_buffers),
-                                );
-                            }
-                        } else {
-                            for block in ret.inline_blocks {
-                                block.leak_on_quiesce_failure();
-                            }
+                        crate::cmdlist::retire_inline_upload_blocks(
+                            &*worker_host,
+                            &ret.buffer_addrs,
+                            ret.deferred_reaper.as_deref(),
+                            ret.inline_blocks,
+                            !all_ok,
+                        );
+                        if all_ok && !ret.scratch_buffers.is_empty() {
+                            worker_reaper
+                                .retire(item.fence_value, std::mem::take(&mut ret.scratch_buffers));
                         }
                     }
                     if writes_cpu {

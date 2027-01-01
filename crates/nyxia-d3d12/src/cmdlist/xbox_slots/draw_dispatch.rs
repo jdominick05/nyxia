@@ -403,22 +403,24 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_148(
     };
 
     let buf_id = block.buf_id;
-    obj.state
-        .buffer_addrs
-        .insert(usable_base as u64, usable_size, buf_id);
-    crate::frame_inspect::register_buffer_if_enabled(&obj.state.host, buf_id);
-    let mut rec = obj
-        .state
-        .recording
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if rec.closed {
-        drop(rec);
-        obj.state.buffer_addrs.remove_by_id(buf_id);
-        block.destroy_after_quiesce(&*obj.state.host);
-        return std::ptr::null_mut();
+    {
+        let mut rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if rec.closed {
+            drop(rec);
+            block.destroy_after_quiesce(&*obj.state.host);
+            return std::ptr::null_mut();
+        }
+        rec.ensure_recording_epoch();
+        obj.state
+            .buffer_addrs
+            .insert(usable_base as u64, usable_size, buf_id);
+        rec.inline_upload_blocks.push(block);
     }
-    rec.inline_upload_blocks.push(block);
+    crate::frame_inspect::register_buffer_if_enabled(&obj.state.host, buf_id);
     ptr
 }
 }
