@@ -2088,7 +2088,7 @@ impl DescriptorRegistry {
                 let Some(slot_set) = index.get(&old_view) else {
                     continue;
                 };
-                slot_set.iter().copied().collect()
+                slot_set.iter().collect()
             };
             // Strictly match non-storage texture SRVs; leave UAV/storage views untouched.
             matching.retain(|&s| {
