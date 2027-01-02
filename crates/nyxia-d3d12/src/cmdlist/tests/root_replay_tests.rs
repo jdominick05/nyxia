@@ -2557,3 +2557,55 @@ fn compute_and_copy_lists_keep_their_kinds_and_splits_open_fresh_segments() {
         assert_eq!(rec.segments[2].kind, CommandListKind::Direct);
     }
 }
+
+#[test]
+fn stale_unbound_split_does_not_set_has_split_compute_segments_until_budget_reached() {
+    use crate::cmdlist::COMPUTE_SEGMENT_MAX_DISPATCHES;
+
+    let env = new_env();
+    let compute_cl = new_command_list(
+        Arc::clone(&env.host_dyn),
+        Arc::clone(&env.dev.state.descriptors),
+        Arc::clone(&env.dev.state.buffer_addrs),
+        crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .expect("compute cmdlist");
+    let mut rec = compute_cl.state.recording.lock().unwrap();
+    let seg0 = rec
+        .ensure_segment_kind(&*env.host_dyn, CommandListKind::Compute)
+        .expect("seg0");
+    rec.segment_bound_descriptor_params.insert(1);
+
+    // 1. A `stale_unbound` push-constant reset split opens a clean segment without marking a
+    //    dispatch-budget split (`has_split_compute_segments == false`).
+    let seg1 = rec
+        .ensure_compute_segment_for_dispatch_with_zero_params(&*env.host_dyn, &[1])
+        .expect("seg1");
+    assert_ne!(seg0, seg1);
+    assert_eq!(rec.segments.len(), 2);
+    assert!(!rec.has_split_compute_segments);
+    assert!(rec.segment_bound_descriptor_params.is_empty());
+
+    // 2. Reaching `COMPUTE_SEGMENT_MAX_DISPATCHES` sets `has_split_compute_segments = true`
+    //    even when `stale_unbound` is also true on the same dispatch.
+    rec.segment_bound_descriptor_params.insert(2);
+    rec.segments.last_mut().unwrap().dispatch_count = COMPUTE_SEGMENT_MAX_DISPATCHES;
+    let seg2 = rec
+        .ensure_compute_segment_for_dispatch_with_zero_params(&*env.host_dyn, &[2])
+        .expect("seg2");
+    assert_ne!(seg1, seg2);
+    assert_eq!(rec.segments.len(), 3);
+    assert!(rec.has_split_compute_segments);
+    assert!(rec.segment_bound_descriptor_params.is_empty());
+
+    // 3. Dispatch-budget split with no stale params also sets `has_split_compute_segments = true`.
+    rec.has_split_compute_segments = false;
+    rec.segments.last_mut().unwrap().dispatch_count = COMPUTE_SEGMENT_MAX_DISPATCHES;
+    let seg3 = rec
+        .ensure_compute_segment_for_dispatch_with_zero_params(&*env.host_dyn, &[])
+        .expect("seg3");
+    assert_ne!(seg2, seg3);
+    assert_eq!(rec.segments.len(), 4);
+    assert!(rec.has_split_compute_segments);
+}

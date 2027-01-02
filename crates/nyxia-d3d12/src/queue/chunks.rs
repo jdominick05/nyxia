@@ -61,6 +61,14 @@ mod tests {
     }
 
     #[test]
+    fn compute_segment_max_dispatches_is_2048_and_non_budget_splits_stay_single_submit() {
+        assert_eq!(COMPUTE_SEGMENT_MAX_DISPATCHES, 2048);
+        assert_eq!(submission_ends(&[1, 1], false), [2]);
+        assert_eq!(submission_ends(&[1, 1, FULL, FULL], false), [4]);
+        assert_eq!(submission_ends(&[1, 1, FULL, FULL], true), [2, 3, 4]);
+    }
+
+    #[test]
     fn a_submission_never_holds_more_dispatches_than_a_full_segment() {
         assert_eq!(submission_ends(&[FULL, FULL, 1], true), [1, 2, 3]);
         assert_eq!(submission_ends(&[FULL - 1, 1, 1], true), [2, 3]);

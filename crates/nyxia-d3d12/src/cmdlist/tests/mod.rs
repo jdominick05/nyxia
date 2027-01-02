@@ -9111,7 +9111,7 @@ fn compute_segment_splits_at_dispatch_budget_with_state_replay_reset_and_resubmi
         cmd_set_compute_root_descriptor_table(cl_ptr, 2, gpu_handle);
     }
 
-    // Exactly COMPUTE_SEGMENT_MAX_DISPATCHES (512) dispatches stay in 1 compute segment.
+    // Exactly COMPUTE_SEGMENT_MAX_DISPATCHES (2048) dispatches stay in 1 compute segment.
     for i in 0..COMPUTE_SEGMENT_MAX_DISPATCHES {
         unsafe { super::draws::cmd_dispatch(cl_ptr, i + 1, 1, 1) };
     }
@@ -9125,7 +9125,7 @@ fn compute_segment_splits_at_dispatch_budget_with_state_replay_reset_and_resubmi
         COMPUTE_SEGMENT_MAX_DISPATCHES
     );
 
-    // Next COMPUTE_SEGMENT_MAX_DISPATCHES + 2 dispatches split across segments 2 and 3 (512 + 512 + 2).
+    // Next COMPUTE_SEGMENT_MAX_DISPATCHES + 2 dispatches split across segments 2 and 3 (2048 + 2048 + 2).
     let extra_dispatches = COMPUTE_SEGMENT_MAX_DISPATCHES + 2;
     for i in 0..extra_dispatches {
         unsafe {
@@ -9143,7 +9143,7 @@ fn compute_segment_splits_at_dispatch_budget_with_state_replay_reset_and_resubmi
     assert_eq!(
         closed_ids.len(),
         3,
-        "expected 3 split compute segments (512 + 512 + 2)"
+        "expected 3 split compute segments (2048 + 2048 + 2)"
     );
 
     let expected_counts = [

@@ -6957,6 +6957,13 @@ mod issue_1038_tests {
                 (xvt.set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr());
                 (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 0, dev_va);
                 (xvt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
+                assert!(
+                    !cl.state.has_split_compute_segments(),
+                    "stale_unbound push-constant reset split must not mark a dispatch-budget split"
+                );
+                // Explicitly mark a dispatch-budget split so `[cl, cl]` below still exercises
+                // chunked submission partial-failure handling with `pending_replay_va_uploads`.
+                let _ = cl.state.split_compute_segment_for_test();
                 assert_eq!(
                     (xvt.close)(cl.as_void_ptr()),
                     crate::com::S_OK,

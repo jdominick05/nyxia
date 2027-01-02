@@ -2589,7 +2589,9 @@ fn compute_segment_split_restores_heaps_pso_roots_va_table_and_bvh_telemetry() {
     unsafe {
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
-    assert!(cl.state.has_split_compute_segments());
+    // Push-constant reset split (`stale_unbound`) opens a fresh segment without marking a
+    // dispatch-budget split (`has_split_compute_segments == false`).
+    assert!(!cl.state.has_split_compute_segments());
     let (segs_len, seg1_id) = {
         let rec = cl.state.recording.lock().unwrap();
         (
@@ -2749,7 +2751,9 @@ fn clear_state_preserves_segment_bound_descriptor_params_and_forces_split() {
         cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, dev_va);
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
-    assert!(cl.state.has_split_compute_segments());
+    // Push-constant reset split (`stale_unbound`) opens a fresh segment without marking a
+    // dispatch-budget split (`has_split_compute_segments == false`).
+    assert!(!cl.state.has_split_compute_segments());
     let segs_after = cl.state.recording.lock().unwrap().segments.len();
     assert_eq!(segs_after, segs_before + 1);
     let seg1_id = cl
@@ -2858,7 +2862,8 @@ fn replay_equivalence_preserves_split_compute_segments_and_shadow_safe_va_table(
         cl.state.last_recorded_error_op(),
         cl.state.last_recorded_error_reason()
     );
-    assert!(cl.state.has_split_compute_segments());
+    // Push-constant reset split (`stale_unbound`) does not set `has_split_compute_segments`.
+    assert!(!cl.state.has_split_compute_segments());
 
     let orig_va_ops: Vec<(usize, u32, bool)> = {
         let rec = cl.state.recording.lock().unwrap();
@@ -2895,7 +2900,7 @@ fn replay_equivalence_preserves_split_compute_segments_and_shadow_safe_va_table(
         .materialize_replay_segments_for_submit_with_va()
         .expect("materialize replay");
     assert_eq!(replay_ids.len(), orig_seg_count);
-    assert!(cl.state.has_split_compute_segments());
+    assert!(!cl.state.has_split_compute_segments());
 
     let replayed_dispatches = test_host.captured_dispatches.lock().unwrap().clone();
     assert_eq!(replayed_dispatches.len(), 2);
