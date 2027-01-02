@@ -160,8 +160,9 @@ impl KindBucket {
 
 struct PoolInner {
     buckets: [KindBucket; KIND_COUNT],
-    live_kinds: HashMap<CommandListId, CommandListKind>,
-    live_order: VecDeque<CommandListId>,
+    live_kinds: HashMap<CommandListId, (CommandListKind, u64)>,
+    live_order: VecDeque<(CommandListId, u64)>,
+    next_live_gen: u64,
 }
 
 impl PoolInner {
@@ -170,22 +171,49 @@ impl PoolInner {
             buckets: std::array::from_fn(|_| KindBucket::default()),
             live_kinds: HashMap::new(),
             live_order: VecDeque::new(),
+            next_live_gen: 1,
         }
     }
 
     fn track_kind(&mut self, id: CommandListId, kind: CommandListKind) {
-        if self.live_kinds.insert(id, kind).is_none() {
-            self.live_order.push_back(id);
-            while self.live_order.len() > MAX_TRACKED_LIVE_KINDS {
-                if let Some(oldest) = self.live_order.pop_front() {
-                    self.live_kinds.remove(&oldest);
-                }
+        let live_gen = self.next_live_gen;
+        self.next_live_gen = self.next_live_gen.wrapping_add(1).max(1);
+        self.live_kinds.insert(id, (kind, live_gen));
+        self.live_order.push_back((id, live_gen));
+        while let Some(&(front_id, front_gen)) = self.live_order.front() {
+            if self
+                .live_kinds
+                .get(&front_id)
+                .is_some_and(|&(_, g)| g == front_gen)
+            {
+                break;
             }
+            self.live_order.pop_front();
+        }
+        while self.live_kinds.len() > MAX_TRACKED_LIVE_KINDS {
+            let Some((oldest_id, oldest_gen)) = self.live_order.pop_front() else {
+                break;
+            };
+            if self
+                .live_kinds
+                .get(&oldest_id)
+                .is_some_and(|&(_, g)| g == oldest_gen)
+            {
+                self.live_kinds.remove(&oldest_id);
+            }
+        }
+        if self.live_order.len() > MAX_TRACKED_LIVE_KINDS.saturating_mul(2) {
+            let live_kinds = &self.live_kinds;
+            self.live_order.retain(|&(entry_id, entry_gen)| {
+                live_kinds
+                    .get(&entry_id)
+                    .is_some_and(|&(_, g)| g == entry_gen)
+            });
         }
     }
 
     fn untrack_kind(&mut self, id: CommandListId) -> Option<CommandListKind> {
-        self.live_kinds.remove(&id)
+        self.live_kinds.remove(&id).map(|(kind, _)| kind)
     }
 
     fn push_retired(
@@ -1068,6 +1096,55 @@ mod tests {
 
         drop(pool);
         assert_eq!(host.destroyed_count(), total);
+        assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn live_kind_tracker_keeps_active_handles_across_churn_and_bounds_leaks() {
+        let host = Arc::new(CountingHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let pool = CommandListPool::new_standalone(Arc::clone(&host_dyn), 8);
+
+        // Keep one handle live across > MAX_TRACKED_LIVE_KINDS acquire/retire cycles reusing a
+        // second pooled handle. Neither stale `live_order` entries nor compaction may evict the
+        // live handles or trigger unexpected destroys.
+        let long_lived = pool.acquire_recorded(CommandListKind::Graphics).unwrap();
+        for _ in 0..(MAX_TRACKED_LIVE_KINDS + 100) {
+            let churn = pool.acquire_recorded(CommandListKind::Graphics).unwrap();
+            pool.retire_if_tracked(churn, CmdlistTicket::Ready);
+        }
+        assert_eq!(host.created_count(), 2);
+        assert_eq!(host.destroyed_count(), 0);
+        assert_eq!(pool.tracked_live_len(), 1);
+        assert!(
+            pool.inner.lock().unwrap().live_order.len() <= MAX_TRACKED_LIVE_KINDS.saturating_mul(2)
+        );
+        pool.retire_if_tracked(long_lived, CmdlistTicket::Ready);
+        assert_eq!(host.destroyed_count(), 0);
+        assert_eq!(pool.tracked_live_len(), 0);
+        assert_eq!(pool.counts_for_kind(CommandListKind::Graphics), (2, 0));
+
+        // Leaked (never-retired) handles past MAX_TRACKED_LIVE_KINDS stay strictly bounded: the
+        // oldest leaked entries are evicted from `live_kinds` and destroyed on retire_if_tracked.
+        let leak_count = MAX_TRACKED_LIVE_KINDS + 10;
+        let leaked: Vec<CommandListId> = (0..leak_count)
+            .map(|_| pool.acquire_recorded(CommandListKind::Compute).unwrap())
+            .collect();
+        assert_eq!(pool.tracked_live_len(), MAX_TRACKED_LIVE_KINDS);
+        // The oldest 10 leaked handles were evicted from `live_kinds`.
+        for &id in &leaked[..10] {
+            pool.retire_if_tracked(id, CmdlistTicket::Ready);
+        }
+        assert_eq!(host.destroyed_count(), 10);
+        assert_eq!(pool.counts_for_kind(CommandListKind::Compute), (0, 0));
+        // Clean up the remaining tracked Compute handles (8 retained in pool, rest overflow-destroyed).
+        for &id in &leaked[10..] {
+            pool.retire_if_tracked(id, CmdlistTicket::Ready);
+        }
+        assert_eq!(pool.tracked_live_len(), 0);
+        assert_eq!(pool.counts_for_kind(CommandListKind::Compute), (8, 0));
+
+        drop(pool);
         assert_eq!(host.live_count(), 0);
     }
 
