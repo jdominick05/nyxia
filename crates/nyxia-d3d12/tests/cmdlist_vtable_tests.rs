@@ -1680,14 +1680,49 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
     }
     host.fail_draw.store(false, Ordering::Release);
 
-    // 6. Dispatch: ensure_segment_failed, host error, and success.
+    // 6. Dispatch: ensure_segment_failed (Copy -> Compute must allocate a fresh segment),
+    // host error, and success (reusing cl_ptr's Direct segment).
+    let mut copy_alloc: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_allocator)(
+                dev.as_void_ptr(),
+                D3D12_COMMAND_LIST_TYPE_COPY,
+                &IID_ID3D12OBJECT,
+                &mut copy_alloc,
+            )
+        },
+        S_OK
+    );
+    let mut copy_cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev.as_void_ptr(),
+                0,
+                D3D12_COMMAND_LIST_TYPE_COPY,
+                copy_alloc,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut copy_cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let copy_dvt = unsafe { &*(*copy_cl_ptr.cast::<ID3D12GraphicsCommandList>()).vtbl };
     host.fail_create_cmdlist.store(true, Ordering::Release);
     unsafe {
-        (dvt.set_pipeline_state)(cl_ptr, cs_pso.as_void_ptr());
-        (dvt.dispatch)(cl_ptr, 1, 1, 1);
+        (copy_dvt.set_pipeline_state)(copy_cl_ptr, cs_pso.as_void_ptr());
+        (copy_dvt.dispatch)(copy_cl_ptr, 1, 1, 1);
     }
     host.fail_create_cmdlist.store(false, Ordering::Release);
+    unsafe {
+        (copy_dvt.unknown.release)(copy_cl_ptr);
+        let copy_alloc_vtbl = *copy_alloc.cast::<*const nyxia_d3d12::com::IUnknownVtbl>();
+        ((*copy_alloc_vtbl).release)(copy_alloc);
+    }
 
+    unsafe { (dvt.set_pipeline_state)(cl_ptr, cs_pso.as_void_ptr()) };
     host.fail_dispatch.store(true, Ordering::Release);
     unsafe { (dvt.dispatch)(cl_ptr, 1, 1, 1) };
     host.fail_dispatch.store(false, Ordering::Release);
