@@ -242,7 +242,7 @@ fn flatten_lifo_intervals(intervals: &[WeightedInterval]) -> (Vec<ResolvedPiece>
     by_start.sort_unstable_by_key(|&(s, _)| s);
     by_end.sort_unstable_by_key(|&(e, _)| e);
 
-    let mut heap: BinaryHeap<(u64, usize)> = BinaryHeap::new();
+    let mut heap: BinaryHeap<(u64, usize)> = BinaryHeap::with_capacity(by_start.len());
     let mut start_cursor = 0usize;
     let mut end_cursor = 0usize;
     let mut live_count = 0usize;
@@ -570,7 +570,16 @@ pub fn build_va_table_snapshot_with_overrides(
     let mut resolved_ids: HashMap<BufferId, Option<(u64, Option<u64>)>> =
         HashMap::with_capacity(raw.telemetry.live_id_count);
     let mut entries_exceeding_max_buffer_bytes = 0usize;
-    let mut backing_weighted: Vec<WeightedInterval> = Vec::with_capacity(raw.entries.len());
+    let extra_shadow_intervals = shadow_overrides.map_or(0, |map| {
+        map.values()
+            .map(|ov| {
+                let range_pieces = ov.shadow_ranges.len().saturating_mul(2).saturating_add(1);
+                ov.chunks.len().saturating_mul(range_pieces)
+            })
+            .sum::<usize>()
+    });
+    let mut backing_weighted: Vec<WeightedInterval> =
+        Vec::with_capacity(raw.entries.len().saturating_add(extra_shadow_intervals));
 
     for RawBackingEntry {
         seq,
@@ -757,7 +766,7 @@ pub fn build_va_table_snapshot_with_overrides(
     let (base_map, max_overlap_depth) = flatten_lifo_intervals(&backing_weighted);
 
     // Pass 2: Resolve `UpdatePageMappingsX` sparse remaps & `BackingAliasResolver` aliases.
-    let mut sparse_weighted: Vec<WeightedInterval> = Vec::new();
+    let mut sparse_weighted: Vec<WeightedInterval> = Vec::with_capacity(raw.sparse_aliases.len());
     let max_backing_seq = backing_weighted
         .iter()
         .map(|w| w.priority)
@@ -786,7 +795,8 @@ pub fn build_va_table_snapshot_with_overrides(
     // 2b. Optional `BackingAliasResolver` probing for direct entries and placed extents when
     // sparse aliases were installed via resolver callback without `apply_page_mapping_ops`.
     if let Some(resolver) = raw.backing_alias_resolver.as_ref() {
-        let mut probed_runs: Vec<(u64, u64, u64)> = Vec::new();
+        let mut probed_runs: Vec<(u64, u64, u64)> =
+            Vec::with_capacity(base_map.len().saturating_add(raw.placed_extents.len()));
         for piece in &base_map {
             probe_resolver_runs(
                 resolver,
@@ -843,7 +853,25 @@ pub fn build_va_table_snapshot_with_overrides(
     let clamped_pieces = apply_placed_extent_clamping(merged_pieces, &placed_spans);
 
     // Pass 4: Split intervals at `chunk_cap_bytes` (`host.features().max_buffer_bytes`).
-    let mut entries: Vec<VaTableEntry> = Vec::with_capacity(clamped_pieces.len());
+    let extra_chunks = if chunk_cap_bytes > 0 && entries_exceeding_max_buffer_bytes > 0 {
+        clamped_pieces
+            .iter()
+            .map(|p| {
+                let len = p.guest_end - p.guest_start;
+                if len > chunk_cap_bytes {
+                    usize::try_from(len.div_ceil(chunk_cap_bytes))
+                        .unwrap_or(1)
+                        .saturating_sub(1)
+                } else {
+                    0
+                }
+            })
+            .sum::<usize>()
+    } else {
+        0
+    };
+    let mut entries: Vec<VaTableEntry> =
+        Vec::with_capacity(clamped_pieces.len().saturating_add(extra_chunks));
     let mut chunk_split_count = 0usize;
     let mut placed_clamped_entries = 0usize;
     let mut sparse_aliased_entries = 0usize;

@@ -1590,8 +1590,8 @@ fn va_table_build_counts_track_fresh_cached_repeat_unsubmitted_and_independent_s
         }
     );
 
-    // 3. Cross-path repeat: sync_snapshot followed by sync_snapshot_with_copy at the same
-    //    generation builds a DeviceLocal copy and counts as repeat_generation.
+    // 3. Cross-path cache hit: sync_snapshot followed by sync_snapshot_with_copy at the same
+    //    generation reuses the cached CPU snapshot (still recording a fresh DeviceLocal copy).
     let cmd1 = host
         .create_command_list(CommandListKind::Compute)
         .expect("cmd1");
@@ -1603,13 +1603,13 @@ fn va_table_build_counts_track_fresh_cached_repeat_unsubmitted_and_independent_s
     assert_eq!(
         owner.build_counts(),
         VaTableBuildCounts {
-            total: 3,
-            repeat_generation: 1,
+            total: 2,
+            repeat_generation: 0,
         }
     );
 
-    // 4. Multiple unsubmitted sync_snapshot_with_copy calls at the same generation each rebuild
-    //    and increment both total and repeat_generation.
+    // 4. Multiple unsubmitted sync_snapshot_with_copy calls at the same generation reuse the
+    //    cached CPU snapshot while returning independent uploads.
     let cmd2 = host
         .create_command_list(CommandListKind::Compute)
         .expect("cmd2");
@@ -1621,8 +1621,8 @@ fn va_table_build_counts_track_fresh_cached_repeat_unsubmitted_and_independent_s
     assert_eq!(
         owner.build_counts(),
         VaTableBuildCounts {
-            total: 4,
-            repeat_generation: 2,
+            total: 2,
+            repeat_generation: 0,
         }
     );
     host.end_command_list(cmd1).expect("end cmd1");
@@ -1644,30 +1644,30 @@ fn va_table_build_counts_track_fresh_cached_repeat_unsubmitted_and_independent_s
     assert_eq!(
         owner.build_counts(),
         VaTableBuildCounts {
-            total: 4,
-            repeat_generation: 2,
+            total: 2,
+            repeat_generation: 0,
         }
     );
 
-    // 5. force_rebuild_snapshot at the same generation increments both counters.
+    // 5. force_rebuild_snapshot at the same generation bypasses the cache and increments both counters.
     let _forced = owner.force_rebuild_snapshot().expect("force rebuild");
     assert_eq!(
         owner.build_counts(),
         VaTableBuildCounts {
-            total: 5,
-            repeat_generation: 3,
+            total: 3,
+            repeat_generation: 1,
         }
     );
 
-    // 6. Advancing mutation_generation counts as a fresh build (repeat_generation unchanged).
+    // 6. Advancing mutation_generation invalidates the cache and counts as a fresh build.
     let (buf2, _) = host.alloc_real(4096);
     reg.insert(0x2000_0000, 4096, buf2);
     let _b2 = owner.sync_snapshot().expect("sync v2");
     assert_eq!(
         owner.build_counts(),
         VaTableBuildCounts {
-            total: 6,
-            repeat_generation: 3,
+            total: 4,
+            repeat_generation: 1,
         }
     );
 
@@ -1678,24 +1678,24 @@ fn va_table_build_counts_track_fresh_cached_repeat_unsubmitted_and_independent_s
     assert_eq!(
         owner.build_counts(),
         VaTableBuildCounts {
-            total: 7,
-            repeat_generation: 3,
+            total: 5,
+            repeat_generation: 1,
         }
     );
     assert!(!owner.record_build_for_test(true, mut_gen, 1));
     assert_eq!(
         owner.build_counts(),
         VaTableBuildCounts {
-            total: 8,
-            repeat_generation: 3,
+            total: 6,
+            repeat_generation: 1,
         }
     );
     assert!(owner.record_build_for_test(true, mut_gen, 1));
     assert_eq!(
         owner.build_counts(),
         VaTableBuildCounts {
-            total: 9,
-            repeat_generation: 4,
+            total: 7,
+            repeat_generation: 2,
         }
     );
 
@@ -2220,4 +2220,430 @@ fn va_table_owner_demand_imports_readable_miss_and_sparse_backing_with_cap_and_b
         snap2.lookup_guest_va(late_readable_va + 16, 4),
         VaLookupResult::Hit { .. }
     ));
+}
+
+#[test]
+fn va_table_copy_repeats_before_commit_reuse_cpu_snapshot_and_preserve_isolation() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        reaper,
+    );
+
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+
+    let cmd1 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd1");
+    let cmd2 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd2");
+    let cmd3 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd3");
+    host.begin_command_list(cmd1).expect("begin cmd1");
+    host.begin_command_list(cmd2).expect("begin cmd2");
+    host.begin_command_list(cmd3).expect("begin cmd3");
+
+    let up1 = owner
+        .sync_snapshot_with_copy(cmd1, CommandListKind::Compute)
+        .expect("copy up1");
+    let up2 = owner
+        .sync_snapshot_with_copy(cmd2, CommandListKind::Compute)
+        .expect("copy up2");
+
+    // Repeated unsubmitted copy calls at the same generation must build the CPU snapshot once
+    // while still returning independent valid uploads and keeping `active_binding` unpublished.
+    assert!(up1.uploaded_new_version);
+    assert!(up2.uploaded_new_version);
+    assert_ne!(up1.binding.table_buffer, up2.binding.table_buffer);
+    assert_ne!(up1.binding.header.version, up2.binding.header.version);
+    assert_eq!(up1.binding.header.entry_count, 1);
+    assert_eq!(up2.binding.header.entry_count, 1);
+    assert_eq!(owner.current_va_table_binding(), None);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 1,
+            repeat_generation: 0,
+        }
+    );
+
+    host.end_command_list(cmd1).expect("end cmd1");
+    host.end_command_list(cmd2).expect("end cmd2");
+
+    // Discarding the first unsubmitted upload must leave `active_binding` untouched.
+    let up2_binding = up2.binding;
+    up1.discard();
+    assert_eq!(owner.current_va_table_binding(), None);
+
+    // Committing the second publishes it and makes the next copy call hit the fast path.
+    up2.commit_after_submit();
+    assert_eq!(owner.current_va_table_binding(), Some(up2_binding));
+
+    let hit = owner
+        .sync_snapshot_with_copy(cmd3, CommandListKind::Compute)
+        .expect("copy hit");
+    assert!(!hit.uploaded_new_version);
+    assert_eq!(hit.binding, up2_binding);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 1,
+            repeat_generation: 0,
+        }
+    );
+    hit.commit_after_submit();
+    host.end_command_list(cmd3).expect("end cmd3");
+
+    // Advancing mutation_generation invalidates the CPU cache and forces a fresh build.
+    let (buf2, _) = host.alloc_real(4096);
+    reg.insert(0x2000_0000, 4096, buf2);
+    let cmd4 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd4");
+    host.begin_command_list(cmd4).expect("begin cmd4");
+    let up4 = owner
+        .sync_snapshot_with_copy(cmd4, CommandListKind::Compute)
+        .expect("copy up4");
+    assert!(up4.uploaded_new_version);
+    assert_eq!(up4.binding.header.entry_count, 2);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 2,
+            repeat_generation: 0,
+        }
+    );
+    host.end_command_list(cmd4).expect("end cmd4");
+    up4.discard();
+    // Active binding remains v2 after discarding v4.
+    assert_eq!(owner.current_va_table_binding(), Some(up2_binding));
+
+    // force_rebuild_snapshot still bypasses both active_binding and CPU cache.
+    let forced = owner.force_rebuild_snapshot().expect("force rebuild");
+    assert_eq!(forced.header.entry_count, 2);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 3,
+            repeat_generation: 1,
+        }
+    );
+
+    host.destroy_command_list(cmd1);
+    host.destroy_command_list(cmd2);
+    host.destroy_command_list(cmd3);
+    host.destroy_command_list(cmd4);
+}
+
+#[test]
+fn va_table_copy_concurrent_threads_deduplicate_without_blocking_binding_reader() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let owner = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        reaper,
+    ));
+
+    // Seed and commit an initial DeviceLocal binding so we can verify readers never block.
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+    let seed_cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("seed_cmd");
+    host.begin_command_list(seed_cmd).expect("begin seed");
+    let seed = owner
+        .sync_snapshot_with_copy(seed_cmd, CommandListKind::Compute)
+        .expect("seed copy");
+    let seed_binding = seed.binding;
+    host.end_command_list(seed_cmd).expect("end seed");
+    seed.commit_after_submit();
+    host.destroy_command_list(seed_cmd);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 1,
+            repeat_generation: 0,
+        }
+    );
+
+    // Advance generation so all concurrent workers miss `active_binding` and the CPU cache.
+    let (buf2, _) = host.alloc_real(4096);
+    reg.insert(0x2000_0000, 4096, buf2);
+
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let hook_calls_c = Arc::clone(&hook_calls);
+    let release_rx_c = Arc::clone(&release_rx);
+    owner.set_build_hook_for_test(Some(Arc::new(move || {
+        hook_calls_c.fetch_add(1, Ordering::SeqCst);
+        let _ = entered_tx.send(());
+        let _ = release_rx_c
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+    })));
+
+    const WORKERS: usize = 4;
+    let cmds: Vec<CommandListId> = (0..WORKERS)
+        .map(|_| {
+            let cmd = host
+                .create_command_list(CommandListKind::Compute)
+                .expect("worker cmd");
+            host.begin_command_list(cmd).expect("begin worker cmd");
+            cmd
+        })
+        .collect();
+
+    let mut handles = Vec::with_capacity(WORKERS);
+    for &cmd in &cmds {
+        let owner_c = Arc::clone(&owner);
+        handles.push(std::thread::spawn(move || {
+            owner_c
+                .sync_snapshot_with_copy(cmd, CommandListKind::Compute)
+                .expect("worker copy")
+        }));
+    }
+
+    // Wait until the single-flight leader is paused inside the CPU snapshot build.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("leader entered build");
+
+    // While the leader is blocked inside the build, `current_va_table_binding()` must return
+    // immediately with the previously committed binding.
+    let (reader_tx, reader_rx) = mpsc::channel();
+    let owner_reader = Arc::clone(&owner);
+    std::thread::spawn(move || {
+        let _ = reader_tx.send(owner_reader.current_va_table_binding());
+    });
+    assert_eq!(
+        reader_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("current_va_table_binding must not block behind snapshot build"),
+        Some(seed_binding)
+    );
+
+    // Give the remaining workers time to hit the single-flight gate, then release the leader.
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    release_tx.send(()).expect("release leader");
+
+    let mut uploads: Vec<VaTableUpload> = handles
+        .into_iter()
+        .map(|h| h.join().expect("worker joined"))
+        .collect();
+
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 2,
+            repeat_generation: 0,
+        }
+    );
+
+    // Still unpublished until commit_after_submit.
+    assert_eq!(owner.current_va_table_binding(), Some(seed_binding));
+
+    let mut table_bufs = std::collections::HashSet::new();
+    let mut versions = std::collections::HashSet::new();
+    for up in &uploads {
+        assert!(up.uploaded_new_version);
+        assert_eq!(up.binding.header.entry_count, 2);
+        assert!(table_bufs.insert(up.binding.table_buffer));
+        assert!(versions.insert(up.binding.header.version));
+    }
+
+    for &cmd in &cmds {
+        host.end_command_list(cmd).expect("end worker cmd");
+    }
+
+    // Discard all but the highest-version upload, then commit it.
+    uploads.sort_by_key(|u| u.binding.header.version);
+    let winner = uploads.pop().expect("winner");
+    let winner_binding = winner.binding;
+    for up in uploads {
+        up.discard();
+    }
+    assert_eq!(owner.current_va_table_binding(), Some(seed_binding));
+    winner.commit_after_submit();
+    assert_eq!(owner.current_va_table_binding(), Some(winner_binding));
+
+    owner.set_build_hook_for_test(None);
+    for cmd in cmds {
+        host.destroy_command_list(cmd);
+    }
+}
+
+#[test]
+fn va_table_shadow_generation_change_invalidates_cpu_snapshot_cache() {
+    use crate::cmdlist::shadow_arena::ShadowArenaOwner;
+    use crate::rt_control::{DiagPsbUmaMode, RtControlConfig, RtControlState};
+
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    let shadow_arena = Arc::new(
+        ShadowArenaOwner::new(Arc::clone(&host_dyn), Arc::clone(&reg), Arc::clone(&reaper))
+            .with_device_timeline(Arc::clone(&timeline)),
+    );
+    let owner = GpuVaTableOwner::new(Arc::clone(&host_dyn), Arc::clone(&reg), reaper);
+    owner.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
+
+    let (slab_buf, _) = host.alloc_real(64 * 1024);
+    reg.insert_uma_slab(0x5000_0000, 64 * 1024, slab_buf);
+
+    let create_open_cmd = || {
+        let cmd = host
+            .create_command_list(CommandListKind::Compute)
+            .expect("cmd");
+        host.begin_command_list(cmd).expect("begin");
+        cmd
+    };
+
+    // First uncommitted copy builds (mut_gen, shadow_gen=0).
+    let cmd1 = create_open_cmd();
+    let up1 = owner
+        .sync_snapshot_with_copy(cmd1, CommandListKind::Compute)
+        .expect("up1");
+    assert_eq!(up1.binding.shadow_generation, 0);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 1,
+            repeat_generation: 0,
+        }
+    );
+    host.end_command_list(cmd1).expect("end 1");
+    up1.discard();
+
+    // Repeat at same (mut_gen, shadow_gen=0) hits the CPU cache.
+    let cmd2 = create_open_cmd();
+    let up2 = owner
+        .sync_snapshot_with_copy(cmd2, CommandListKind::Compute)
+        .expect("up2");
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 1,
+            repeat_generation: 0,
+        }
+    );
+    host.end_command_list(cmd2).expect("end 2");
+    up2.discard();
+
+    // Creating a shadow advances shadow_generation WITHOUT bumping BufferAddressRegistry.
+    let mut_gen_before = reg.mutation_generation();
+    let shadow_res = shadow_arena.ensure_shadow(slab_buf).expect("ensure shadow");
+    assert_eq!(reg.mutation_generation(), mut_gen_before);
+    let shadow_gen_after = owner.active_shadow_generation();
+    assert!(
+        shadow_gen_after > 0,
+        "expected shadow generation bump, got {shadow_gen_after} ({shadow_res:?})"
+    );
+
+    let cmd3 = create_open_cmd();
+    let up3 = owner
+        .sync_snapshot_with_copy(cmd3, CommandListKind::Compute)
+        .expect("up3");
+    assert_eq!(up3.binding.shadow_generation, shadow_gen_after);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 2,
+            repeat_generation: 0,
+        }
+    );
+    host.end_command_list(cmd3).expect("end 3");
+    up3.discard();
+
+    // Toggling mode back to Off returns shadow_generation to 0 and invalidates the cache.
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
+    assert_eq!(owner.active_shadow_generation(), 0);
+    let cmd4 = create_open_cmd();
+    let up4 = owner
+        .sync_snapshot_with_copy(cmd4, CommandListKind::Compute)
+        .expect("up4");
+    assert_eq!(up4.binding.shadow_generation, 0);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 3,
+            repeat_generation: 1,
+        }
+    );
+    host.end_command_list(cmd4).expect("end 4");
+    up4.discard();
+
+    for cmd in [cmd1, cmd2, cmd3, cmd4] {
+        host.destroy_command_list(cmd);
+    }
+}
+
+#[test]
+fn va_table_snapshot_cache_recovers_after_leader_panic() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let owner = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        reaper,
+    ));
+
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+
+    let panic_once = Arc::new(AtomicBool::new(true));
+    let panic_once_c = Arc::clone(&panic_once);
+    owner.set_build_hook_for_test(Some(Arc::new(move || {
+        if panic_once_c.swap(false, Ordering::SeqCst) {
+            panic!("synthetic snapshot build panic");
+        }
+    })));
+
+    let cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd");
+    host.begin_command_list(cmd).expect("begin");
+
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = owner.sync_snapshot_with_copy(cmd, CommandListKind::Compute);
+    }));
+    assert!(panic_res.is_err());
+
+    // Subsequent caller must not deadlock and must build successfully once.
+    let up = owner
+        .sync_snapshot_with_copy(cmd, CommandListKind::Compute)
+        .expect("recovery copy");
+    assert!(up.uploaded_new_version);
+    assert_eq!(up.binding.header.entry_count, 1);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 1,
+            repeat_generation: 0,
+        }
+    );
+    host.end_command_list(cmd).expect("end");
+    up.commit_after_submit();
+    owner.set_build_hook_for_test(None);
+    host.destroy_command_list(cmd);
 }

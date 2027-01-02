@@ -3,7 +3,7 @@
 //! [`DeferredBufferReaper`] (`#932`).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind};
@@ -333,17 +333,61 @@ impl Drop for VaTableUpload {
     }
 }
 
+#[derive(Clone)]
+struct CachedVaTableSnapshot {
+    mutation_generation: u64,
+    shadow_generation: u64,
+    snapshot: Arc<VaTableSnapshot>,
+    payload: Arc<[u8]>,
+}
+
+#[derive(Default)]
+struct SnapshotCacheState {
+    latest: Option<CachedVaTableSnapshot>,
+    in_flight: bool,
+}
+
+#[derive(Default)]
+struct SnapshotCacheSlot {
+    state: Mutex<SnapshotCacheState>,
+    ready: Condvar,
+}
+
+/// Panic-safe single-flight guard ensuring `in_flight` is cleared and waiters wake even if
+/// snapshot building unwinds.
+struct InFlightGuard<'a> {
+    slot: &'a SnapshotCacheSlot,
+    built: Option<CachedVaTableSnapshot>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.slot.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = self.built.take() {
+            state.latest = Some(entry);
+        }
+        state.in_flight = false;
+        drop(state);
+        self.slot.ready.notify_all();
+    }
+}
+
 /// Device-scoped GPU owner for versioned immutable Guest-VA -> Host-BDA translation tables and
 /// dedicated read-only zero / writable scratch-sink OOB sentinel buffers.
 ///
 /// - **Dedicated separate sentinels:** `zero_sentinel` (`68 KiB`, read-only zero-filled) and
 ///   `sink_sentinel` (`68 KiB`, separate writable device-local scratch sink) are allocated lazily
 ///   on first sync so unused devices incur zero overhead, and are never aliased.
-/// - **Immutable per-submission table versions:** Each dirty sync builds the CPU snapshot outside
-///   `state` (so `current_va_table_binding()` never convoys behind snapshot building), allocates a
-///   fresh immutable GPU table buffer, and retires superseded buffers via [`DeferredBufferReaper`]
-///   (backed by `DeviceTimeline` epochs and submission tickets — never mutating or freeing a
-///   buffer still referenced by an open or in-flight submission).
+/// - **Cached & single-flight CPU snapshots:** Each slot (`normal` and `shadow_safe`) caches the
+///   latest immutable `(Arc<VaTableSnapshot>, Arc<[u8]>)` keyed by the snapshot's actual
+///   `(mutation_generation, shadow_generation)` behind a per-slot single-flight gate strictly
+///   outside `self.state` so concurrent recordings deduplicate to one CPU build and
+///   `current_va_table_binding()` never stalls behind snapshot building.
+/// - **Immutable per-submission table versions:** Each dirty sync allocates a fresh immutable GPU
+///   table buffer (carrying its monotonic `version` in [`VaTableHeader::version`]), and retires
+///   superseded buffers via [`DeferredBufferReaper`] (backed by `DeviceTimeline` epochs and
+///   submission tickets — never mutating or freeing a buffer still referenced by an open or
+///   in-flight submission).
 pub struct GpuVaTableOwner {
     host: Arc<dyn HostGpu>,
     buffer_addrs: Arc<BufferAddressRegistry>,
@@ -351,6 +395,10 @@ pub struct GpuVaTableOwner {
     shadow_arena: OnceLock<(Arc<ShadowArenaOwner>, Arc<RtControlState>)>,
     uma_importer: OnceLock<Weak<UmaAutoImporter>>,
     miss_import_backoff: Mutex<FvaMissImportBackoff>,
+    normal_snapshot_cache: SnapshotCacheSlot,
+    shadow_safe_snapshot_cache: SnapshotCacheSlot,
+    #[cfg(test)]
+    build_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     state: Arc<Mutex<GpuVaTableOwnerState>>,
 }
 
@@ -370,6 +418,10 @@ impl GpuVaTableOwner {
             shadow_arena: OnceLock::new(),
             uma_importer: OnceLock::new(),
             miss_import_backoff: Mutex::new(FvaMissImportBackoff::default()),
+            normal_snapshot_cache: SnapshotCacheSlot::default(),
+            shadow_safe_snapshot_cache: SnapshotCacheSlot::default(),
+            #[cfg(test)]
+            build_hook: Mutex::new(None),
             state: Arc::new(Mutex::new(GpuVaTableOwnerState::default())),
         }
     }
@@ -582,6 +634,89 @@ impl GpuVaTableOwner {
         state.record_build(shadow_safe, mutation_generation, shadow_generation)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_build_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.build_hook.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// Return a cached `(Arc<VaTableSnapshot>, Arc<[u8]>)` for the current
+    /// `(mutation_generation, shadow_generation)` of the selected slot, or single-flight build
+    /// and cache a fresh immutable versionless snapshot outside `self.state` (`version` is
+    /// carried per upload in [`VaTableHeader::version`]).
+    ///
+    /// When `force` is `true`, waits for any in-flight build on this slot to finish and then
+    /// always performs a fresh build, replacing the cached entry.
+    ///
+    /// Lock discipline: never acquires `self.state` while holding `slot.state`, so
+    /// [`Self::current_va_table_binding`] never stalls behind snapshot building or waiting callers.
+    fn get_or_build_snapshot(&self, shadow_safe: bool, force: bool) -> CachedVaTableSnapshot {
+        let slot = if shadow_safe {
+            &self.shadow_safe_snapshot_cache
+        } else {
+            &self.normal_snapshot_cache
+        };
+        let mut guard = {
+            let mut state = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if !force {
+                    let current_gen = self.buffer_addrs.mutation_generation();
+                    let current_shadow_gen = self.active_shadow_generation();
+                    if let Some(ref cached) = state.latest
+                        && cached.mutation_generation == current_gen
+                        && cached.shadow_generation == current_shadow_gen
+                    {
+                        return cached.clone();
+                    }
+                }
+                if state.in_flight {
+                    state = slot.ready.wait(state).unwrap_or_else(|p| p.into_inner());
+                    continue;
+                }
+                state.in_flight = true;
+                break InFlightGuard { slot, built: None };
+            }
+        };
+
+        // Build CPU snapshot strictly outside both `slot.state` and `self.state`.
+        #[cfg(test)]
+        if let Some(hook) = self
+            .build_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            hook();
+        }
+        let (shadow_gen, shadow_overrides) = self.snapshot_active_shadow_overrides();
+        let snapshot = build_va_table_snapshot_with_overrides(
+            &self.buffer_addrs,
+            &*self.host,
+            0,
+            self.host.features().max_buffer_bytes,
+            shadow_overrides.as_ref(),
+            shadow_safe,
+        );
+        let payload: Arc<[u8]> = Arc::from(snapshot.to_gpu_bytes());
+        let entry = CachedVaTableSnapshot {
+            mutation_generation: snapshot.mutation_generation,
+            shadow_generation: shadow_gen,
+            snapshot: Arc::new(snapshot),
+            payload,
+        };
+        // Record every actual CPU snapshot build before publishing to the cache so waiters waking
+        // on `guard` drop immediately observe the updated counters. Report to `frame_cost` outside
+        // `self.state` to avoid any lock-order coupling.
+        let repeat_generation = {
+            let mut owner_state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            owner_state.record_build(shadow_safe, entry.mutation_generation, shadow_gen)
+        };
+        crate::frame_cost::add_va_table_build(repeat_generation);
+
+        guard.built = Some(entry.clone());
+        drop(guard);
+        entry
+    }
+
     /// Return the latest committed snapshot build and fragmentation telemetry, if any.
     #[must_use]
     pub fn latest_stats(&self) -> Option<VaTableBuildStats> {
@@ -745,27 +880,24 @@ impl GpuVaTableOwner {
             }
         }
 
-        // Build CPU snapshot and populate the immutable host-visible buffer OUTSIDE `self.state`
-        // so concurrent readers (`current_va_table_binding()`) never stall behind snapshot builds.
-        let (shadow_gen, shadow_overrides) = self.snapshot_active_shadow_overrides();
-        let mut snapshot = build_va_table_snapshot_with_overrides(
-            &self.buffer_addrs,
-            &*self.host,
-            0,
-            self.host.features().max_buffer_bytes,
-            shadow_overrides.as_ref(),
-            shadow_safe,
-        );
-        let payload = snapshot.to_gpu_bytes();
-        let byte_size = payload.len() as u64;
-        // Record every actual CPU snapshot build (even if buffer creation, sentinel allocation,
-        // or the post-build recheck fails/returns early), then report to `frame_cost` outside
-        // `self.state` to avoid any lock-order coupling.
-        let repeat_generation = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.record_build(shadow_safe, snapshot.mutation_generation, shadow_gen)
-        };
-        crate::frame_cost::add_va_table_build(repeat_generation);
+        // Reuse cached immutable snapshot or single-flight build OUTSIDE `self.state` so
+        // concurrent readers (`current_va_table_binding()`) never stall behind snapshot builds.
+        let cached = self.get_or_build_snapshot(shadow_safe, force);
+        if !force {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let slot_binding = if shadow_safe {
+                state.shadow_safe_active_binding
+            } else {
+                state.active_binding
+            };
+            if let Some(existing) = slot_binding
+                && existing.mutation_generation >= cached.mutation_generation
+                && existing.shadow_generation == cached.shadow_generation
+            {
+                return Ok(existing);
+            }
+        }
+        let byte_size = cached.payload.len() as u64;
 
         let desc = BufferDesc::new(
             byte_size,
@@ -782,7 +914,7 @@ impl GpuVaTableOwner {
             .host
             .map_buffer(table_buf, 0, byte_size)
             .and_then(|mut mapped| {
-                let r = mapped.write(0, &payload);
+                let r = mapped.write(0, &cached.payload);
                 self.host.unmap_buffer(mapped);
                 r
             });
@@ -829,8 +961,8 @@ impl GpuVaTableOwner {
             };
             if !force
                 && let Some(existing) = *slot_binding
-                && existing.mutation_generation >= snapshot.mutation_generation
-                && existing.shadow_generation == shadow_gen
+                && existing.mutation_generation >= cached.mutation_generation
+                && existing.shadow_generation == cached.shadow_generation
             {
                 // A concurrent sync already published an equal-or-newer generation; destroy our
                 // never-published buffer cleanly outside the lock.
@@ -839,10 +971,9 @@ impl GpuVaTableOwner {
                 return Ok(existing);
             }
             let version = state.next_version.saturating_add(1);
-            snapshot.version = version;
-            let entry_count = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
+            let entry_count = u32::try_from(cached.snapshot.entries.len()).unwrap_or(u32::MAX);
             if shadow_safe && let Some((sa, _)) = self.shadow_arena.get() {
-                sa.note_va_table_rows(snapshot.entries.len());
+                sa.note_va_table_rows(cached.snapshot.entries.len());
             }
             let binding = VaTableBinding {
                 header: VaTableHeader {
@@ -857,14 +988,14 @@ impl GpuVaTableOwner {
                 table_byte_size: byte_size,
                 zero_sentinel_buffer: sentinels.zero_buf,
                 sink_sentinel_buffer: sentinels.sink_buf,
-                mutation_generation: snapshot.mutation_generation,
-                shadow_generation: shadow_gen,
+                mutation_generation: cached.mutation_generation,
+                shadow_generation: cached.shadow_generation,
             };
             if let Some(prev) = slot_binding.replace(binding) {
                 retired_buf = Some((prev.table_buffer, prev.table_byte_size));
             }
             *slot_storage = Some(TableStorageKind::HostUpload);
-            *slot_snapshot = Some(Arc::new(snapshot));
+            *slot_snapshot = Some(Arc::clone(&cached.snapshot));
             state.next_version = version;
             binding
         };
@@ -943,18 +1074,9 @@ impl GpuVaTableOwner {
             }
         }
 
-        // Build CPU snapshot outside `self.state`.
-        let (shadow_gen, shadow_overrides) = self.snapshot_active_shadow_overrides();
-        let mut snapshot = build_va_table_snapshot_with_overrides(
-            &self.buffer_addrs,
-            &*self.host,
-            0,
-            self.host.features().max_buffer_bytes,
-            shadow_overrides.as_ref(),
-            shadow_safe,
-        );
-        let payload = snapshot.to_gpu_bytes();
-        let byte_size = payload.len() as u64;
+        // Reuse cached immutable snapshot or single-flight build outside `self.state`.
+        let cached = self.get_or_build_snapshot(shadow_safe, false);
+        let byte_size = cached.payload.len() as u64;
 
         enum CopyBuildPrep {
             AlreadyCommitted(VaTableBinding),
@@ -965,12 +1087,9 @@ impl GpuVaTableOwner {
         }
 
         // Ensure sentinels and re-check whether a committed device-local table already matches.
-        // Record the CPU build inside the same lock acquisition (before `ensure_sentinels_locked`
-        // and the post-build recheck), then report to `frame_cost` outside `self.state`.
-        let (prep_res, repeat_generation) = {
+        let prep_res = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let repeat = state.record_build(shadow_safe, snapshot.mutation_generation, shadow_gen);
-            let res = self.ensure_sentinels_locked(&mut state).map(|sentinels| {
+            self.ensure_sentinels_locked(&mut state).map(|sentinels| {
                 let (slot_storage, slot_binding) = if shadow_safe {
                     (
                         state.shadow_safe_active_storage,
@@ -981,18 +1100,16 @@ impl GpuVaTableOwner {
                 };
                 if slot_storage == Some(TableStorageKind::DeviceLocal)
                     && let Some(existing) = slot_binding
-                    && existing.mutation_generation >= snapshot.mutation_generation
-                    && existing.shadow_generation == shadow_gen
+                    && existing.mutation_generation >= cached.mutation_generation
+                    && existing.shadow_generation == cached.shadow_generation
                 {
                     return CopyBuildPrep::AlreadyCommitted(existing);
                 }
                 let version = state.next_version.saturating_add(1);
                 state.next_version = version;
                 CopyBuildPrep::Upload { sentinels, version }
-            });
-            (res, repeat)
+            })
         };
-        crate::frame_cost::add_va_table_build(repeat_generation);
         let (sentinels, version) = match prep_res? {
             CopyBuildPrep::AlreadyCommitted(existing) => {
                 return Ok(VaTableUpload {
@@ -1005,7 +1122,6 @@ impl GpuVaTableOwner {
             }
             CopyBuildPrep::Upload { sentinels, version } => (sentinels, version),
         };
-        snapshot.version = version;
 
         let staging_desc = BufferDesc::new(
             byte_size,
@@ -1020,7 +1136,7 @@ impl GpuVaTableOwner {
             .host
             .map_buffer(staging_buf, 0, byte_size)
             .and_then(|mut mapped| {
-                let r = mapped.write(0, &payload);
+                let r = mapped.write(0, &cached.payload);
                 self.host.unmap_buffer(mapped);
                 r
             });
@@ -1093,9 +1209,9 @@ impl GpuVaTableOwner {
             return Err(err);
         }
 
-        let entry_count = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
+        let entry_count = u32::try_from(cached.snapshot.entries.len()).unwrap_or(u32::MAX);
         if shadow_safe && let Some((sa, _)) = self.shadow_arena.get() {
-            sa.note_va_table_rows(snapshot.entries.len());
+            sa.note_va_table_rows(cached.snapshot.entries.len());
         }
         let binding = VaTableBinding {
             header: VaTableHeader {
@@ -1110,8 +1226,8 @@ impl GpuVaTableOwner {
             table_byte_size: byte_size,
             zero_sentinel_buffer: sentinels.zero_buf,
             sink_sentinel_buffer: sentinels.sink_buf,
-            mutation_generation: snapshot.mutation_generation,
-            shadow_generation: shadow_gen,
+            mutation_generation: cached.mutation_generation,
+            shadow_generation: cached.shadow_generation,
         };
 
         Ok(VaTableUpload {
@@ -1121,7 +1237,7 @@ impl GpuVaTableOwner {
             reaper: Arc::clone(&self.deferred_buffer_reaper),
             pending: Some(PendingDeviceLocalTable {
                 binding,
-                snapshot: Arc::new(snapshot),
+                snapshot: Arc::clone(&cached.snapshot),
                 staging: (staging_buf, byte_size),
                 owner_state: Arc::clone(&self.state),
                 shadow_safe,
