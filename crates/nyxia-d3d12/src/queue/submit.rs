@@ -94,8 +94,12 @@ fn submit_ids_possibly_chunked(
     let _submit_cpu_timer = SubmitCpuTimerGuard(Instant::now());
 
     debug_assert_eq!(ids.len(), dispatches.len());
-    let ends = submission_ends(dispatches, any_split_compute);
-    if ends.len() <= 1 {
+    let ends = if !any_split_compute && ids.len() <= super::chunks::SUBMIT_CHUNK_MAX_SEGMENTS {
+        None
+    } else {
+        Some(submission_ends(dispatches, any_split_compute))
+    };
+    if ends.as_ref().is_none_or(|e| e.len() <= 1) {
         let mut submit_desc = SubmitDesc::new(ids);
         if let Some((fence, value)) = final_signal {
             submit_desc = submit_desc.signalling(fence, value);
@@ -109,6 +113,7 @@ fn submit_ids_possibly_chunked(
                 chain_wait_target: None,
             });
     }
+    let ends = ends.expect("checked len > 1 above");
 
     let mut chain_guard = state
         .chunk_chain_fence
@@ -1023,9 +1028,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         obj.state.value_sync_scheduler.drain_ready();
         return;
     }
-    let mut ids = Vec::new();
+    let mut ids = Vec::with_capacity(slice.len());
     // How many dispatches each of `ids` recorded.
-    let mut dispatches: Vec<u32> = Vec::new();
+    let mut dispatches: Vec<u32> = Vec::with_capacity(slice.len());
     let mut validated_lists: Vec<&ID3D12GraphicsCommandList> = Vec::with_capacity(slice.len());
     // Whether each validated list runs replayed segments instead of its recorded ones.
     let mut replayed: Vec<bool> = Vec::with_capacity(slice.len());
@@ -2125,66 +2130,36 @@ pub(super) unsafe extern "win64" fn queue_signal(
         }
         return E_INVALIDARG;
     }
-    // Acquire a pooled copy command list to signal the timeline fence on the GPU queue,
-    // ensuring all prior submissions have completed before the fence advances.
-    let cmd = match obj.state.acquire_sync_cmdlist() {
-        Ok(cmd) => cmd,
+    // Before the submit, so that no reader can see the value first.
+    fence.state.hold_until(value, obj.state.writes.ahead());
+    // Pure fence signal submission (empty command_lists) orders the timeline signal after all
+    // prior queue work without allocating or recording a dummy command list.
+    match obj
+        .state
+        .host
+        .submit(&SubmitDesc::new(&[]).signalling(fence.state.id, value))
+    {
+        Ok(()) => {
+            fence.state.notify_gpu_signal(value);
+            trace_queue_submit_ok(
+                QueueDiagOperation::Signal,
+                obj.state.desc,
+                0,
+                0,
+                Some(value),
+            );
+            S_OK
+        }
         Err(error) => {
             if obj.state.refused_by_quiet_exit(&error) {
                 return S_OK;
             }
             report_queue_diag_failure(
                 QueueDiagOperation::Signal,
-                QueueDiagStage::CreateCommandList,
+                QueueDiagStage::Submit,
                 obj.state.desc,
                 0,
                 0,
-                Some(value),
-                None,
-                &error,
-            );
-            return E_FAIL;
-        }
-    };
-    // Before the submit, so that no reader can see the value first.
-    fence.state.hold_until(value, obj.state.writes.ahead());
-    let res = (|| {
-        obj.state
-            .host
-            .begin_command_list(cmd)
-            .map_err(|error| (QueueDiagStage::BeginCommandList, error))?;
-        obj.state
-            .host
-            .end_command_list(cmd)
-            .map_err(|error| (QueueDiagStage::EndCommandList, error))?;
-        obj.state
-            .host
-            .submit(&SubmitDesc::new(&[cmd]).signalling(fence.state.id, value))
-            .map_err(|error| (QueueDiagStage::Submit, error))
-    })();
-    obj.state.release_sync_cmdlist(cmd, res.is_ok());
-    match res {
-        Ok(()) => {
-            fence.state.notify_gpu_signal(value);
-            trace_queue_submit_ok(
-                QueueDiagOperation::Signal,
-                obj.state.desc,
-                1,
-                1,
-                Some(value),
-            );
-            S_OK
-        }
-        Err((stage, error)) => {
-            if obj.state.refused_by_quiet_exit(&error) {
-                return S_OK;
-            }
-            report_queue_diag_failure(
-                QueueDiagOperation::Signal,
-                stage,
-                obj.state.desc,
-                1,
-                1,
                 Some(value),
                 None,
                 &error,
@@ -2234,57 +2209,29 @@ pub(super) unsafe extern "win64" fn queue_wait(
         }
         return E_INVALIDARG;
     }
-    let cmd = match obj.state.acquire_sync_cmdlist() {
-        Ok(cmd) => cmd,
+    // Pure fence wait submission (empty command_lists) orders subsequent queue work after the
+    // fence value without allocating or recording a dummy command list.
+    match obj
+        .state
+        .host
+        .submit(&SubmitDesc::new(&[]).waiting_on(fence.state.id, value))
+    {
+        Ok(()) => {
+            // What this queue signals from here on also follows the writes behind `value`.
+            obj.state.writes.inherit(fence.state.writes_before(value));
+            trace_queue_submit_ok(QueueDiagOperation::Wait, obj.state.desc, 0, 0, Some(value));
+            S_OK
+        }
         Err(error) => {
             if obj.state.refused_by_quiet_exit(&error) {
                 return S_OK;
             }
             report_queue_diag_failure(
                 QueueDiagOperation::Wait,
-                QueueDiagStage::CreateCommandList,
+                QueueDiagStage::Submit,
                 obj.state.desc,
                 0,
                 0,
-                Some(value),
-                None,
-                &error,
-            );
-            return E_FAIL;
-        }
-    };
-    let res = (|| {
-        obj.state
-            .host
-            .begin_command_list(cmd)
-            .map_err(|error| (QueueDiagStage::BeginCommandList, error))?;
-        obj.state
-            .host
-            .end_command_list(cmd)
-            .map_err(|error| (QueueDiagStage::EndCommandList, error))?;
-        obj.state
-            .host
-            .submit(&SubmitDesc::new(&[cmd]).waiting_on(fence.state.id, value))
-            .map_err(|error| (QueueDiagStage::Submit, error))
-    })();
-    obj.state.release_sync_cmdlist(cmd, res.is_ok());
-    match res {
-        Ok(()) => {
-            // What this queue signals from here on also follows the writes behind `value`.
-            obj.state.writes.inherit(fence.state.writes_before(value));
-            trace_queue_submit_ok(QueueDiagOperation::Wait, obj.state.desc, 1, 1, Some(value));
-            S_OK
-        }
-        Err((stage, error)) => {
-            if obj.state.refused_by_quiet_exit(&error) {
-                return S_OK;
-            }
-            report_queue_diag_failure(
-                QueueDiagOperation::Wait,
-                stage,
-                obj.state.desc,
-                1,
-                1,
                 Some(value),
                 None,
                 &error,

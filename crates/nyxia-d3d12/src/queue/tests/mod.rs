@@ -1381,7 +1381,8 @@ fn queue_sync_cmd_pool_reuses_bounds_discards_failed_and_drops_cleanly() {
     let fence_id = host.create_fence(0).expect("fence");
     let fence = crate::fence::new_fence(std::sync::Arc::clone(&host_dyn), fence_id, 0, None);
 
-    // 100 sequential Signal/Wait calls reuse a single pooled Copy command list.
+    // 100 sequential Signal/Wait calls submit pure fence ops with empty command_lists and
+    // create zero dummy command lists.
     for i in 1..=50u64 {
         assert_eq!(
             unsafe { super::queue_signal(queue.as_void_ptr(), fence.as_void_ptr(), i) },
@@ -1392,54 +1393,46 @@ fn queue_sync_cmd_pool_reuses_bounds_discards_failed_and_drops_cleanly() {
             crate::com::S_OK
         );
     }
-    assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
-    assert_eq!(host.live_count(), 1);
-    let first_cmd = host.batches()[0][0];
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 0);
+    assert_eq!(host.live_count(), 0);
+    assert_eq!(host.fence_value(fence_id).expect("fence value"), 50);
+    assert_eq!(host.batches().len(), 100);
+    assert!(
+        host.batches().iter().all(|b| b.is_empty()),
+        "pure fence Signal/Wait must submit empty command_lists"
+    );
 
-    // Failure on submit destroys the handle instead of returning it to the pool.
+    // Submit failures on pure fence Signal/Wait return E_FAIL without allocating command lists.
     host.fail_next_submit.store(true, Ordering::Release);
     assert_eq!(
         unsafe { super::queue_signal(queue.as_void_ptr(), fence.as_void_ptr(), 51) },
         crate::com::E_FAIL
     );
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 0);
     assert_eq!(host.live_count(), 0);
     assert_eq!(
         unsafe { super::queue_signal(queue.as_void_ptr(), fence.as_void_ptr(), 52) },
         crate::com::S_OK
     );
-    assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
-    assert_eq!(host.live_count(), 1);
-    let second_cmd = host.batches().last().expect("batch")[0];
-    assert_ne!(second_cmd, first_cmd);
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 0);
+    assert_eq!(host.live_count(), 0);
+    assert_eq!(host.fence_value(fence_id).expect("fence value"), 52);
 
-    // Failure on begin destroys the handle instead of returning it to the pool.
-    host.fail_next_begin.store(true, Ordering::Release);
+    host.fail_next_submit.store(true, Ordering::Release);
     assert_eq!(
         unsafe { super::queue_wait(queue.as_void_ptr(), fence.as_void_ptr(), 52) },
         crate::com::E_FAIL
     );
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 0);
     assert_eq!(host.live_count(), 0);
     assert_eq!(
         unsafe { super::queue_wait(queue.as_void_ptr(), fence.as_void_ptr(), 52) },
         crate::com::S_OK
     );
-    assert_eq!(host.created_count.load(Ordering::Relaxed), 3);
-    assert_eq!(host.live_count(), 1);
-    let third_cmd = host.batches().last().expect("batch")[0];
-    assert_ne!(third_cmd, second_cmd);
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 0);
+    assert_eq!(host.live_count(), 0);
 
-    // Concurrent/nested acquisitions keep at most MAX_POOLED_SYNC_CMDLISTS idle handles.
-    let mut held = Vec::new();
-    for _ in 0..(super::MAX_POOLED_SYNC_CMDLISTS + 2) {
-        held.push(queue.state.acquire_sync_cmdlist().expect("acquire"));
-    }
-    assert_eq!(host.live_count(), super::MAX_POOLED_SYNC_CMDLISTS + 2);
-    for cmd in held {
-        queue.state.release_sync_cmdlist(cmd, true);
-    }
-    assert_eq!(host.live_count(), super::MAX_POOLED_SYNC_CMDLISTS);
-
-    // Concurrent Signal/Wait calls across threads never exceed the pool bound.
+    // Concurrent Signal/Wait calls across threads never allocate dummy command lists.
     let queue_addr = queue.as_void_ptr() as usize;
     let fence_addr = fence.as_void_ptr() as usize;
     std::thread::scope(|scope| {
@@ -1455,7 +1448,20 @@ fn queue_sync_cmd_pool_reuses_bounds_discards_failed_and_drops_cleanly() {
             });
         }
     });
-    assert!(host.live_count() <= super::MAX_POOLED_SYNC_CMDLISTS);
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 0);
+    assert_eq!(host.live_count(), 0);
+
+    // Direct sync_cmd_pool acquisitions (used for value-sync GlobalBarrier::FULL lists) keep at
+    // most MAX_POOLED_SYNC_CMDLISTS idle handles.
+    let mut held = Vec::new();
+    for _ in 0..(super::MAX_POOLED_SYNC_CMDLISTS + 2) {
+        held.push(queue.state.acquire_sync_cmdlist().expect("acquire"));
+    }
+    assert_eq!(host.live_count(), super::MAX_POOLED_SYNC_CMDLISTS + 2);
+    for cmd in held {
+        queue.state.release_sync_cmdlist(cmd, true);
+    }
+    assert_eq!(host.live_count(), super::MAX_POOLED_SYNC_CMDLISTS);
 
     // Dropping the queue destroys all remaining pooled handles.
     drop(fence);

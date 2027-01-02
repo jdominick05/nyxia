@@ -208,8 +208,8 @@ const QUEUE_RESUME_X_TRACE_CAP: u32 = 64;
 /// Synthetic GPU/CPU timestamp clock frequency in ticks per second (1 GHz virtual clock).
 pub const QUEUE_TIMESTAMP_FREQUENCY_HZ: u64 = 1_000_000_000;
 
-/// Maximum number of idle `CommandListKind::Copy` handles pooled per queue for fence
-/// `Signal` and `Wait` submissions.
+/// Maximum number of idle `CommandListKind::Copy` handles pooled per queue for value-sync
+/// `GlobalBarrier::FULL` command lists.
 const MAX_POOLED_SYNC_CMDLISTS: usize = 4;
 
 /// Win64 ABI `D3D12XBOX_PRESENT_PLANE_PARAMETERS` (72 bytes, `0x48` stride, align 8).
@@ -659,6 +659,7 @@ impl CommandQueueState {
         }
     }
 
+    #[cfg(test)]
     fn acquire_sync_cmdlist(&self) -> gantry_host_api::GpuResult<CommandListId> {
         let cached = self
             .sync_cmd_pool
@@ -672,6 +673,7 @@ impl CommandQueueState {
             .create_command_list(gantry_host_api::command::CommandListKind::Copy)
     }
 
+    #[cfg(test)]
     fn release_sync_cmdlist(&self, cmd: CommandListId, reusable: bool) {
         if reusable {
             let mut pool = self.sync_cmd_pool.lock().unwrap_or_else(|p| p.into_inner());
