@@ -1015,8 +1015,360 @@ impl IntoIterator for SlotSet {
     }
 }
 
-/// The slots that name each texture view.
-pub(crate) type ViewSlots = HashMap<TextureViewId, SlotSet, FxBuildHasher>;
+/// Number of direct-indexed entries per [`ViewSlots`] page (`1 << 8` = 256).
+const VIEW_SLOTS_PAGE_SHIFT: u32 = 8;
+const VIEW_SLOTS_PAGE_SIZE: usize = 1 << VIEW_SLOTS_PAGE_SHIFT;
+const VIEW_SLOTS_PAGE_MASK: usize = VIEW_SLOTS_PAGE_SIZE - 1;
+/// Upper bound on direct-indexed `TextureViewId::index()` values (`1 << 20` = 1,048,576 views).
+/// Larger indices (such as synthetic test IDs) route directly to `overflow`.
+const VIEW_SLOTS_MAX_DIRECT_INDEX: u32 = 1 << 20;
+/// Maximum number of empty pages retained in [`ViewSlots`]'s freelist to avoid alloc/free churn.
+const VIEW_SLOTS_FREELIST_CAP: usize = 4;
+/// How far ahead `ViewSlots::apply_changes` prefetches upcoming direct-table entries on x86_64.
+#[cfg(target_arch = "x86_64")]
+const VIEW_SLOTS_PREFETCH_AHEAD: usize = 8;
+
+#[derive(Clone, Debug, Default)]
+struct ViewSlotEntry {
+    /// Generation of the owning [`TextureViewId`]; meaningful only when `!slots.is_empty()`.
+    generation: u32,
+    /// Descriptor slots referencing this texture view (`SlotSet::Empty` means vacant).
+    slots: SlotSet,
+}
+
+const _: () = assert!(size_of::<ViewSlotEntry>() <= 64);
+
+#[derive(Clone, Debug)]
+struct ViewSlotsPage {
+    occupied: u16,
+    entries: Box<[ViewSlotEntry; VIEW_SLOTS_PAGE_SIZE]>,
+}
+
+impl ViewSlotsPage {
+    fn new_empty() -> Self {
+        let mut entries = Vec::with_capacity(VIEW_SLOTS_PAGE_SIZE);
+        entries.resize_with(VIEW_SLOTS_PAGE_SIZE, ViewSlotEntry::default);
+        let entries: Box<[ViewSlotEntry; VIEW_SLOTS_PAGE_SIZE]> = entries
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self {
+            occupied: 0,
+            entries,
+        }
+    }
+}
+
+/// Direct-indexed reverse index mapping each live [`TextureViewId`] to the descriptor slots
+/// referencing it.
+///
+/// Keyed by `TextureViewId::index()` in lazily allocated 256-entry pages up to
+/// [`VIEW_SLOTS_MAX_DIRECT_INDEX`] so descriptor commit updates avoid hashing over large live view
+/// sets. Out-of-range indices and concurrent same-index/different-generation entries fall back to
+/// `overflow`.
+///
+/// Invariants:
+/// - Every occupied direct entry and every `overflow` entry has `!slots.is_empty()`.
+/// - A given [`TextureViewId`] never exists in both `pages` and `overflow` simultaneously.
+/// - For each allocated page, `occupied` equals the number of non-empty entries and `occupied > 0`.
+/// - `len` equals the total number of live keys across `pages` and `overflow`.
+#[derive(Default)]
+pub(crate) struct ViewSlots {
+    pages: Vec<Option<ViewSlotsPage>>,
+    freelist: Vec<ViewSlotsPage>,
+    overflow: HashMap<TextureViewId, SlotSet, FxBuildHasher>,
+    len: usize,
+}
+
+impl Clone for ViewSlots {
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            freelist: Vec::new(),
+            overflow: self.overflow.clone(),
+            len: self.len,
+        }
+    }
+}
+
+impl std::fmt::Debug for ViewSlots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl ViewSlots {
+    #[inline]
+    const fn direct_coords(view: TextureViewId) -> Option<(usize, usize)> {
+        let idx = view.index();
+        if idx >= VIEW_SLOTS_MAX_DIRECT_INDEX {
+            return None;
+        }
+        Some((
+            (idx >> VIEW_SLOTS_PAGE_SHIFT) as usize,
+            (idx as usize) & VIEW_SLOTS_PAGE_MASK,
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn allocated_pages(&self) -> usize {
+        self.pages.iter().filter(|page| page.is_some()).count()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn freelist_len(&self) -> usize {
+        self.freelist.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn overflow_len(&self) -> usize {
+        self.overflow.len()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, view: &TextureViewId) -> Option<&SlotSet> {
+        let v = *view;
+        if let Some((page_idx, offset)) = Self::direct_coords(v)
+            && let Some(page) = self.pages.get(page_idx).and_then(Option::as_ref)
+        {
+            let entry = &page.entries[offset];
+            if !entry.slots.is_empty() && entry.generation == v.generation() {
+                return Some(&entry.slots);
+            }
+        }
+        if self.overflow.is_empty() {
+            return None;
+        }
+        self.overflow.get(&v)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn contains_key(&self, view: &TextureViewId) -> bool {
+        self.get(view).is_some()
+    }
+
+    #[inline]
+    fn insert_overflow_slot(&mut self, view: TextureViewId, slot: u32) {
+        match self.overflow.entry(view) {
+            hash_map::Entry::Occupied(mut occ) => {
+                occ.get_mut().insert(slot);
+            }
+            hash_map::Entry::Vacant(vac) => {
+                let mut set = SlotSet::Empty;
+                set.insert(slot);
+                vac.insert(set);
+                self.len += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn recycle_page(&mut self, page_idx: usize) {
+        if let Some(empty_page) = self.pages[page_idx].take()
+            && self.freelist.len() < VIEW_SLOTS_FREELIST_CAP
+        {
+            self.freelist.push(empty_page);
+        }
+    }
+
+    /// Record `slot` as referencing `view`.
+    #[inline]
+    pub(crate) fn insert_slot(&mut self, view: TextureViewId, slot: u32) {
+        let Some((page_idx, offset)) = Self::direct_coords(view) else {
+            self.insert_overflow_slot(view, slot);
+            return;
+        };
+        let has_overflow = !self.overflow.is_empty();
+        if let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut) {
+            let entry = &mut page.entries[offset];
+            if !entry.slots.is_empty() {
+                if entry.generation == view.generation() {
+                    entry.slots.insert(slot);
+                } else {
+                    self.insert_overflow_slot(view, slot);
+                }
+                return;
+            }
+            if !has_overflow {
+                entry.generation = view.generation();
+                entry.slots.insert(slot);
+                page.occupied += 1;
+                self.len += 1;
+                return;
+            }
+        }
+        if has_overflow && let Some(set) = self.overflow.get_mut(&view) {
+            set.insert(slot);
+            return;
+        }
+        if page_idx >= self.pages.len() {
+            self.pages.resize_with(page_idx + 1, || None);
+        }
+        let freelist = &mut self.freelist;
+        let page = self.pages[page_idx]
+            .get_or_insert_with(|| freelist.pop().unwrap_or_else(ViewSlotsPage::new_empty));
+        let entry = &mut page.entries[offset];
+        entry.generation = view.generation();
+        entry.slots.insert(slot);
+        page.occupied += 1;
+        self.len += 1;
+    }
+
+    /// Remove `slot` from `view`, pruning empty entries and recycling empty pages.
+    #[inline]
+    pub(crate) fn remove_slot(&mut self, view: TextureViewId, slot: u32) {
+        if let Some((page_idx, offset)) = Self::direct_coords(view)
+            && let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut)
+        {
+            let entry = &mut page.entries[offset];
+            if !entry.slots.is_empty() && entry.generation == view.generation() {
+                entry.slots.remove(slot);
+                if entry.slots.is_empty() {
+                    entry.generation = 0;
+                    page.occupied -= 1;
+                    self.len -= 1;
+                    if page.occupied == 0 {
+                        self.recycle_page(page_idx);
+                    }
+                }
+                return;
+            }
+        }
+        if !self.overflow.is_empty()
+            && let hash_map::Entry::Occupied(mut occ) = self.overflow.entry(view)
+        {
+            occ.get_mut().remove(slot);
+            if occ.get().is_empty() {
+                occ.remove();
+                self.len -= 1;
+            }
+        }
+    }
+
+    /// Remove `view` and return its [`SlotSet`] if present, recycling its page when empty.
+    #[inline]
+    pub(crate) fn remove(&mut self, view: &TextureViewId) -> Option<SlotSet> {
+        let v = *view;
+        if let Some((page_idx, offset)) = Self::direct_coords(v)
+            && let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut)
+        {
+            let entry = &mut page.entries[offset];
+            if !entry.slots.is_empty() && entry.generation == v.generation() {
+                let removed = std::mem::take(&mut entry.slots);
+                entry.generation = 0;
+                page.occupied -= 1;
+                self.len -= 1;
+                if page.occupied == 0 {
+                    self.recycle_page(page_idx);
+                }
+                return Some(removed);
+            }
+        }
+        if self.overflow.is_empty() {
+            return None;
+        }
+        let removed = self.overflow.remove(&v)?;
+        self.len -= 1;
+        Some(removed)
+    }
+
+    /// Iterate over all live `(TextureViewId, &SlotSet)` entries across direct pages and overflow.
+    #[inline]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (TextureViewId, &SlotSet)> {
+        let direct = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(page_idx, page)| page.as_ref().map(|p| (page_idx, p)))
+            .flat_map(|(page_idx, page)| {
+                let base_idx = (page_idx << VIEW_SLOTS_PAGE_SHIFT) as u32;
+                page.entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(offset, entry)| {
+                        if entry.slots.is_empty() {
+                            None
+                        } else {
+                            Some((
+                                TextureViewId::new(base_idx | (offset as u32), entry.generation),
+                                &entry.slots,
+                            ))
+                        }
+                    })
+            });
+        let overflow = self.overflow.iter().map(|(&view, slots)| (view, slots));
+        direct.chain(overflow)
+    }
+
+    /// Apply one `(old_view -> new_view)` transition for `slot`.
+    #[inline]
+    pub(crate) fn apply_change(
+        &mut self,
+        slot: u32,
+        old_view: Option<TextureViewId>,
+        new_view: Option<TextureViewId>,
+    ) {
+        if old_view == new_view {
+            return;
+        }
+        if let Some(prev) = old_view {
+            self.remove_slot(prev, slot);
+        }
+        if let Some(next) = new_view {
+            self.insert_slot(next, slot);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn prefetch_direct(&self, view: TextureViewId) {
+        if let Some((page_idx, offset)) = Self::direct_coords(view)
+            && let Some(page) = self.pages.get(page_idx).and_then(Option::as_ref)
+        {
+            // SAFETY: `offset < VIEW_SLOTS_PAGE_SIZE`, strictly inside `page.entries`.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    page.entries.as_ptr().add(offset).cast(),
+                );
+            }
+        }
+    }
+
+    /// Apply a batch of `(slot, old_view, new_view)` transitions, prefetching upcoming direct
+    /// entries on x86_64 to hide L2/L3 cache latency across large live view sets.
+    pub(crate) fn apply_changes(
+        &mut self,
+        changes: &[(u32, Option<TextureViewId>, Option<TextureViewId>)],
+    ) {
+        for idx in 0..changes.len() {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&(_, next_old, next_new)) = changes.get(idx + VIEW_SLOTS_PREFETCH_AHEAD) {
+                if let Some(view) = next_old {
+                    self.prefetch_direct(view);
+                }
+                if let Some(view) = next_new {
+                    self.prefetch_direct(view);
+                }
+            }
+            let (slot, old_view, new_view) = changes[idx];
+            self.apply_change(slot, old_view, new_view);
+        }
+    }
+}
 
 /// Coarse address-region bucket shift for [`BufferBdaSlots`] (`1 << 22` = 4 MiB per bucket).
 const BDA_BUCKET_SHIFT: u32 = 22;
@@ -1835,20 +2187,7 @@ pub(crate) fn apply_texture_view_slot_change(
     old_view: Option<TextureViewId>,
     new_view: Option<TextureViewId>,
 ) {
-    if old_view == new_view {
-        return;
-    }
-    if let Some(prev) = old_view
-        && let hash_map::Entry::Occupied(mut entry) = index.entry(prev)
-    {
-        entry.get_mut().remove(slot);
-        if entry.get().is_empty() {
-            entry.remove();
-        }
-    }
-    if let Some(next) = new_view {
-        index.entry(next).or_default().insert(slot);
-    }
+    index.apply_change(slot, old_view, new_view);
 }
 
 /// Extract the non-zero host buffer device address referenced by a `CBV_SRV_UAV` shader buffer
@@ -2243,6 +2582,309 @@ mod buffer_bda_slots_tests {
         apply_texture_view_slot_change(&mut views, 5, Some(v1), None);
         assert!(!views.contains_key(&v1));
         assert_eq!(views.get(&v2).map(|s| s.len()), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod view_slots_tests {
+    use std::collections::BTreeMap;
+
+    use gantry_host_api::TextureViewId;
+
+    use super::{
+        VIEW_SLOTS_FREELIST_CAP, VIEW_SLOTS_MAX_DIRECT_INDEX, VIEW_SLOTS_PAGE_SIZE, ViewSlots,
+        apply_texture_view_slot_change,
+    };
+
+    fn sorted_snapshot(views: &ViewSlots) -> BTreeMap<(u32, u32), Vec<u32>> {
+        let mut out = BTreeMap::new();
+        for (view, slots) in views.iter() {
+            let mut list: Vec<u32> = slots.iter().collect();
+            list.sort_unstable();
+            assert!(!list.is_empty(), "iter must never yield empty SlotSet");
+            let prev = out.insert((view.index(), view.generation()), list);
+            assert!(prev.is_none(), "iter must never yield duplicate views");
+        }
+        assert_eq!(out.len(), views.len());
+        out
+    }
+
+    #[test]
+    fn basic_insert_duplicate_remove_prune_len_and_iter() {
+        let mut views = ViewSlots::default();
+        assert!(views.is_empty());
+        assert_eq!(views.len(), 0);
+        assert_eq!(views.allocated_pages(), 0);
+        assert_eq!(views.overflow_len(), 0);
+        assert_eq!(views.iter().count(), 0);
+
+        let v1 = TextureViewId::new(10, 0);
+        let v2 = TextureViewId::new(11, 3);
+        assert!(!views.contains_key(&v1));
+        assert!(views.get(&v1).is_none());
+        assert!(views.remove(&v1).is_none());
+        views.remove_slot(v1, 99);
+
+        // Generation 0 is handled cleanly (vacancy is tracked by SlotSet::Empty).
+        views.insert_slot(v1, 4);
+        views.insert_slot(v1, 4); // duplicate slot
+        views.insert_slot(v1, 7);
+        views.insert_slot(v2, 9);
+        assert!(!views.is_empty());
+        assert_eq!(views.len(), 2);
+        assert_eq!(views.allocated_pages(), 1);
+        assert_eq!(views.overflow_len(), 0);
+        assert!(views.contains_key(&v1));
+        assert!(views.contains_key(&v2));
+        assert_eq!(views.get(&v1).map(|s| s.len()), Some(2));
+        assert_eq!(views.get(&v2).map(|s| s.len()), Some(1));
+
+        // Removing absent slot is a no-op.
+        views.remove_slot(v1, 99);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views.get(&v1).map(|s| s.len()), Some(2));
+
+        // Snapshot matches expected views and slots.
+        let snap = sorted_snapshot(&views);
+        assert_eq!(snap.get(&(10, 0)), Some(&vec![4, 7]));
+        assert_eq!(snap.get(&(11, 3)), Some(&vec![9]));
+
+        // Clone preserves live contents without duplicating freelist.
+        let cloned = views.clone();
+        assert_eq!(sorted_snapshot(&cloned), snap);
+        assert_eq!(cloned.freelist_len(), 0);
+
+        // Remove one slot from v1, then the last slot prunes v1.
+        views.remove_slot(v1, 4);
+        assert_eq!(views.len(), 2);
+        views.remove_slot(v1, 7);
+        assert_eq!(views.len(), 1);
+        assert!(!views.contains_key(&v1));
+        assert!(views.get(&v1).is_none());
+        assert_eq!(views.allocated_pages(), 1);
+
+        // Remove v2 outright returns its SlotSet and recycles the now-empty page.
+        let removed = views.remove(&v2).expect("v2 present");
+        assert_eq!(removed.iter().collect::<Vec<_>>(), vec![9]);
+        assert!(views.is_empty());
+        assert_eq!(views.len(), 0);
+        assert_eq!(views.allocated_pages(), 0);
+        assert_eq!(views.freelist_len(), 1);
+        assert!(views.remove(&v2).is_none());
+    }
+
+    #[test]
+    fn same_index_different_generation_coexistence_without_duplication() {
+        let mut views = ViewSlots::default();
+        let v1 = TextureViewId::new(5, 1);
+        let v2 = TextureViewId::new(5, 2);
+        let v3 = TextureViewId::new(5, 0);
+
+        // v1 lands in direct; v2 collides on index 5 and lands in overflow.
+        views.insert_slot(v1, 10);
+        views.insert_slot(v2, 20);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views.allocated_pages(), 1);
+        assert_eq!(views.overflow_len(), 1);
+        assert_eq!(
+            views.get(&v1).map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![10])
+        );
+        assert_eq!(
+            views.get(&v2).map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![20])
+        );
+        assert!(!views.contains_key(&v3));
+        assert!(views.get(&v3).is_none());
+
+        // Removing absent generation leaves both intact.
+        views.remove_slot(v3, 10);
+        assert!(views.remove(&v3).is_none());
+        assert_eq!(views.len(), 2);
+
+        // Remove v1: direct[5] becomes empty and its page is recycled, while v2 stays in overflow.
+        views.remove_slot(v1, 10);
+        assert_eq!(views.len(), 1);
+        assert!(!views.contains_key(&v1));
+        assert_eq!(views.allocated_pages(), 0);
+        assert_eq!(views.overflow_len(), 1);
+        assert!(views.contains_key(&v2));
+        assert_eq!(
+            views.get(&v2).map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![20])
+        );
+
+        // Adding another slot to v2 must update overflow rather than duplicating into direct.
+        views.insert_slot(v2, 21);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views.allocated_pages(), 0);
+        assert_eq!(views.overflow_len(), 1);
+        let snap = sorted_snapshot(&views);
+        assert_eq!(snap.get(&(5, 2)), Some(&vec![20, 21]));
+
+        // Reinserting v1 lands in direct without duplicating or disturbing v2.
+        views.insert_slot(v1, 11);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views.allocated_pages(), 1);
+        assert_eq!(views.overflow_len(), 1);
+        let snap = sorted_snapshot(&views);
+        assert_eq!(snap.get(&(5, 1)), Some(&vec![11]));
+        assert_eq!(snap.get(&(5, 2)), Some(&vec![20, 21]));
+
+        // Removing a slot from v2 modifies overflow only.
+        views.remove_slot(v2, 20);
+        assert_eq!(views.len(), 2);
+        assert_eq!(
+            views.get(&v2).map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![21])
+        );
+        assert_eq!(
+            views.get(&v1).map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![11])
+        );
+
+        // Reinserting v2 adds to overflow again; remove(&v2) removes from overflow only.
+        views.insert_slot(v2, 22);
+        let removed_v2 = views.remove(&v2).expect("v2 present in overflow");
+        let mut removed_slots: Vec<u32> = removed_v2.iter().collect();
+        removed_slots.sort_unstable();
+        assert_eq!(removed_slots, vec![21, 22]);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views.overflow_len(), 0);
+        assert_eq!(views.allocated_pages(), 1);
+        assert!(views.contains_key(&v1));
+
+        // Remove v1 last.
+        assert_eq!(
+            views.remove(&v1).map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![11])
+        );
+        assert!(views.is_empty());
+        assert_eq!(views.allocated_pages(), 0);
+        assert_eq!(views.overflow_len(), 0);
+    }
+
+    #[test]
+    fn sparse_page_recycling_and_out_of_range_overflow() {
+        let mut views = ViewSlots::default();
+        let p0_first = TextureViewId::new(0, 0);
+        let p0_last = TextureViewId::new((VIEW_SLOTS_PAGE_SIZE - 1) as u32, 0);
+        let p1_first = TextureViewId::new(VIEW_SLOTS_PAGE_SIZE as u32, 0);
+        let direct_last = TextureViewId::new(VIEW_SLOTS_MAX_DIRECT_INDEX - 1, 2);
+        let overflow_first = TextureViewId::new(VIEW_SLOTS_MAX_DIRECT_INDEX, 1);
+        let overflow_max = TextureViewId::new(u32::MAX, 7);
+
+        views.insert_slot(p0_first, 1);
+        views.insert_slot(p0_last, 2);
+        views.insert_slot(p1_first, 3);
+        views.insert_slot(direct_last, 4);
+        views.insert_slot(overflow_first, 5);
+        views.insert_slot(overflow_max, 6);
+
+        assert_eq!(views.len(), 6);
+        assert_eq!(views.allocated_pages(), 3);
+        assert_eq!(views.overflow_len(), 2);
+
+        // Verify all entries round-trip through iter() and get().
+        let snap = sorted_snapshot(&views);
+        assert_eq!(snap.len(), 6);
+        assert_eq!(snap.get(&(0, 0)), Some(&vec![1]));
+        assert_eq!(
+            snap.get(&((VIEW_SLOTS_PAGE_SIZE - 1) as u32, 0)),
+            Some(&vec![2])
+        );
+        assert_eq!(snap.get(&(VIEW_SLOTS_PAGE_SIZE as u32, 0)), Some(&vec![3]));
+        assert_eq!(
+            snap.get(&(VIEW_SLOTS_MAX_DIRECT_INDEX - 1, 2)),
+            Some(&vec![4])
+        );
+        assert_eq!(snap.get(&(VIEW_SLOTS_MAX_DIRECT_INDEX, 1)), Some(&vec![5]));
+        assert_eq!(snap.get(&(u32::MAX, 7)), Some(&vec![6]));
+
+        // Removing one of two entries on page 0 keeps page 0 allocated.
+        views.remove_slot(p0_first, 1);
+        assert_eq!(views.allocated_pages(), 3);
+        // Removing the remaining entry frees page 0 into freelist.
+        views.remove_slot(p0_last, 2);
+        assert_eq!(views.allocated_pages(), 2);
+        assert_eq!(views.freelist_len(), 1);
+
+        // Reusing a different sparse page pops from freelist.
+        let p5 = TextureViewId::new((VIEW_SLOTS_PAGE_SIZE * 5 + 13) as u32, 9);
+        views.insert_slot(p5, 7);
+        assert_eq!(views.allocated_pages(), 3);
+        assert_eq!(views.freelist_len(), 0);
+
+        // Freelist stays bounded to VIEW_SLOTS_FREELIST_CAP.
+        let many_pages: Vec<TextureViewId> = (0..VIEW_SLOTS_FREELIST_CAP + 4)
+            .map(|i| TextureViewId::new(((i + 10) * VIEW_SLOTS_PAGE_SIZE) as u32, 1))
+            .collect();
+        for &v in &many_pages {
+            views.insert_slot(v, 42);
+        }
+        for &v in &many_pages {
+            views.remove_slot(v, 42);
+        }
+        assert_eq!(views.freelist_len(), VIEW_SLOTS_FREELIST_CAP);
+
+        // Overflow removals clean up cleanly.
+        assert_eq!(
+            views
+                .remove(&overflow_first)
+                .map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![5])
+        );
+        views.remove_slot(overflow_max, 6);
+        assert_eq!(views.overflow_len(), 0);
+        assert!(views.remove(&overflow_max).is_none());
+    }
+
+    #[test]
+    fn apply_changes_matches_single_item_apply_change() {
+        let mut batched = ViewSlots::default();
+        let mut single = ViewSlots::default();
+
+        let v0 = TextureViewId::new(0, 0);
+        let v1_g1 = TextureViewId::new(1, 1);
+        let v1_g2 = TextureViewId::new(1, 2);
+        let v255 = TextureViewId::new(255, 4);
+        let v256 = TextureViewId::new(256, 0);
+        let v_hi = TextureViewId::new(VIEW_SLOTS_MAX_DIRECT_INDEX + 9, 5);
+        let v_max = TextureViewId::new(u32::MAX, 3);
+        let views = [v0, v1_g1, v1_g2, v255, v256, v_hi, v_max];
+
+        // Construct a long mixed batch (> PREFETCH_AHEAD) covering inserts, replaces, clears,
+        // no-ops, absent removals, same-index/different-generation collisions, and overflow.
+        let mut changes = Vec::new();
+        for i in 0..64u32 {
+            let slot = i % 17;
+            let old_view = match i % 4 {
+                0 => None,
+                _ => Some(views[(i as usize) % views.len()]),
+            };
+            let new_view = match i % 5 {
+                0 => None,
+                1 => old_view, // no-op
+                _ => Some(views[((i as usize) * 3 + 1) % views.len()]),
+            };
+            changes.push((slot, old_view, new_view));
+        }
+        // Explicitly clear all direct entries then re-touch colliding overflow view.
+        changes.push((1, None, Some(v1_g1)));
+        changes.push((2, None, Some(v1_g2)));
+        changes.push((1, Some(v1_g1), None));
+        changes.push((3, None, Some(v1_g2)));
+        changes.push((4, Some(v1_g2), Some(v1_g1)));
+        changes.push((5, Some(v_hi), Some(v_max)));
+        changes.push((6, Some(v_max), None));
+
+        batched.apply_changes(&changes);
+        for &(slot, old_view, new_view) in &changes {
+            apply_texture_view_slot_change(&mut single, slot, old_view, new_view);
+        }
+
+        assert_eq!(sorted_snapshot(&batched), sorted_snapshot(&single));
+        assert_eq!(batched.len(), single.len());
     }
 }
 
