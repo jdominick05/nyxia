@@ -530,6 +530,11 @@ fn xbox_inline_srv_x_uploads_dirty_refreshes_and_cleans_up_on_drop() {
     assert_eq!(trace.inline_meta.unwrap().uploaded, 0);
     assert!(host.ops.lock().unwrap().b2t_copies.is_empty());
 
+    // Advance to the next submission window so the subsequent reference scans immediately rather
+    // than deferring to submission-time rechecks.
+    dev.state.upload_tracker.flush_all_mapped().unwrap();
+    assert!(host.ops.lock().unwrap().b2t_copies.is_empty());
+
     // 3. Mutating only mip 1 re-uploads only mip 1 with updated bytes.
     guest_nonzero[8..12].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
     let mut trace = XboxCreateSrvXTrace {
