@@ -19,6 +19,10 @@ const LONGEST_WAIT: u32 = 1024;
 const SETTLED: u32 = 256;
 /// Consecutive over-budget syncs required before giving up when watched coverage is high or partial.
 const BURST_TOLERANCE: u32 = 4;
+/// Extra margin divisor for partial-coverage heaps (`25% <= watched < 80%`): adds `full / 4`
+/// (+25%, i.e. 1.25x `full`) to the comparison limit so scan-time jitter on the unwatched portion
+/// does not cause repeated give-up/restart thrashing.
+const PARTIAL_MARGIN_DIVISOR: u32 = 4;
 
 #[derive(Default)]
 pub(super) struct Budget {
@@ -61,8 +65,11 @@ impl Budget {
     /// pages are actively watched so a short scene-load spike does not disable tracking for long
     /// stretches while sustained high fault rates still back off cleanly.
     ///
-    /// Partial coverage (`25% <= watched < 80%`) caps its backoff wait at
+    /// Partial coverage (`25% <= watched < 80%`) applies a +25% deadband
+    /// (`limit = full + full / 4`) to absorb scan-time jitter on the unwatched tail pages that
+    /// remain scanned every sync alongside `take()` overhead, and caps its backoff wait at
     /// [`PARTIAL_LONGEST_WAIT`] so tracking re-engages promptly once steady-state resumes.
+    /// High coverage (`>= 80%`) and low coverage (`< 25%`) compare directly against `full`.
     pub(super) fn tracked_with_coverage(
         &mut self,
         took: Duration,
@@ -75,8 +82,20 @@ impl Budget {
         let average = self
             .average
             .map_or(cost, |average| (average * 3 + cost) / 4);
-        // Nothing to compare with yet.
-        if self.full().is_none_or(|full| average <= full) {
+        let high_coverage = total_pages > 0
+            && (watched_pages as u128).saturating_mul(5) >= (total_pages as u128).saturating_mul(4);
+        let partial_coverage = total_pages > 0
+            && !high_coverage
+            && (watched_pages as u128).saturating_mul(4) >= total_pages as u128;
+        let limit = self.full().map(|full| {
+            if partial_coverage {
+                full.saturating_add(full / PARTIAL_MARGIN_DIVISOR)
+            } else {
+                full
+            }
+        });
+        // Nothing to compare with yet, or within budget (including partial-coverage deadband).
+        if limit.is_none_or(|limit| average <= limit) {
             self.average = Some(average);
             self.over_budget = 0;
             self.kept = self.kept.saturating_add(1);
@@ -85,13 +104,8 @@ impl Budget {
             }
             return None;
         }
-        let high_coverage = total_pages > 0
-            && (watched_pages as u128).saturating_mul(5) >= (total_pages as u128).saturating_mul(4);
-        let partial_coverage = total_pages > 0
-            && !high_coverage
-            && (watched_pages as u128).saturating_mul(4) >= total_pages as u128;
         if high_coverage || partial_coverage {
-            if self.full().is_some_and(|full| cost <= full) {
+            if limit.is_some_and(|limit| cost <= limit) {
                 // This sync itself is already back under budget; let the EWMA decay without
                 // counting the recovering sync against burst tolerance.
                 self.average = Some(average);
@@ -250,6 +264,113 @@ mod tests {
         assert_eq!(
             budget.tracked_with_coverage(2 * MS, 4_000, 24, 100),
             Some(LONGEST_WAIT)
+        );
+    }
+
+    #[test]
+    fn partial_coverage_deadband_absorbs_jitter_and_preserves_high_and_low_limits() {
+        let new_budget = || {
+            let mut budget = Budget::default();
+            for _ in 0..SAMPLES {
+                budget.full_read(MS);
+            }
+            budget
+        };
+
+        // Partial coverage (25%, 29%, 79%): sustained 110% and exact 125% stay tracked, and
+        // alternating jitter across the deadband stays tracked without flapping.
+        for watched in [25, 29, 79] {
+            let mut budget = new_budget();
+            for _ in 0..64 {
+                assert_eq!(
+                    budget.tracked_with_coverage(Duration::from_micros(1_100), 0, watched, 100),
+                    None,
+                    "110% sustained watched={watched}"
+                );
+            }
+            for _ in 0..64 {
+                assert_eq!(
+                    budget.tracked_with_coverage(Duration::from_micros(1_250), 0, watched, 100),
+                    None,
+                    "125% boundary watched={watched}"
+                );
+            }
+            for i in 0..64 {
+                let took = if i % 2 == 0 {
+                    Duration::from_micros(1_100)
+                } else {
+                    Duration::from_micros(1_300)
+                };
+                assert_eq!(
+                    budget.tracked_with_coverage(took, 0, watched, 100),
+                    None,
+                    "jitter i={i} watched={watched}"
+                );
+            }
+            // Sustained cost just above 125% (1.26 ms) eventually drives the EWMA above the
+            // deadband and backs off cleanly.
+            let mut backoff = None;
+            for _ in 0..16 {
+                backoff =
+                    budget.tracked_with_coverage(Duration::from_micros(1_260), 0, watched, 100);
+                if backoff.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(backoff, Some(FIRST_WAIT), "backoff watched={watched}");
+            // On a fresh EWMA, sustained cost above 125% backs off after exactly BURST_TOLERANCE.
+            let mut fresh = new_budget();
+            for _ in 0..(BURST_TOLERANCE - 1) {
+                assert_eq!(
+                    fresh.tracked_with_coverage(Duration::from_micros(1_260), 0, watched, 100),
+                    None,
+                    "fresh over deadband watched={watched}"
+                );
+            }
+            assert_eq!(
+                fresh.tracked_with_coverage(Duration::from_micros(1_260), 0, watched, 100),
+                Some(FIRST_WAIT),
+                "fresh backoff watched={watched}"
+            );
+        }
+
+        // Settling at 110% on 29% watched resets the backoff wait to FIRST_WAIT.
+        let mut budget = new_budget();
+        for _ in 0..BURST_TOLERANCE {
+            budget.tracked_with_coverage(2 * MS, 4_000, 29, 100);
+        }
+        for _ in 0..SETTLED {
+            assert_eq!(
+                budget.tracked_with_coverage(Duration::from_micros(1_100), 0, 29, 100),
+                None
+            );
+        }
+        for _ in 0..(BURST_TOLERANCE - 1) {
+            assert_eq!(budget.tracked_with_coverage(2 * MS, 4_000, 29, 100), None);
+        }
+        assert_eq!(
+            budget.tracked_with_coverage(2 * MS, 4_000, 29, 100),
+            Some(FIRST_WAIT)
+        );
+
+        // High coverage (80%+) keeps the exact `full` limit (110% backs off after BURST_TOLERANCE).
+        let mut budget = new_budget();
+        for _ in 0..(BURST_TOLERANCE - 1) {
+            assert_eq!(
+                budget.tracked_with_coverage(Duration::from_micros(1_100), 0, 80, 100),
+                None
+            );
+        }
+        assert_eq!(
+            budget.tracked_with_coverage(Duration::from_micros(1_100), 0, 80, 100),
+            Some(FIRST_WAIT)
+        );
+
+        // Low coverage (24%) keeps exact `full` limit and immediate backoff (no deadband, no burst).
+        let mut budget = new_budget();
+        assert_eq!(
+            budget.tracked_with_coverage(Duration::from_micros(1_100), 0, 24, 100),
+            Some(FIRST_WAIT)
         );
     }
 }
