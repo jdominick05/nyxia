@@ -2273,3 +2273,131 @@ fn guest_logical_extent_query_importer_fallback_survives_worker_thread_without_s
         })
     );
 }
+
+#[test]
+fn fused_buffer_view_and_root_descriptor_fast_paths_match_and_avoid_redundant_alias_calls() {
+    use crate::exports::{BackingAlias, BackingAliasResolver, XboxPageMappingOp};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let resolver_calls = Arc::new(AtomicUsize::new(0));
+    let backing_base = 0x5000_0000u64;
+    let alias_dest = 0x6000_0000u64;
+    let non_aliased = 0x7000_0000u64;
+    let calls_ref = Arc::clone(&resolver_calls);
+    let resolver: BackingAliasResolver = Arc::new(move |va, _size| {
+        calls_ref.fetch_add(1, Ordering::Relaxed);
+        if (alias_dest..alias_dest + 0x1_0000).contains(&va) {
+            BackingAlias::ContiguousBacking {
+                backing_va: backing_base + (va - alias_dest),
+            }
+        } else {
+            BackingAlias::NotAliased
+        }
+    });
+    let reg = BufferAddressRegistry::with_backing_alias_resolver(Some(resolver));
+
+    let usage = BufferUsage {
+        unordered_access: true,
+        constant: true,
+        ..BufferUsage::NONE
+    };
+    let backing_buf = host
+        .create_buffer(&BufferDesc::new(0x1_0000, usage).in_memory(MemoryClass::Upload))
+        .expect("backing buffer");
+    let backing_bda = host.buffer_address(backing_buf).expect("backing bda");
+    let plain_buf = host
+        .create_buffer(&BufferDesc::new(0x4000, usage).in_memory(MemoryClass::Upload))
+        .expect("plain buffer");
+    let plain_bda = host.buffer_address(plain_buf).expect("plain bda");
+
+    reg.insert_uma_slab(backing_base, 0x1_0000, backing_buf);
+    reg.insert(non_aliased, 0x4000, plain_buf);
+
+    // Sparse alias emptiness flag transitions empty -> non-empty -> empty.
+    assert_eq!(reg.active_sparse_alias_count(), 0);
+    assert_eq!(reg.resolve_sparse_alias_remaining(alias_dest), None);
+    assert_eq!(reg.try_translate_lookup_va(alias_dest), Some(None));
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: alias_dest,
+        backing_va: backing_base,
+        byte_len: 0x1_0000,
+    }]);
+    assert_eq!(reg.active_sparse_alias_count(), 1);
+    assert_eq!(
+        reg.resolve_sparse_alias_remaining(alias_dest),
+        Some(0x1_0000)
+    );
+    assert_eq!(
+        reg.try_translate_lookup_va(alias_dest + 0x100),
+        Some(Some(backing_base + 0x100))
+    );
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Unmap {
+        dest_va: alias_dest,
+        byte_len: 0x1_0000,
+    }]);
+    assert_eq!(reg.active_sparse_alias_count(), 0);
+    assert_eq!(reg.resolve_sparse_alias_remaining(alias_dest), None);
+
+    // Placed extent emptiness flag + non-aliased single-resolver call guarantee.
+    let tok = reg.insert_placed_extent(0x8000_0000, 0x1000).expect("tok");
+    assert_eq!(reg.live_placed_extent_count(), 1);
+
+    resolver_calls.store(0, Ordering::Relaxed);
+    let (placed_src, whole_placed, covering) =
+        reg.resolve_root_descriptor_fast(&*host, non_aliased + 0x100, 256);
+    assert_eq!(placed_src, None);
+    assert_eq!(whole_placed, None);
+    assert_eq!(
+        covering,
+        Some((plain_buf, plain_bda + 0x100, 0x4000 - 0x100, false, false))
+    );
+    assert_eq!(
+        resolver_calls.load(Ordering::Relaxed),
+        1,
+        "non-aliased root lookup must invoke backing_alias_resolver only once"
+    );
+
+    resolver_calls.store(0, Ordering::Relaxed);
+    let fast_plain = reg
+        .resolve_xbox_buffer_view_fast(&*host, non_aliased + 0x100, 0x200)
+        .expect("fast plain hit");
+    assert_eq!(fast_plain.slab_id, plain_buf);
+    assert_eq!(fast_plain.slab_offset, 0x100);
+    assert_eq!(fast_plain.host_addr, plain_bda + 0x100);
+    assert_eq!(fast_plain.rem, 0x4000 - 0x100);
+    assert_eq!(fast_plain.placed_rem, None);
+    assert_eq!(
+        resolver_calls.load(Ordering::Relaxed),
+        1,
+        "non-aliased buffer view lookup must invoke backing_alias_resolver only once"
+    );
+
+    // Aliased buffer view hit resolves through backing pool cleanly.
+    let fast_alias = reg
+        .resolve_xbox_buffer_view_fast(&*host, alias_dest + 0x200, 0x400)
+        .expect("fast alias hit");
+    assert_eq!(fast_alias.slab_id, backing_buf);
+    assert_eq!(fast_alias.slab_offset, 0x200);
+    assert_eq!(fast_alias.host_addr, backing_bda + 0x200);
+    assert_eq!(fast_alias.rem, 0x1_0000 - 0x200);
+    assert_eq!(fast_alias.placed_rem, None);
+
+    // Short-span miss returns None so SRV/UAV falls back cleanly to auto-import.
+    assert!(
+        reg.resolve_xbox_buffer_view_fast(&*host, non_aliased + 0x3F00, 0x200)
+            .is_none()
+    );
+
+    // Placed-extent clamping matches and empties cleanly on removal.
+    let tok_plain = reg.insert_placed_extent(non_aliased, 0x400).expect("tok2");
+    let fast_clamped = reg
+        .resolve_xbox_buffer_view_fast(&*host, non_aliased + 0x100, 0x800)
+        .expect("fast clamped hit");
+    assert_eq!(fast_clamped.placed_rem, Some(0x300));
+    assert_eq!(fast_clamped.slab_id, plain_buf);
+
+    reg.remove_placed_extent(tok_plain);
+    reg.remove_placed_extent(tok);
+    assert_eq!(reg.live_placed_extent_count(), 0);
+}

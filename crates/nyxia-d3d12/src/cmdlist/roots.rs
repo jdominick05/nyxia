@@ -65,8 +65,11 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
         crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, 0);
         return;
     }
-    let mut ids = Vec::with_capacity(num_heaps as usize);
-    let mut owned_heaps = Vec::with_capacity(num_heaps as usize);
+    let mut id0: Option<DescriptorHeapId> = None;
+    let mut id1: Option<DescriptorHeapId> = None;
+    let mut id_len = 0u32;
+    let mut owned_heap0: Option<Arc<crate::host_handle::OwnedDescriptorHeap>> = None;
+    let mut owned_heap1: Option<Arc<crate::host_handle::OwnedDescriptorHeap>> = None;
     let mut cbv_srv_uav_entry: Option<Arc<crate::heap::HeapEntry>> = None;
     let mut saw_cbv_srv_uav = false;
     let mut saw_sampler = false;
@@ -75,57 +78,83 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
         // so `num_heaps` live `*mut c_void` words are readable by the caller contract.
         let ptr = unsafe { *heaps.add(index) };
         let Some(entry) = obj.state.descriptors.resolve_heap_object(ptr) else {
-            crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, ids.len() as u32);
+            crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, id_len);
             return;
         };
         if entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE == 0 {
-            crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, ids.len() as u32);
+            crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, id_len);
             return;
         }
         let Some(host_heap) = entry.host_heap.as_ref() else {
-            crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, ids.len() as u32);
+            crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, id_len);
             return;
         };
         match entry.desc.ty {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => {
                 if saw_cbv_srv_uav {
-                    crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, ids.len() as u32);
+                    crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, id_len);
                     return;
                 }
                 saw_cbv_srv_uav = true;
-                ids.push(host_heap.id());
-                owned_heaps.push(Arc::clone(host_heap));
+                if id_len == 0 {
+                    id0 = Some(host_heap.id());
+                    owned_heap0 = Some(Arc::clone(host_heap));
+                } else {
+                    id1 = Some(host_heap.id());
+                    owned_heap1 = Some(Arc::clone(host_heap));
+                }
+                id_len += 1;
                 cbv_srv_uav_entry = Some(Arc::clone(&entry));
             }
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => {
                 if saw_sampler {
-                    crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, ids.len() as u32);
+                    crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, id_len);
                     return;
                 }
                 saw_sampler = true;
-                ids.push(host_heap.id());
-                owned_heaps.push(Arc::clone(host_heap));
+                if id_len == 0 {
+                    id0 = Some(host_heap.id());
+                    owned_heap0 = Some(Arc::clone(host_heap));
+                } else {
+                    id1 = Some(host_heap.id());
+                    owned_heap1 = Some(Arc::clone(host_heap));
+                }
+                id_len += 1;
             }
             _ => {
-                crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, ids.len() as u32);
+                crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, id_len);
                 return;
             }
         }
     }
-    let resolved_count = ids.len() as u32;
+    let resolved_count = id_len;
+    let id_storage = match (id0, id1) {
+        (Some(a), Some(b)) => [a, b],
+        (Some(a), None) => [a, a],
+        _ => {
+            crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, 0);
+            return;
+        }
+    };
+    let ids = &id_storage[..resolved_count as usize];
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.descriptor_heaps = owned_heaps.clone();
+    rec.descriptor_heaps.clear();
+    if let Some(h) = owned_heap0 {
+        rec.retain_descriptor_heap(&h);
+        rec.descriptor_heaps.push(h);
+    }
+    if let Some(h) = owned_heap1 {
+        rec.retain_descriptor_heap(&h);
+        rec.descriptor_heaps.push(h);
+    }
     if let Some(entry) = cbv_srv_uav_entry.as_ref() {
         rec.retain_cbv_srv_uav_heap(entry);
     }
     rec.bound_cbv_srv_uav_heap = cbv_srv_uav_entry;
-    for heap in &owned_heaps {
-        rec.retain_descriptor_heap(heap);
-    }
     rec.ensure_recording_epoch();
     if let Some(seg) = rec.active_segment()
         && !seg.ended
@@ -133,8 +162,8 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
         && let Some(cmd) = seg.id
     {
         rec.ensure_recording_epoch();
-        if obj.state.host.set_descriptor_heaps(cmd, &ids).is_ok() {
-            rec.push_replay_op(ReplayOpRef::SetDescriptorHeaps(&ids));
+        if obj.state.host.set_descriptor_heaps(cmd, ids).is_ok() {
+            rec.push_replay_op(ReplayOpRef::SetDescriptorHeaps(ids));
         }
     }
     crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, resolved_count);
@@ -934,13 +963,12 @@ fn record_root_descriptor(
     // A shader holds this one address and walks on from it with a limit of its own, so a placed
     // buffer has to lie behind it to its end in one host buffer. The newest entry with a few bytes
     // left may be a window that stops inside the buffer.
-    let (placed_rem_src, whole_placed) = obj.state.buffer_addrs.placed_remaining(gpu_va);
-    let placed_rem = placed_rem_src.map(|(r, _)| r);
-    let min_span = whole_placed.map_or(ROOT_DESC_MIN_SPAN, |r| r.max(1));
-    let translated_covering = obj
+    let (placed_rem_src, whole_placed, translated_covering) = obj
         .state
         .buffer_addrs
-        .resolve_host_address_covering_with_rebar_provenance(&*obj.state.host, gpu_va, min_span);
+        .resolve_root_descriptor_fast(&*obj.state.host, gpu_va, ROOT_DESC_MIN_SPAN);
+    let placed_rem = placed_rem_src.map(|(r, _)| r);
+    let min_span = whole_placed.map_or(ROOT_DESC_MIN_SPAN, |r| r.max(1));
     // In default `Off` mode, perform ZERO extra extent lookups or clamps on the bind path.
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
     let fast_verified_extent = if diag_mode.uses_verified_extent()

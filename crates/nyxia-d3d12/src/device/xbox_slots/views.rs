@@ -173,6 +173,53 @@ pub(in crate::device) unsafe extern "win64" fn dev_xbox_create_shader_resource_v
 }
 }
 
+/// Resolve `(address, rem, placed_rem, meta_slab)` for an Xbox buffer SRV/UAV.
+///
+/// Fast path (steady-state already-registered VA without ReBAR resolver): one `entries` read lock
+/// and zero redundant `placed_extents` / `backing_alias_resolver` calls. Falls back cleanly to
+/// `resolve_or_auto_import_xbox_host_address` on miss.
+fn resolve_xbox_buffer_view(
+    dev: &super::super::DeviceState,
+    guest_addr: u64,
+    requested_size: u64,
+    method: &'static str,
+) -> Option<(
+    u64,
+    u64,
+    Option<u64>,
+    Option<(gantry_host_api::BufferId, u64)>,
+)> {
+    if !dev.uma_importer.has_rebar_resolver()
+        && let Some(fast) =
+            dev.buffer_addrs
+                .resolve_xbox_buffer_view_fast(&*dev.host, guest_addr, requested_size)
+    {
+        return Some((
+            fast.host_addr,
+            fast.rem,
+            fast.placed_rem,
+            Some((fast.slab_id, fast.slab_offset)),
+        ));
+    }
+    let placed_rem = dev.buffer_addrs.resolve_placed_remaining(guest_addr);
+    let lookup_span = placed_rem
+        .map_or(requested_size, |r| requested_size.min(r))
+        .max(1);
+    let (address, rem) =
+        match resolve_or_auto_import_xbox_host_address(dev, guest_addr, lookup_span) {
+            Ok(res) => res,
+            Err(reason) => {
+                trace_va_translate_miss_with_span(method, reason, lookup_span);
+                return None;
+            }
+        };
+    let placed_rem = dev
+        .buffer_addrs
+        .resolve_placed_remaining(guest_addr)
+        .or(placed_rem);
+    Some((address, rem, placed_rem, None))
+}
+
 pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
     this: *mut c_void,
     p_resource_desc: *const D3D12_RESOURCE_DESC,
@@ -306,28 +353,15 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             trace.status = "unmapped-va";
             return S_OK;
         };
-        let placed_rem = dev.state.buffer_addrs.resolve_placed_remaining(guest_addr);
-        let lookup_span = placed_rem
-            .map_or(requested_size, |r| requested_size.min(r))
-            .max(1);
-        let (address, rem) =
-            match resolve_or_auto_import_xbox_host_address(&dev.state, guest_addr, lookup_span) {
-                Ok(res) => res,
-                Err(reason) => {
-                    trace_va_translate_miss_with_span(
-                        "CreateShaderResourceViewX",
-                        reason,
-                        lookup_span,
-                    );
-                    trace.status = "unmapped-va";
-                    return S_OK;
-                }
-            };
-        let placed_rem = dev
-            .state
-            .buffer_addrs
-            .resolve_placed_remaining(guest_addr)
-            .or(placed_rem);
+        let Some((address, rem, placed_rem, fast_slab)) = resolve_xbox_buffer_view(
+            &dev.state,
+            guest_addr,
+            requested_size,
+            "CreateShaderResourceViewX",
+        ) else {
+            trace.status = "unmapped-va";
+            return S_OK;
+        };
         let bounded_rem = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
         let raw_size = requested_size.min(bounded_rem);
         let unit = if stride > 0 {
@@ -357,12 +391,15 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             stride,
             format: typed_fmt,
         };
-        let buf_meta = dev
-            .state
-            .buffer_addrs
-            .resolve_covering(guest_addr, size.max(1))
-            .or_else(|| dev.state.buffer_addrs.resolve(guest_addr))
-            .map(|(slab_id, slab_offset, _)| BufferViewMeta {
+        let buf_meta = fast_slab
+            .or_else(|| {
+                dev.state
+                    .buffer_addrs
+                    .resolve_covering(guest_addr, size.max(1))
+                    .or_else(|| dev.state.buffer_addrs.resolve(guest_addr))
+                    .map(|(slab_id, slab_offset, _)| (slab_id, slab_offset))
+            })
+            .map(|(slab_id, slab_offset)| BufferViewMeta {
                 slab_id: Some(slab_id),
                 slab_offset,
                 size,
@@ -1061,28 +1098,15 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             trace.status = "unmapped-va";
             return;
         };
-        let placed_rem = dev.state.buffer_addrs.resolve_placed_remaining(guest_addr);
-        let lookup_span = placed_rem
-            .map_or(requested_size, |r| requested_size.min(r))
-            .max(1);
-        let (address, rem) =
-            match resolve_or_auto_import_xbox_host_address(&dev.state, guest_addr, lookup_span) {
-                Ok(res) => res,
-                Err(reason) => {
-                    trace_va_translate_miss_with_span(
-                        "CreateUnorderedAccessViewX",
-                        reason,
-                        lookup_span,
-                    );
-                    trace.status = "unmapped-va";
-                    return;
-                }
-            };
-        let placed_rem = dev
-            .state
-            .buffer_addrs
-            .resolve_placed_remaining(guest_addr)
-            .or(placed_rem);
+        let Some((address, rem, placed_rem, fast_slab)) = resolve_xbox_buffer_view(
+            &dev.state,
+            guest_addr,
+            requested_size,
+            "CreateUnorderedAccessViewX",
+        ) else {
+            trace.status = "unmapped-va";
+            return;
+        };
         let bounded_rem = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
         let raw_size = requested_size.min(bounded_rem);
         let unit = if stride > 0 {
@@ -1112,12 +1136,15 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             stride,
             format: typed_fmt,
         };
-        let buf_meta = dev
-            .state
-            .buffer_addrs
-            .resolve_covering(guest_addr, size.max(1))
-            .or_else(|| dev.state.buffer_addrs.resolve(guest_addr))
-            .map(|(slab_id, slab_offset, _)| BufferViewMeta {
+        let buf_meta = fast_slab
+            .or_else(|| {
+                dev.state
+                    .buffer_addrs
+                    .resolve_covering(guest_addr, size.max(1))
+                    .or_else(|| dev.state.buffer_addrs.resolve(guest_addr))
+                    .map(|(slab_id, slab_offset, _)| (slab_id, slab_offset))
+            })
+            .map(|(slab_id, slab_offset)| BufferViewMeta {
                 slab_id: Some(slab_id),
                 slab_offset,
                 size,

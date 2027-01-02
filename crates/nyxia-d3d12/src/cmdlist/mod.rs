@@ -94,9 +94,7 @@ use std::ffi::c_void;
 use std::mem::align_of;
 #[cfg(test)]
 use std::mem::size_of;
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 #[cfg(test)]
@@ -465,6 +463,9 @@ pub struct CommandListState {
     /// True for Xbox-origin command lists (fail-closed guest-VA translation).
     is_xbox: bool,
     recording: Mutex<Recording>,
+    /// Lock-free mirror of `Recording::recording_epoch.is_some()` shared with `Recording` so
+    /// `EpochForLookup::take` avoids locking `recording` on the steady-state hot path.
+    has_recording_epoch: Arc<AtomicBool>,
     /// Exact COM object address of this instance (zero before registration).
     com_this: AtomicUsize,
     /// Memory ledger count.
@@ -902,6 +903,7 @@ impl CommandListState {
     pub(crate) fn take_recording_epoch_guard(&self) -> Option<ReplayEpochPinGuard> {
         let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         let epoch = guard.recording_epoch.take()?;
+        guard.has_recording_epoch.store(false, Ordering::Release);
         let timeline = guard.device_timeline.clone()?;
         Some(ReplayEpochPinGuard::from_pinned(Some(timeline), epoch))
     }

@@ -159,3 +159,57 @@ fn a_memory_copy_looks_both_ends_up_under_the_lists_epoch() {
     assert!(!copy(to, from, 0).2, "no bytes");
     assert!(!timeline.is_epoch_active_pinned(u64::MAX));
 }
+
+#[test]
+fn has_recording_epoch_tracks_take_reset_and_release_transitions() {
+    use crate::cmdlist::epoch_pin::EpochForLookup;
+    use std::sync::atomic::Ordering;
+
+    let guest = Guest::new();
+    fresh(&guest);
+    assert!(
+        !guest.cl.state.has_recording_epoch.load(Ordering::Acquire),
+        "fresh list has no epoch"
+    );
+
+    // First take acquires epoch and sets the lock-free mirror.
+    let ep1 = EpochForLookup::take(&guest.cl);
+    assert!(guest.cl.state.has_recording_epoch.load(Ordering::Acquire));
+    ep1.keep();
+
+    // Repeated take hits the lock-free fast path without taking or losing the epoch.
+    let ep2 = EpochForLookup::take(&guest.cl);
+    assert!(guest.cl.state.has_recording_epoch.load(Ordering::Acquire));
+    assert!(holds_an_epoch(&guest));
+    drop(ep2);
+    assert!(guest.cl.state.has_recording_epoch.load(Ordering::Acquire));
+    assert!(holds_an_epoch(&guest));
+
+    // Direct `Recording::release_recording_epoch()` clears the mirror immediately.
+    fresh(&guest);
+    assert!(!guest.cl.state.has_recording_epoch.load(Ordering::Acquire));
+    assert!(!holds_an_epoch(&guest));
+
+    // Next `take` must re-pin because the mirror is false.
+    let ep3 = EpochForLookup::take(&guest.cl);
+    assert!(guest.cl.state.has_recording_epoch.load(Ordering::Acquire));
+    assert!(holds_an_epoch(&guest));
+    ep3.keep();
+
+    // `take_recording_epoch_guard()` moves the epoch out and clears the mirror.
+    let guard = guest
+        .cl
+        .state
+        .take_recording_epoch_guard()
+        .expect("epoch guard");
+    assert!(!guest.cl.state.has_recording_epoch.load(Ordering::Acquire));
+    assert!(!holds_an_epoch(&guest));
+    drop(guard);
+
+    // Unkept `take` gives back the epoch and clears the mirror on drop.
+    let ep4 = EpochForLookup::take(&guest.cl);
+    assert!(guest.cl.state.has_recording_epoch.load(Ordering::Acquire));
+    drop(ep4);
+    assert!(!guest.cl.state.has_recording_epoch.load(Ordering::Acquire));
+    assert!(!holds_an_epoch(&guest));
+}

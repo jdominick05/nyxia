@@ -863,6 +863,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         in_pass: false,
         device_timeline: None,
         recording_epoch: None,
+        has_recording_epoch: Arc::new(AtomicBool::new(false)),
         bound_rtvs: Vec::new(),
         bound_rtv0_dims: None,
         bound_common_area: None,

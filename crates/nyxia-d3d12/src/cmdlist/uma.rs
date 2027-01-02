@@ -377,13 +377,27 @@ pub(crate) trait ShadowEvictTarget: Send + Sync {
     fn evict_slab(&self, slab_id: BufferId);
 }
 
+/// Resolved host-address and metadata tuple returned by
+/// [`BufferAddressRegistry::resolve_xbox_buffer_view_fast`].
+pub(crate) struct ResolvedXboxBufferView {
+    pub(crate) slab_id: BufferId,
+    pub(crate) slab_offset: u64,
+    pub(crate) host_addr: u64,
+    pub(crate) rem: u64,
+    pub(crate) placed_rem: Option<u64>,
+}
+
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
 /// `IASetIndexBuffer`, `Set*Root*View`, and GPU-readable VA->BDA table snapshots.
 #[derive(Default)]
 pub struct BufferAddressRegistry {
     entries: RwLock<BufferAddressRegistryInner>,
     placed_extents: RwLock<PlacedBufferExtentInner>,
+    /// Lock-free emptiness hint for `placed_extents` (true whenever `by_token` is non-empty).
+    has_placed_extents: AtomicBool,
     sparse_aliases: RwLock<BTreeMap<u64, SparseAliasRun>>,
+    /// Lock-free emptiness hint for `sparse_aliases` (true whenever the map is non-empty).
+    has_sparse_aliases: AtomicBool,
     backing_alias_resolver: Option<BackingAliasResolver>,
     telemetry: RegistryTelemetryCounters,
     shadow_evict_hooks: RwLock<Vec<Weak<dyn ShadowEvictTarget>>>,
@@ -398,7 +412,9 @@ impl BufferAddressRegistry {
         Self {
             entries: RwLock::new(BufferAddressRegistryInner::default()),
             placed_extents: RwLock::new(PlacedBufferExtentInner::default()),
+            has_placed_extents: AtomicBool::new(false),
             sparse_aliases: RwLock::new(BTreeMap::new()),
+            has_sparse_aliases: AtomicBool::new(false),
             backing_alias_resolver,
             telemetry: RegistryTelemetryCounters::default(),
             shadow_evict_hooks: RwLock::new(Vec::new()),
@@ -689,6 +705,8 @@ impl BufferAddressRegistry {
             }
         }
         if map_ops > 0 || unmap_ops > 0 {
+            self.has_sparse_aliases
+                .store(!aliases.is_empty(), Ordering::Release);
             self.telemetry
                 .page_mapping_batches
                 .fetch_add(1, Ordering::Relaxed);
@@ -716,7 +734,9 @@ impl BufferAddressRegistry {
     /// Increments `mutation_gen` while still holding the `sparse_aliases` write lock whenever at
     /// least one alias run is removed or split. Returns the number of modified alias runs.
     pub(crate) fn clear_sparse_aliases_for_ranges(&self, ranges: &[(u64, u64)]) -> usize {
-        if !ranges.iter().any(|&(start, end)| start < end) {
+        if !self.has_sparse_aliases.load(Ordering::Acquire)
+            || !ranges.iter().any(|&(start, end)| start < end)
+        {
             return 0;
         }
         let mut aliases = self
@@ -724,6 +744,7 @@ impl BufferAddressRegistry {
             .write()
             .unwrap_or_else(|p| p.into_inner());
         if aliases.is_empty() {
+            self.has_sparse_aliases.store(false, Ordering::Release);
             return 0;
         }
         let mut modified = 0usize;
@@ -736,6 +757,8 @@ impl BufferAddressRegistry {
                 modified.saturating_add(erase_sparse_alias_backing_range(&mut aliases, start, end));
         }
         if modified > 0 {
+            self.has_sparse_aliases
+                .store(!aliases.is_empty(), Ordering::Release);
             // Bump `mutation_gen` while still holding `sparse_aliases` write lock so
             // `snapshot_raw_state` (which acquires all three read locks in canonical order)
             // always observes an exact linearizable generation.
@@ -781,6 +804,9 @@ impl BufferAddressRegistry {
     /// Number of active coalesced `UpdatePageMappingsX` sparse destination alias runs.
     #[must_use]
     pub fn active_sparse_alias_count(&self) -> usize {
+        if !self.has_sparse_aliases.load(Ordering::Acquire) {
+            return 0;
+        }
         self.sparse_aliases
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -1256,6 +1282,7 @@ impl BufferAddressRegistry {
                 .push((token, logical_size));
         }
         inner.by_token.insert(token, (base, is_large));
+        self.has_placed_extents.store(true, Ordering::Release);
         self.telemetry
             .placed_insert_count
             .fetch_add(1, Ordering::Relaxed);
@@ -1283,6 +1310,9 @@ impl BufferAddressRegistry {
                 inner.small_max_size = 0;
             }
         }
+        if inner.by_token.is_empty() {
+            self.has_placed_extents.store(false, Ordering::Release);
+        }
         self.telemetry
             .placed_remove_count
             .fetch_add(1, Ordering::Relaxed);
@@ -1307,10 +1337,144 @@ impl BufferAddressRegistry {
             .map(|(rem, _)| rem)
     }
 
+    /// Fused steady-state lookup for Xbox buffer SRV/UAV creation: resolves placed remaining
+    /// span, effective alias-translated VA, host device address, and backing `(slab_id, slab_offset)`
+    /// in a single `entries` read lock (skipping `placed_extents` entirely when empty and avoiding
+    /// duplicate `backing_alias_resolver` calls for non-aliased VAs).
+    ///
+    /// Returns `None` on a miss so callers fall back cleanly to
+    /// `resolve_or_auto_import_host_address`.
+    pub(crate) fn resolve_xbox_buffer_view_fast(
+        &self,
+        host: &dyn HostGpu,
+        guest_va: u64,
+        requested_size: u64,
+    ) -> Option<ResolvedXboxBufferView> {
+        if guest_va == 0 {
+            return None;
+        }
+        let mut placed_rem: Option<u64> = None;
+        let mut eff1_cached: Option<u64> = None;
+        if self.has_placed_extents.load(Ordering::Acquire) {
+            let direct = self
+                .placed_extents
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .newest_and_longest(guest_va);
+            if let Some((newest, _)) = direct {
+                placed_rem = Some(newest);
+            } else {
+                let eff1 = self.translate_lookup_va(guest_va, 1);
+                eff1_cached = Some(eff1);
+                if eff1 != guest_va {
+                    placed_rem = self
+                        .placed_extents
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .newest_and_longest(eff1)
+                        .map(|(newest, _)| newest);
+                }
+            }
+        }
+        let lookup_span = placed_rem
+            .map_or(requested_size, |r| requested_size.min(r))
+            .max(1);
+        // A non-aliased size-1 lookup proves no larger span can be `ContiguousBacking`.
+        let effective = match eff1_cached {
+            Some(eff1) if eff1 == guest_va => guest_va,
+            _ => self.translate_lookup_va(guest_va, lookup_span),
+        };
+        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let mut best: Option<(u64, BufferId, u64, u64, u64)> = None;
+        inner.for_each_covering(effective, |seq, base, size, id, prov| {
+            if best.is_some_and(|(best_seq, ..)| seq <= best_seq) {
+                return;
+            }
+            let offset = effective - base;
+            let rem = size - offset;
+            if rem >= lookup_span {
+                let host_base = if prov.is_rebar_coherent && prov.rebar_gpu_bda != 0 {
+                    Some(prov.rebar_gpu_bda)
+                } else {
+                    host.buffer_address(id).ok().filter(|&b| b != 0)
+                };
+                if let Some(host_base) = host_base
+                    && let Some(host_addr) = host_base.checked_add(offset)
+                {
+                    best = Some((seq, id, offset, host_addr, rem));
+                }
+            }
+        });
+        drop(inner);
+        let (_, slab_id, slab_offset, host_addr, rem) = best?;
+        Some(ResolvedXboxBufferView {
+            slab_id,
+            slab_offset,
+            host_addr,
+            rem,
+            placed_rem,
+        })
+    }
+
+    /// Fused lookup for `Set*Root*View`: combines `placed_remaining` and
+    /// `resolve_host_address_covering_with_rebar_provenance`, skipping `placed_extents` when empty
+    /// and avoiding a second `backing_alias_resolver` round-trip for non-aliased VAs.
+    pub(crate) fn resolve_root_descriptor_fast(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+        default_min_span: u64,
+    ) -> (
+        Option<(u64, bool)>,
+        Option<u64>,
+        Option<(BufferId, u64, u64, bool, bool)>,
+    ) {
+        if gpu_va == 0 {
+            return (None, None, None);
+        }
+        let mut placed_rem_src: Option<(u64, bool)> = None;
+        let mut whole_placed: Option<u64> = None;
+        let mut eff1_cached: Option<u64> = None;
+        if self.has_placed_extents.load(Ordering::Acquire) {
+            let direct = self
+                .placed_extents
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .newest_and_longest(gpu_va);
+            if let Some((newest, longest)) = direct {
+                placed_rem_src = Some((newest, false));
+                whole_placed = Some(longest);
+            } else {
+                let eff1 = self.translate_lookup_va(gpu_va, 1);
+                eff1_cached = Some(eff1);
+                if eff1 != gpu_va
+                    && let Some((newest, longest)) = self
+                        .placed_extents
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .newest_and_longest(eff1)
+                {
+                    placed_rem_src = Some((newest, true));
+                    whole_placed = Some(longest);
+                }
+            }
+        }
+        let min_span = whole_placed.map_or(default_min_span, |r| r.max(1));
+        // A non-aliased size-1 lookup proves no larger span can be `ContiguousBacking`.
+        let effective = match eff1_cached {
+            Some(eff1) if eff1 == gpu_va => gpu_va,
+            _ => self.translate_lookup_va(gpu_va, min_span),
+        };
+        let covering = self
+            .resolve_host_address_covering_raw_with_full_provenance(host, effective, min_span)
+            .map(|(id, addr, rem, prov)| (id, addr, rem, prov.is_uma_slab, prov.is_rebar_coherent));
+        (placed_rem_src, whole_placed, covering)
+    }
+
     /// Return the remaining byte span (`dest_va + byte_len - gpu_va`) of the active coalesced
     /// `UpdatePageMappingsX` sparse destination alias run covering `gpu_va`, if any.
     pub fn resolve_sparse_alias_remaining(&self, gpu_va: u64) -> Option<u64> {
-        if gpu_va == 0 {
+        if gpu_va == 0 || !self.has_sparse_aliases.load(Ordering::Acquire) {
             return None;
         }
         let map = self
@@ -1331,7 +1495,7 @@ impl BufferAddressRegistry {
     /// - `Some(None)` when `va` is zero or not covered by any active sparse alias run.
     #[must_use]
     pub fn try_translate_lookup_va(&self, va: u64) -> Option<Option<u64>> {
-        if va == 0 {
+        if va == 0 || !self.has_sparse_aliases.load(Ordering::Acquire) {
             return Some(None);
         }
         let Ok(map) = self.sparse_aliases.try_read() else {
@@ -1362,7 +1526,7 @@ impl BufferAddressRegistry {
         if va == 0 {
             return None;
         }
-        let sparse_backing_va = {
+        let sparse_backing_va = if self.has_sparse_aliases.load(Ordering::Acquire) {
             let map = self
                 .sparse_aliases
                 .read()
@@ -1373,6 +1537,8 @@ impl BufferAddressRegistry {
                     .then(|| run.backing_va.checked_add(va - start))
                     .flatten()
             })
+        } else {
+            None
         };
         let effective = match sparse_backing_va {
             Some(backing_va) => backing_va,
@@ -1386,6 +1552,7 @@ impl BufferAddressRegistry {
     /// VEH-safe lock-contention paths (`#1050`).
     #[cfg(test)]
     pub(crate) fn lock_sparse_aliases_write_for_test(&self) -> impl Drop + '_ {
+        self.has_sparse_aliases.store(true, Ordering::Release);
         self.sparse_aliases
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -1394,6 +1561,9 @@ impl BufferAddressRegistry {
     /// Number of live placed-buffer logical extents currently tracked.
     #[must_use]
     pub fn live_placed_extent_count(&self) -> usize {
+        if !self.has_placed_extents.load(Ordering::Acquire) {
+            return 0;
+        }
         self.placed_extents
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -1916,6 +2086,12 @@ impl UmaAutoImporter {
     pub fn with_rebar_resolver(mut self, rebar_resolver: Option<RebarBackingResolver>) -> Self {
         self.rebar_resolver = rebar_resolver;
         self
+    }
+
+    /// Whether a ReBAR-coherent slab resolver is attached to this importer.
+    #[inline]
+    pub(crate) fn has_rebar_resolver(&self) -> bool {
+        self.rebar_resolver.is_some()
     }
 
     /// Install the optional [`GuestAllocationOriginQueryCallback`] (`#1075`).

@@ -3,6 +3,7 @@
 //! then. So a list takes its epoch before the lookup.
 
 use std::sync::MutexGuard;
+use std::sync::atomic::Ordering;
 
 use gantry_host_api::CommandListId;
 
@@ -32,6 +33,9 @@ pub(super) struct EpochForLookup<'a> {
 
 impl<'a> EpochForLookup<'a> {
     pub(super) fn take(list: &'a ID3D12GraphicsCommandList) -> Self {
+        if list.state.has_recording_epoch.load(Ordering::Acquire) {
+            return Self { list, taken: false };
+        }
         let mut rec = list
             .state
             .recording

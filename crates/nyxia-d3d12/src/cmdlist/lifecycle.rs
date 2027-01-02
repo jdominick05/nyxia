@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use gantry_host_api::command::CommandListKind;
@@ -422,6 +422,7 @@ fn new_command_list_with_vtbl_and_allocator(
             replay_log,
         )
     };
+    let has_recording_epoch = Arc::new(AtomicBool::new(false));
     let rec = Recording {
         list_type,
         is_xbox,
@@ -451,6 +452,7 @@ fn new_command_list_with_vtbl_and_allocator(
         in_pass: false,
         device_timeline,
         recording_epoch: None,
+        has_recording_epoch: Arc::clone(&has_recording_epoch),
         bound_rtvs: Vec::new(),
         bound_rtv0_dims: None,
         bound_common_area: None,
@@ -561,6 +563,7 @@ fn new_command_list_with_vtbl_and_allocator(
             bvh_telemetry: std::sync::OnceLock::new(),
             is_xbox,
             recording: Mutex::new(rec),
+            has_recording_epoch,
             com_this: AtomicUsize::new(0),
             device: Default::default(),
         },
