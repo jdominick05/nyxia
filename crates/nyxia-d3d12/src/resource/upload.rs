@@ -378,10 +378,10 @@ pub struct ActiveHostImportRegistry {
 }
 
 impl ActiveHostImportRegistry {
-    /// Exclude the allocation-granularity-aligned chunk range covering `[base, base + size)`
-    /// from future host buffer imports without taking a `device_hold`.
+    /// Align `[base, base + size)` outward to `nyxia_os::ALLOCATION_GRANULARITY` chunk boundaries
+    /// for no-import exclusion and pre-exclusion auto-slab eviction.
     #[must_use]
-    pub fn exclude_range(&self, base: usize, size: usize) -> Option<NoImportRangeGuard> {
+    pub(crate) fn excluded_chunk_range(base: usize, size: usize) -> Option<(usize, usize)> {
         if base == 0 || size == 0 {
             return None;
         }
@@ -392,16 +392,95 @@ impl ActiveHostImportRegistry {
         if start == 0 || start >= aligned_end {
             return None;
         }
-        let mut excluded = self.excluded.lock().unwrap_or_else(|p| p.into_inner());
+        Some((start, aligned_end))
+    }
+
+    fn push_excluded_entry(
+        &self,
+        excluded: &mut ExcludedRanges,
+        start: usize,
+        end: usize,
+    ) -> NoImportRangeGuard {
         excluded.next_id = excluded.next_id.wrapping_add(1);
         let id = excluded.next_id;
-        excluded.entries.push((id, start, aligned_end));
-        Some(NoImportRangeGuard {
+        excluded.entries.push((id, start, end));
+        NoImportRangeGuard {
             excluded: Arc::clone(&self.excluded),
             id,
             start,
-            end: aligned_end,
-        })
+            end,
+        }
+    }
+
+    /// Exclude the allocation-granularity-aligned chunk range covering `[base, base + size)`
+    /// from future host buffer imports without taking a `device_hold`.
+    #[must_use]
+    pub fn exclude_range(&self, base: usize, size: usize) -> Option<NoImportRangeGuard> {
+        let (start, aligned_end) = Self::excluded_chunk_range(base, size)?;
+        let mut excluded = self.excluded.lock().unwrap_or_else(|p| p.into_inner());
+        Some(self.push_excluded_entry(&mut excluded, start, aligned_end))
+    }
+
+    /// Exclude every allocation-granularity-aligned chunk subrange inside `[base, base + size)`
+    /// (aligned outward to chunk boundaries) that does not overlap any currently live imported
+    /// host buffer range, without taking a `device_hold`.
+    ///
+    /// Computes the free gaps and inserts their exclusion entries atomically under the
+    /// `excluded -> ranges` lock order so no new import can race between snapshot and exclusion.
+    /// Any chunk intersected by a live import (including mid-chunk boundaries) is left unexcluded
+    /// so pre-existing live host imports are never barred or invalidated.
+    #[must_use]
+    pub fn exclude_non_overlapping_ranges(
+        &self,
+        base: usize,
+        size: usize,
+    ) -> Vec<NoImportRangeGuard> {
+        let Some((req_start, req_end)) = Self::excluded_chunk_range(base, size) else {
+            return Vec::new();
+        };
+        let chunk = nyxia_os::ALLOCATION_GRANULARITY;
+        let mut excluded = self.excluded.lock().unwrap_or_else(|p| p.into_inner());
+        let ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cursor = req_start;
+        let mut gaps: Vec<(usize, usize)> = Vec::new();
+        if let Some((_, &r_e)) = ranges.range(..=req_start).next_back()
+            && r_e > cursor
+        {
+            let Some(next) = r_e.checked_next_multiple_of(chunk) else {
+                return Vec::new();
+            };
+            if next >= req_end {
+                return Vec::new();
+            }
+            cursor = next;
+        }
+        for (&r_s, &r_e) in ranges.range((
+            std::ops::Bound::Excluded(req_start),
+            std::ops::Bound::Excluded(req_end),
+        )) {
+            if r_e <= cursor {
+                continue;
+            }
+            let gap_end = (r_s & !(chunk - 1)).min(req_end);
+            if cursor < gap_end {
+                gaps.push((cursor, gap_end));
+            }
+            let Some(next) = r_e.checked_next_multiple_of(chunk) else {
+                cursor = req_end;
+                break;
+            };
+            cursor = cursor.max(next);
+            if cursor >= req_end {
+                break;
+            }
+        }
+        if cursor < req_end {
+            gaps.push((cursor, req_end));
+        }
+        drop(ranges);
+        gaps.into_iter()
+            .map(|(start, end)| self.push_excluded_entry(&mut excluded, start, end))
+            .collect()
     }
 
     /// Return `true` if `[base, base + size)` overlaps any active excluded range.

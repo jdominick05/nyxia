@@ -1154,3 +1154,141 @@ fn evicting_overlapping_placed_import_unblocks_write_tracking_without_protecting
     drop(tracked);
     memory.free(region).expect("free");
 }
+
+#[cfg(windows)]
+#[test]
+fn auto_only_eviction_preserves_placed_import_and_excludes_free_subranges() {
+    use crate::cmdlist::{BufferAddressRegistry, EvictSlabScope, UmaAutoImporter};
+    use crate::resource::{
+        ActiveHostImportRegistry, EvictableExternalHostImport, ExternalHostImportBacking,
+    };
+    use gantry_host_api::resource::{BufferDesc, BufferUsage};
+    use std::sync::atomic::AtomicBool;
+
+    const VIEW: usize = nyxia_os::ALLOCATION_GRANULARITY;
+    const SIZE: usize = 3 * VIEW;
+    struct DummyPin;
+    impl GuestMemoryPin for DummyPin {}
+
+    nyxia_os::write_track::enable();
+    let memory = nyxia_os::default_memory();
+    let s0 = Arc::new(nyxia_os::PhysicalSection::allocate(VIEW).expect("section 0"));
+    let s1 = Arc::new(nyxia_os::PhysicalSection::allocate(VIEW).expect("section 1"));
+    let s2 = Arc::new(nyxia_os::PhysicalSection::allocate(VIEW).expect("section 2"));
+    let region = memory
+        .reserve_physical_at(None, SIZE, VIEW)
+        .expect("reserve");
+    memory
+        .map_physical_runs(
+            &region,
+            0,
+            SIZE,
+            &[
+                nyxia_os::PhysicalMapping {
+                    va_offset: 0,
+                    len: VIEW,
+                    section: s0,
+                    section_offset: 0,
+                },
+                nyxia_os::PhysicalMapping {
+                    va_offset: VIEW,
+                    len: VIEW,
+                    section: s1,
+                    section_offset: 0,
+                },
+                nyxia_os::PhysicalMapping {
+                    va_offset: 2 * VIEW,
+                    len: VIEW,
+                    section: s2,
+                    section_offset: 0,
+                },
+            ],
+        )
+        .expect("map");
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let imports = Arc::new(ActiveHostImportRegistry::default());
+    let buf_addrs = Arc::new(BufferAddressRegistry::default());
+    let uma = UmaAutoImporter::new(Arc::clone(&host), Arc::clone(&buf_addrs), None, None, true)
+        .with_active_host_imports(Arc::clone(&imports));
+
+    let base = region.base();
+    // Chunk 0: auto-imported UMA slab.
+    let slab_buf = host
+        .create_buffer(&BufferDesc::new(VIEW as u64, BufferUsage::CONSTANT))
+        .expect("slab buf");
+    let slab_guard = imports.try_reserve(base, VIEW).expect("slab reserve");
+    slab_guard.used_as(nyxia_os::write_track::DeviceUse::ClampedSlab);
+    let slab_evicted = uma.insert_test_slab(
+        base as u64,
+        VIEW as u64,
+        slab_buf,
+        Box::new(DummyPin),
+        slab_guard,
+        false,
+    );
+
+    // Chunk 1: explicit evictable placed-buffer import.
+    let placed_buf = host
+        .create_buffer(&BufferDesc::new(VIEW as u64, BufferUsage::CONSTANT))
+        .expect("placed buf");
+    let placed_guard = imports
+        .try_reserve(base + VIEW, VIEW)
+        .expect("placed reserve");
+    placed_guard.used_as(nyxia_os::write_track::DeviceUse::PlacedBuffer);
+    let placed_evicted = Arc::new(AtomicBool::new(false));
+    let evictable: EvictableExternalHostImport =
+        Arc::new(Mutex::new(Some(ExternalHostImportBacking {
+            base: (base + VIEW) as u64,
+            size: VIEW as u64,
+            buf_id: placed_buf,
+            pin: Box::new(DummyPin),
+            range_guard: placed_guard,
+            evicted: Arc::clone(&placed_evicted),
+        })));
+    uma.register_evictable_placed_import(Arc::downgrade(&evictable));
+
+    // Write tracking across all 3 chunks starts with chunks 0 and 1 unwatched.
+    let tracked = nyxia_os::write_track::default_write_tracker()
+        .track(base, SIZE)
+        .expect("tracked");
+    let _ = tracked.take().expect("live");
+    assert_eq!(tracked.unwatched_pages(), (0, 2 * VIEW / 4096));
+
+    // Evict AutoOnly first, then exclude only non-overlapping chunks.
+    let evicted = uma.evict_overlapping_slabs_detailed(
+        &[(base as u64, (base + SIZE) as u64)],
+        EvictSlabScope::AutoOnly,
+    );
+    assert_eq!(evicted, vec![(base as u64, VIEW as u64)]);
+    assert!(slab_evicted.load(Ordering::SeqCst));
+    assert!(uma.find_existing_slab(base as u64, VIEW as u64).is_none());
+    assert!(!placed_evicted.load(Ordering::SeqCst));
+
+    let guards = imports.exclude_non_overlapping_ranges(base, SIZE);
+    assert_eq!(
+        guards
+            .iter()
+            .map(crate::resource::NoImportRangeGuard::range)
+            .collect::<Vec<_>>(),
+        vec![(base, base + VIEW), (base + 2 * VIEW, base + 3 * VIEW)]
+    );
+    assert!(imports.try_reserve(base, VIEW).is_none());
+    assert!(imports.try_reserve(base + 2 * VIEW, VIEW).is_none());
+    assert!(!imports.overlaps_excluded(base + VIEW, VIEW));
+
+    // Chunk 0 is newly freed (reported once alongside still-unwatched chunk 1); chunk 2 stays
+    // watched and clean. On the next take, only chunk 1 (the live explicit placed buffer) reports.
+    assert_eq!(tracked.take().expect("live").ranges, [0..2 * VIEW]);
+    assert_eq!(tracked.unwatched_pages(), (0, VIEW / 4096));
+    assert!(tracked.is_range_clean(0, 32));
+    assert!(!tracked.is_range_clean(VIEW, 32));
+    assert!(tracked.is_range_clean(2 * VIEW, 32));
+    assert_eq!(tracked.take().expect("live").ranges, [VIEW..2 * VIEW]);
+
+    drop(guards);
+    assert!(!imports.overlaps_excluded(base, VIEW));
+    assert!(!imports.overlaps_excluded(base + 2 * VIEW, VIEW));
+    drop(evictable);
+    drop(tracked);
+    memory.free(region).expect("free");
+}
