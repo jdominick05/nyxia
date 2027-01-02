@@ -25,6 +25,8 @@ struct State {
     host: Option<Weak<SessionHostGpu>>,
     /// Plain counters; holds nothing of the kernel context.
     guest: Option<Arc<GuestMemoryLedger>>,
+    /// Weak handle for periodic allocation-origin classification during `[nyxia-mem]` ticks.
+    kernel: Option<Weak<KernelContext>>,
     samples: u64,
     last: Option<Sample>,
     peak_private: Option<Sample>,
@@ -94,8 +96,10 @@ impl MemLedger {
         self.shared.state().host = Some(Arc::downgrade(host));
     }
 
-    pub(crate) fn attach_guest(&self, kernel: &KernelContext) {
-        self.shared.state().guest = Some(kernel.guest_memory_ledger());
+    pub(crate) fn attach_guest(&self, kernel: &Arc<KernelContext>) {
+        let mut state = self.shared.state();
+        state.guest = Some(kernel.guest_memory_ledger());
+        state.kernel = Some(Arc::downgrade(kernel));
     }
 
     /// Take a final sample and join the thread. Call before the session is torn down; later
@@ -156,14 +160,19 @@ impl Drop for MemLedger {
 fn run(shared: &Shared, started: Instant, interval: Duration, emit: &dyn Fn(&str)) {
     loop {
         // A stop requested before this sample makes it the final one.
-        let (stopping, host, guest) = {
+        let (stopping, host, guest, kernel) = {
             let state = shared.state();
-            (state.stop, state.host.clone(), state.guest.clone())
+            (
+                state.stop,
+                state.host.clone(),
+                state.guest.clone(),
+                state.kernel.clone(),
+            )
         };
         let t_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let began = Instant::now();
         // The heaps are walked for the final sample only; see `query_process_extras`.
-        let mut inputs = gather(host.as_ref(), guest.as_deref(), stopping);
+        let mut inputs = gather(host.as_ref(), guest.as_deref(), kernel.as_ref(), stopping);
         inputs.sample_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
         let sample = build_sample(t_ms, &inputs);
         emit(&sample.line());
@@ -198,7 +207,7 @@ pub(crate) fn snapshot_once(
 ) -> crate::boot_summary::MemoryLedgerSample {
     let t_ms = u64::try_from(session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     let began = Instant::now();
-    let mut inputs = gather(host, guest, false);
+    let mut inputs = gather(host, guest, None, false);
     inputs.sample_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
     build_sample(t_ms, &inputs).to_summary()
 }
@@ -255,8 +264,24 @@ fn try_gather(
         try_query_fn
             .as_ref()
             .map(|f| f as &nyxia_d3d12::mem_ledger::TryVirtualAllocationQuery<'_>);
-    let d3d12 = nyxia_d3d12::mem_ledger::try_snapshot_memory_ledger(try_query_ref)
-        .map_err(|busy| busy.reason)?;
+    let try_origin_fn = kernel.map(|k| {
+        move |addr: usize| {
+            k.try_query_virtual_allocation(addr)
+                .map(|opt| opt.map(|info| map_origin(info.origin)))
+                .map_err(|_| nyxia_d3d12::mem_ledger::MemoryLedgerBusy {
+                    reason: "kernel virtual_memory lock held",
+                })
+        }
+    });
+    let try_origin_ref: Option<&nyxia_d3d12::mem_ledger::TryAllocationOriginQuery<'_>> =
+        try_origin_fn
+            .as_ref()
+            .map(|f| f as &nyxia_d3d12::mem_ledger::TryAllocationOriginQuery<'_>);
+    let d3d12 = nyxia_d3d12::mem_ledger::try_snapshot_memory_ledger_with_origin(
+        try_query_ref,
+        try_origin_ref,
+    )
+    .map_err(|busy| busy.reason)?;
     let detached = nyxia_hle::detached_guest_memory_snapshot();
     Ok(LedgerInputs {
         process: crate::perf_hud::query_process_memory_detail(),
@@ -274,13 +299,46 @@ fn try_gather(
     })
 }
 
+fn map_origin(
+    origin: nyxia_hle::VirtualAllocationOrigin,
+) -> nyxia_d3d12::exports::GuestAllocationOrigin {
+    match origin {
+        nyxia_hle::VirtualAllocationOrigin::XMemGraphics => {
+            nyxia_d3d12::exports::GuestAllocationOrigin::XMemGraphics
+        }
+        nyxia_hle::VirtualAllocationOrigin::XMemVirtualAlloc => {
+            nyxia_d3d12::exports::GuestAllocationOrigin::XMemVirtualAlloc
+        }
+        nyxia_hle::VirtualAllocationOrigin::VirtualAlloc => {
+            nyxia_d3d12::exports::GuestAllocationOrigin::VirtualAlloc
+        }
+        nyxia_hle::VirtualAllocationOrigin::XMemAllocDefault => {
+            nyxia_d3d12::exports::GuestAllocationOrigin::XMemAllocDefault
+        }
+        nyxia_hle::VirtualAllocationOrigin::MemPhysical => {
+            nyxia_d3d12::exports::GuestAllocationOrigin::MemPhysical
+        }
+    }
+}
+
 /// Read every source. No lock of this module is held, and the host is only upgraded here.
 fn gather(
     host: Option<&Weak<SessionHostGpu>>,
     guest: Option<&GuestMemoryLedger>,
+    kernel: Option<&Weak<KernelContext>>,
     walk_heaps: bool,
 ) -> LedgerInputs {
     let host = host.and_then(Weak::upgrade);
+    let kernel = kernel.and_then(Weak::upgrade);
+    let origin_fn = kernel.as_ref().map(|k| {
+        move |addr: usize| {
+            k.query_virtual_allocation(addr)
+                .map(|info| map_origin(info.origin))
+        }
+    });
+    let origin_ref = origin_fn
+        .as_ref()
+        .map(|f| f as &dyn Fn(usize) -> Option<nyxia_d3d12::exports::GuestAllocationOrigin>);
     let detached = nyxia_hle::detached_guest_memory_snapshot();
     LedgerInputs {
         process: crate::perf_hud::query_process_memory_detail(),
@@ -291,7 +349,7 @@ fn gather(
         host: host
             .as_ref()
             .map_or_else(Default::default, |h| h.resource_stats()),
-        d3d12: nyxia_d3d12::mem_ledger::snapshot_memory_ledger(),
+        d3d12: nyxia_d3d12::mem_ledger::snapshot_memory_ledger_with_origin(origin_ref),
         guest: guest.map_or(detached, |g| g.snapshot().saturating_add(detached)),
         sections: nyxia_os::section_ledger_snapshot(),
         buffer_cpu_shadow_bytes: nyxia_d3d12::trace::resource_memory_profile_snapshot()

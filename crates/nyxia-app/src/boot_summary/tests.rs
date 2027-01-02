@@ -2452,6 +2452,7 @@ fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
     );
     summary.rebar_allocator = Some(RebarAllocatorSummary {
         enabled: true,
+        mode: RebarModeSummary::Wide,
         budget_bytes: 4096 << 20,
         attempts: 18,
         allocs: 3,
@@ -2516,6 +2517,7 @@ fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
             "fallbacks_small",
             "fallbacks_va_ceiling",
             "live_bytes",
+            "mode",
             "peak_bytes",
             "retires",
         ]
@@ -2564,8 +2566,9 @@ fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
         serde_json::from_str(legacy_rebar_json).expect("legacy rebar_allocator");
     assert_eq!(legacy_rebar.attempts, 0);
     assert_eq!(legacy_rebar.live_bytes, 0);
+    assert_eq!(legacy_rebar.mode, RebarModeSummary::Graphics);
 
-    // Stderr formatter includes attempts and live_mib when ReBAR is enabled.
+    // Stderr formatter includes attempts, live_mib, and mode when ReBAR is enabled.
     let stderr_lines = format_rebar_telemetry_stderr_lines(
         summary.rebar_allocator,
         summary.rebar_d3d12,
@@ -2573,10 +2576,40 @@ fn rebar_and_shadow_origin_summaries_serialize_with_exact_keys() {
         false,
     );
     assert_eq!(stderr_lines.len(), 3);
+    assert!(stderr_lines[0].contains("mode=wide"));
     assert!(stderr_lines[0].contains("attempts=18"));
     assert!(stderr_lines[0].contains("live_mib=2"));
     assert!(stderr_lines[1].starts_with("[nyxia-d3d12] rebar_d3d12:"));
     assert!(stderr_lines[2].starts_with("[nyxia-d3d12] shadow_slabs_by_origin:"));
+
+    let xmem_line = format_xmem_flags_stderr_line(nyxia_hle::XMemVirtualAllocStatsSnapshot {
+        total_calls: 10,
+        total_bytes: 16 << 20,
+        mem_graphics_calls: 2,
+        mem_graphics_bytes: 4 << 20,
+        mem_physical_calls: 1,
+        mem_physical_bytes: 2 << 20,
+        reserve_only_calls: 3,
+        reserve_only_bytes: 6 << 20,
+        commit_calls: 7,
+        commit_bytes: 10 << 20,
+        preferred_nonzero_calls: 1,
+        preferred_nonzero_bytes: 1 << 20,
+        mem_large_pages_calls: 2,
+        mem_large_pages_bytes: 4 << 20,
+        mem_4mb_pages_calls: 1,
+        mem_4mb_pages_bytes: 4 << 20,
+        mem_title_calls: 1,
+        mem_title_bytes: 2 << 20,
+        commit_plain_calls: 4,
+        commit_plain_bytes: 5 << 20,
+        rebar_eligible_calls: 2,
+        rebar_eligible_bytes: 4 << 20,
+    });
+    assert!(xmem_line.starts_with("[nyxia-xmem-flags] total=(10,16MiB)"));
+    assert!(xmem_line.contains("graphics=(2,4MiB)"));
+    assert!(xmem_line.contains("commit_plain=(4,5MiB)"));
+    assert!(xmem_line.contains("rebar_eligible=(2,4MiB)"));
 }
 
 #[test]

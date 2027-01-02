@@ -11,9 +11,11 @@ use gantry_host_api::resource::Format;
 
 use crate::cmdlist::{ShadowArenaWalk, walk_shadow_arenas};
 use crate::device::InlineTextureCache;
-use crate::exports::VirtualAllocationQueryCallback;
+use crate::exports::{GuestAllocationOrigin, VirtualAllocationQueryCallback};
 use crate::heap::{DeferredTextureViewReaper, DescriptorRegistry};
-use crate::resource::{DeferredBufferReaper, DeferredTextureReaper, XboxTextureStagingReaper};
+use crate::resource::{
+    DeferredBufferReaper, DeferredTextureReaper, WeakHostImportRegistry, XboxTextureStagingReaper,
+};
 use crate::shader_word_store::decompression_totals;
 
 use super::baselines::BaselineCounters;
@@ -33,6 +35,7 @@ pub(crate) struct DeviceProbe {
     pub(crate) resource_textures: Weak<ResourceTextureLedger>,
     pub(crate) baselines: Weak<BaselineCounters>,
     pub(crate) imported_guest_bytes: Weak<AtomicU64>,
+    pub(crate) import_ranges: WeakHostImportRegistry,
     pub(crate) buffer_reaper: Weak<DeferredBufferReaper>,
     pub(crate) texture_reaper: Weak<DeferredTextureReaper>,
     pub(crate) view_reaper: Weak<DeferredTextureViewReaper>,
@@ -46,6 +49,7 @@ impl DeviceProbe {
             && self.resource_textures.strong_count() == 0
             && self.baselines.strong_count() == 0
             && self.imported_guest_bytes.strong_count() == 0
+            && !self.import_ranges.is_alive()
     }
 
     pub(super) fn clone_weak(&self) -> Self {
@@ -55,6 +59,7 @@ impl DeviceProbe {
             resource_textures: Weak::clone(&self.resource_textures),
             baselines: Weak::clone(&self.baselines),
             imported_guest_bytes: Weak::clone(&self.imported_guest_bytes),
+            import_ranges: self.import_ranges.clone(),
             buffer_reaper: Weak::clone(&self.buffer_reaper),
             texture_reaper: Weak::clone(&self.texture_reaper),
             view_reaper: Weak::clone(&self.view_reaper),
@@ -226,6 +231,80 @@ pub(super) fn aggregate_inline(entries: &[InlineLedgerEntry]) -> InlineTextureWa
     walk
 }
 
+/// Live breakdown of guest-imported host buffers by `DeviceUse` and guest allocation origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportedGuestWalk {
+    /// Bytes tagged with `DeviceUse::PlacedBuffer`.
+    pub placed_bytes: u64,
+    /// Bytes tagged with `DeviceUse::ClampedSlab` (UMA auto-import slabs).
+    pub uma_bytes: u64,
+    /// Bytes tagged with `DeviceUse::Other` / `TitleOrderMirror`.
+    pub other_use_bytes: u64,
+    /// Bytes backed by `XMemVirtualAlloc`.
+    pub origin_xmem_va_bytes: u64,
+    /// Bytes backed by `MEM_PHYSICAL`.
+    pub origin_mem_phys_bytes: u64,
+    /// Bytes backed by `XMemAllocDefault`.
+    pub origin_xmem_def_bytes: u64,
+    /// Bytes backed by plain `VirtualAlloc`.
+    pub origin_valloc_bytes: u64,
+    /// Bytes whose origin is `XMemGraphics`, `Unknown`, or unqueried.
+    pub origin_other_bytes: u64,
+}
+
+impl ImportedGuestWalk {
+    pub(super) fn add(
+        &mut self,
+        bytes: u64,
+        used_as: nyxia_os::write_track::DeviceUse,
+        origin: GuestAllocationOrigin,
+    ) {
+        match used_as {
+            nyxia_os::write_track::DeviceUse::PlacedBuffer => {
+                self.placed_bytes = self.placed_bytes.saturating_add(bytes);
+            }
+            nyxia_os::write_track::DeviceUse::ClampedSlab => {
+                self.uma_bytes = self.uma_bytes.saturating_add(bytes);
+            }
+            nyxia_os::write_track::DeviceUse::TitleOrderMirror
+            | nyxia_os::write_track::DeviceUse::Other => {
+                self.other_use_bytes = self.other_use_bytes.saturating_add(bytes);
+            }
+        }
+        match origin {
+            GuestAllocationOrigin::XMemVirtualAlloc => {
+                self.origin_xmem_va_bytes = self.origin_xmem_va_bytes.saturating_add(bytes);
+            }
+            GuestAllocationOrigin::MemPhysical => {
+                self.origin_mem_phys_bytes = self.origin_mem_phys_bytes.saturating_add(bytes);
+            }
+            GuestAllocationOrigin::XMemAllocDefault => {
+                self.origin_xmem_def_bytes = self.origin_xmem_def_bytes.saturating_add(bytes);
+            }
+            GuestAllocationOrigin::VirtualAlloc => {
+                self.origin_valloc_bytes = self.origin_valloc_bytes.saturating_add(bytes);
+            }
+            GuestAllocationOrigin::XMemGraphics | GuestAllocationOrigin::Unknown => {
+                self.origin_other_bytes = self.origin_other_bytes.saturating_add(bytes);
+            }
+        }
+    }
+}
+
+pub(super) fn aggregate_imported_guest(
+    entries: &[(usize, u64, nyxia_os::write_track::DeviceUse)],
+    origin_query: Option<&dyn Fn(usize) -> Option<GuestAllocationOrigin>>,
+) -> ImportedGuestWalk {
+    let mut walk = ImportedGuestWalk::default();
+    for &(base, bytes, used_as) in entries {
+        let origin = origin_query
+            .and_then(|q| q(base))
+            .unwrap_or(GuestAllocationOrigin::Unknown);
+        walk.add(bytes, used_as, origin);
+    }
+    walk
+}
+
 /// Everything the D3D12 layer contributes to the memory ledger.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct D3d12MemorySnapshot {
@@ -246,6 +325,8 @@ pub struct D3d12MemorySnapshot {
     pub spirv_decompress_us: u64,
     /// Guest memory currently imported as host buffers. Already part of guest committed memory.
     pub imported_guest_bytes: u64,
+    /// Live breakdown of guest-imported host buffers by `DeviceUse` and guest allocation origin.
+    pub imported_guest: ImportedGuestWalk,
     pub inline_textures: InlineTextureWalk,
     pub resource_textures: ResourceTextureWalk,
     pub shadow_arena: ShadowArenaWalk,
@@ -258,6 +339,15 @@ pub struct D3d12MemorySnapshot {
 /// Read the counters and walk every live device. Call only when sampling.
 #[must_use]
 pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
+    snapshot_memory_ledger_with_origin(None)
+}
+
+/// Read the counters and walk every live device, classifying live guest host-imports via
+/// `origin_query` outside the import registry lock.
+#[must_use]
+pub fn snapshot_memory_ledger_with_origin(
+    origin_query: Option<&dyn Fn(usize) -> Option<GuestAllocationOrigin>>,
+) -> D3d12MemorySnapshot {
     let devices: Vec<DeviceProbe> = {
         let mut devices = DEVICES.lock().unwrap_or_else(|p| p.into_inner());
         devices.retain(|d| !d.is_dead());
@@ -278,6 +368,7 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
     };
     let mut inline = Vec::new();
     let mut textures = Vec::new();
+    let mut imports = Vec::new();
     for device in &devices {
         if let Some(baselines) = device.baselines.upgrade() {
             let (linear, tiled) = baselines.bytes();
@@ -287,6 +378,7 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
         if let Some(imported) = device.imported_guest_bytes.upgrade() {
             out.imported_guest_bytes += imported.load(Ordering::Relaxed);
         }
+        device.import_ranges.collect_guest_imports(&mut imports);
         if let Some(ledger) = device.resource_textures.upgrade() {
             ledger.collect(&mut textures);
         }
@@ -305,6 +397,7 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
         }
         add_device_objects(device, &mut out.views, &mut out.pending_free);
     }
+    out.imported_guest = aggregate_imported_guest(&imports, origin_query);
     out.inline_textures = aggregate_inline(&inline);
     count_inside_resources(&mut out.inline_textures, &inline, &textures);
     out.resource_textures = resource_textures::aggregate(&textures);

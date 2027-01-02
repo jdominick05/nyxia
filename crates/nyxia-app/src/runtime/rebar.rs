@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, HostGpu};
-use nyxia_hle::{GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator, KernelContext};
+use nyxia_hle::{
+    GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator, KernelContext,
+    RebarEligibilityMode,
+};
 use nyxia_os::ALLOCATION_GRANULARITY;
 
 /// Environment variable enabling ReBAR-backed `MEM_GRAPHICS` allocations (`1` / `true`).
@@ -21,6 +24,8 @@ pub const REBAR_ALLOC_ENV: &str = "NYXIA_REBAR_ALLOC";
 pub const REBAR_BUDGET_MB_ENV: &str = "NYXIA_REBAR_BUDGET_MB";
 /// Environment variable overriding the minimum ReBAR slab size in bytes (default `1 MiB`).
 pub const REBAR_MIN_BYTES_ENV: &str = "NYXIA_REBAR_MIN_BYTES";
+/// Environment variable selecting ReBAR eligibility mode (`graphics`, `wide`, or `all`).
+pub const REBAR_MODE_ENV: &str = "NYXIA_REBAR_MODE";
 
 /// Default maximum ReBAR budget (`4096` MiB), further capped to half the reported heap.
 pub const DEFAULT_REBAR_BUDGET_MB: u64 = 4096;
@@ -53,6 +58,8 @@ pub struct RebarConfig {
     pub min_slab_bytes: usize,
     /// Minimum required live `DEVICE_LOCAL` headroom in bytes when budget reporting is supported.
     pub min_headroom_bytes: u64,
+    /// Opt-in eligibility mode controlling which committed `XMemVirtualAlloc` calls route to ReBAR.
+    pub mode: RebarEligibilityMode,
 }
 
 impl Default for RebarConfig {
@@ -62,6 +69,7 @@ impl Default for RebarConfig {
             budget_bytes: DEFAULT_REBAR_BUDGET_MB << 20,
             min_slab_bytes: DEFAULT_REBAR_MIN_BYTES,
             min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+            mode: RebarEligibilityMode::Graphics,
         }
     }
 }
@@ -70,19 +78,32 @@ impl RebarConfig {
     /// Read ReBAR configuration from process environment variables.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_raw(
+        Self::from_raw_with_mode(
             std::env::var_os(REBAR_ALLOC_ENV).as_deref(),
             std::env::var_os(REBAR_BUDGET_MB_ENV).as_deref(),
             std::env::var_os(REBAR_MIN_BYTES_ENV).as_deref(),
+            std::env::var_os(REBAR_MODE_ENV).as_deref(),
         )
     }
 
     /// Parse configuration from optional raw OS strings (invalid numeric values use defaults).
+    #[cfg(test)]
     #[must_use]
     pub fn from_raw(
         alloc_flag: Option<&OsStr>,
         budget_mb: Option<&OsStr>,
         min_bytes: Option<&OsStr>,
+    ) -> Self {
+        Self::from_raw_with_mode(alloc_flag, budget_mb, min_bytes, None)
+    }
+
+    /// Parse configuration including optional `NYXIA_REBAR_MODE` (`graphics`, `wide`, `all`).
+    #[must_use]
+    pub fn from_raw_with_mode(
+        alloc_flag: Option<&OsStr>,
+        budget_mb: Option<&OsStr>,
+        min_bytes: Option<&OsStr>,
+        mode_raw: Option<&OsStr>,
     ) -> Self {
         let enabled = alloc_flag
             .and_then(OsStr::to_str)
@@ -98,11 +119,16 @@ impl RebarConfig {
             .map(str::trim)
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(DEFAULT_REBAR_MIN_BYTES);
+        let mode = mode_raw
+            .and_then(OsStr::to_str)
+            .and_then(RebarEligibilityMode::parse)
+            .unwrap_or(RebarEligibilityMode::Graphics);
         Self {
             enabled,
             budget_bytes: budget_mb.saturating_mul(1 << 20),
             min_slab_bytes,
             min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+            mode,
         }
     }
 }
@@ -356,6 +382,12 @@ impl RebarGpuHeapAllocator {
         self.effective_budget_bytes
     }
 
+    /// Configured [`RebarEligibilityMode`].
+    #[must_use]
+    pub const fn mode(&self) -> RebarEligibilityMode {
+        self.config.mode
+    }
+
     /// Shared live slab lookup table for downstream resource routing.
     #[cfg(test)]
     #[must_use]
@@ -397,7 +429,8 @@ impl RebarGpuHeapAllocator {
     pub fn format_stats(&self) -> String {
         let s = self.stats();
         format!(
-            "[nyxia-rebar] budget_mib={} attempts={} allocs={} bytes_mib={} live_mib={} peak_mib={} retires={} destroyed={} fallbacks(budget={},headroom={},va_ceiling={},small={},driver={})",
+            "[nyxia-rebar] mode={} budget_mib={} attempts={} allocs={} bytes_mib={} live_mib={} peak_mib={} retires={} destroyed={} fallbacks(budget={},headroom={},va_ceiling={},small={},driver={})",
+            self.config.mode.as_str(),
             self.effective_budget_bytes >> 20,
             s.attempts,
             s.allocs,
@@ -680,11 +713,13 @@ pub(crate) fn maybe_install_rebar_allocator(
     if !kernel.set_gpu_heap_allocator(Arc::clone(&allocator) as Arc<dyn GuestGpuHeapAllocator>) {
         return None;
     }
+    kernel.set_rebar_eligibility_mode(allocator.config.mode);
     eprintln!(
-        "[nyxia-rebar] enabled (effective_budget_mib={}, min_slab_bytes={}, min_headroom_mib={})",
+        "[nyxia-rebar] enabled (effective_budget_mib={}, min_slab_bytes={}, min_headroom_mib={}, mode={})",
         allocator.effective_budget_bytes() >> 20,
         allocator.config.min_slab_bytes,
         allocator.config.min_headroom_bytes >> 20,
+        allocator.config.mode.as_str(),
     );
     Some(allocator)
 }
@@ -1219,6 +1254,37 @@ mod tests {
         assert_eq!(cfg.budget_bytes, 2048 << 20);
         assert_eq!(cfg.min_slab_bytes, DEFAULT_REBAR_MIN_BYTES);
         assert!(!RebarConfig::from_raw(Some(OsStr::new("0")), None, None).enabled);
+        assert_eq!(cfg.mode, RebarEligibilityMode::Graphics);
+        assert_eq!(
+            RebarConfig::from_raw_with_mode(
+                Some(OsStr::new("1")),
+                None,
+                None,
+                Some(OsStr::new("wide"))
+            )
+            .mode,
+            RebarEligibilityMode::Wide
+        );
+        assert_eq!(
+            RebarConfig::from_raw_with_mode(
+                Some(OsStr::new("1")),
+                None,
+                None,
+                Some(OsStr::new("ALL"))
+            )
+            .mode,
+            RebarEligibilityMode::All
+        );
+        assert_eq!(
+            RebarConfig::from_raw_with_mode(
+                Some(OsStr::new("1")),
+                None,
+                None,
+                Some(OsStr::new("bogus"))
+            )
+            .mode,
+            RebarEligibilityMode::Graphics
+        );
     }
 
     #[test]
@@ -1232,6 +1298,7 @@ mod tests {
                 budget_bytes: 4096 << 20,
                 min_slab_bytes: 1 << 20,
                 min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+                mode: RebarEligibilityMode::Graphics,
             },
         )
         .expect("rebar allocator should initialize");
@@ -1291,6 +1358,7 @@ mod tests {
                 budget_bytes: 4096 << 20,
                 min_slab_bytes: 1 << 20,
                 min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+                mode: RebarEligibilityMode::Graphics,
             },
         )
         .unwrap();
@@ -1324,6 +1392,7 @@ mod tests {
                 budget_bytes: 32 << 20,
                 min_slab_bytes: 1 << 20,
                 min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+                mode: RebarEligibilityMode::Graphics,
             },
         )
         .unwrap();
@@ -1353,6 +1422,7 @@ mod tests {
                 budget_bytes: 32 << 20,
                 min_slab_bytes: 1 << 20,
                 min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+                mode: RebarEligibilityMode::Graphics,
             },
         )
         .unwrap();
@@ -1379,6 +1449,7 @@ mod tests {
                 budget_bytes: 32 << 20,
                 min_slab_bytes: 1 << 20,
                 min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+                mode: RebarEligibilityMode::Graphics,
             },
         )
         .unwrap();
@@ -1537,6 +1608,7 @@ mod tests {
                 budget_bytes: 16 << 20,
                 min_slab_bytes: 1 << 20,
                 min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+                mode: RebarEligibilityMode::Graphics,
             },
         )
         .expect("rebar allocator created");
@@ -1701,6 +1773,7 @@ mod tests {
                 budget_bytes: 16 << 20,
                 min_slab_bytes: 1 << 20,
                 min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+                mode: RebarEligibilityMode::Graphics,
             },
         )
         .unwrap();
@@ -1765,6 +1838,7 @@ mod tests {
                 budget_bytes: 4096 << 20,
                 min_slab_bytes: 1 << 20,
                 min_headroom_bytes: DEFAULT_REBAR_MIN_HEADROOM_BYTES,
+                mode: RebarEligibilityMode::Graphics,
             },
         )
         .expect("rebar allocator should initialize");

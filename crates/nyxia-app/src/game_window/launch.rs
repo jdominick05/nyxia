@@ -18,7 +18,8 @@ use crate::boot_summary::{
     ShadowSlabsByOriginSummary, SummarySnapshot, TimeToFirst3dSummary, UploadFlushSummary,
     Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta,
     emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, emit_xbox_pre_heaps_slot_calls,
-    write_summary_json, xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+    emit_xmem_flags_stderr, write_summary_json, xbox_ext_slot_stats_delta,
+    xbox_ext_slot_summaries_from_stats,
 };
 use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
 use crate::ui::TitleWindowSession;
@@ -229,6 +230,7 @@ const fn merge_rebar_allocator_summaries(
     }
     RebarAllocatorSummary {
         enabled: pre.enabled || post.enabled,
+        mode: if post.enabled { post.mode } else { pre.mode },
         budget_bytes: max_u64(pre.budget_bytes, post.budget_bytes),
         attempts: max_u64(pre.attempts, post.attempts),
         allocs: max_u64(pre.allocs, post.allocs),
@@ -819,6 +821,12 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             rebar_telemetry.shadow_slabs_by_origin,
             d3d12_trace_enabled,
         );
+        emit_xmem_flags_stderr(
+            nyxia_hle::xmem_virtual_alloc_stats(),
+            rebar_telemetry.rebar_allocator,
+            rebar_telemetry.shadow_slabs_by_origin,
+            d3d12_trace_enabled,
+        );
     }
 
     if let Some(mut server) = cli_state.debug_server.take() {
@@ -1236,6 +1244,7 @@ mod tests {
 
         let pre_alloc = RebarAllocatorSummary {
             enabled: true,
+            mode: crate::boot_summary::RebarModeSummary::Graphics,
             budget_bytes: 4096 << 20,
             attempts: 5,
             allocs: 2,
@@ -1346,6 +1355,7 @@ mod tests {
                 "fallbacks_small",
                 "fallbacks_va_ceiling",
                 "live_bytes",
+                "mode",
                 "peak_bytes",
                 "retires",
             ]

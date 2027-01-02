@@ -9,7 +9,7 @@ use std::sync::TryLockError;
 use std::sync::atomic::Ordering;
 
 use crate::cmdlist::try_walk_shadow_arenas;
-use crate::exports::GuestVirtualAllocation;
+use crate::exports::{GuestAllocationOrigin, GuestVirtualAllocation};
 use crate::shader_word_store::decompression_totals;
 
 use super::blobs::BlobLedger;
@@ -18,8 +18,8 @@ use super::objects::{PendingFreeWalk, ViewWalk, try_walk_shader_caches};
 use super::overlap;
 use super::resource_textures;
 use super::snapshot::{
-    D3d12MemorySnapshot, DEVICES, DeviceProbe, add_inline_cache, aggregate_inline,
-    count_inside_resources,
+    D3d12MemorySnapshot, DEVICES, DeviceProbe, ImportedGuestWalk, add_inline_cache,
+    aggregate_inline, count_inside_resources,
 };
 
 /// Contended lock reported by [`try_snapshot_memory_ledger`].
@@ -34,6 +34,10 @@ pub struct MemoryLedgerBusy {
 pub type TryVirtualAllocationQuery<'a> =
     dyn Fn(usize) -> Result<Option<GuestVirtualAllocation>, MemoryLedgerBusy> + 'a;
 
+/// Non-blocking guest allocation origin query for the live imported-buffer breakdown.
+pub type TryAllocationOriginQuery<'a> =
+    dyn Fn(usize) -> Result<Option<GuestAllocationOrigin>, MemoryLedgerBusy> + 'a;
+
 /// Non-blocking variant of [`super::snapshot_memory_ledger`].
 ///
 /// Acquires every lock with `try_lock`/`try_read` and returns `Err(MemoryLedgerBusy)` immediately
@@ -42,6 +46,14 @@ pub type TryVirtualAllocationQuery<'a> =
 /// page-state queries are skipped rather than risking a blocking VM lock.
 pub fn try_snapshot_memory_ledger(
     try_query: Option<&TryVirtualAllocationQuery<'_>>,
+) -> Result<D3d12MemorySnapshot, MemoryLedgerBusy> {
+    try_snapshot_memory_ledger_with_origin(try_query, None)
+}
+
+/// Non-blocking variant of [`super::snapshot_memory_ledger_with_origin`].
+pub fn try_snapshot_memory_ledger_with_origin(
+    try_query: Option<&TryVirtualAllocationQuery<'_>>,
+    try_origin_query: Option<&TryAllocationOriginQuery<'_>>,
 ) -> Result<D3d12MemorySnapshot, MemoryLedgerBusy> {
     let busy = |reason: &'static str| MemoryLedgerBusy { reason };
     let devices: Vec<DeviceProbe> = {
@@ -69,6 +81,7 @@ pub fn try_snapshot_memory_ledger(
     };
     let mut inline = Vec::new();
     let mut textures = Vec::new();
+    let mut imports = Vec::new();
     for device in &devices {
         if let Some(baselines) = device.baselines.upgrade() {
             let (linear, tiled) = baselines.bytes();
@@ -77,6 +90,9 @@ pub fn try_snapshot_memory_ledger(
         }
         if let Some(imported) = device.imported_guest_bytes.upgrade() {
             out.imported_guest_bytes += imported.load(Ordering::Relaxed);
+        }
+        if !device.import_ranges.try_collect_guest_imports(&mut imports) {
+            return Err(busy("active_host_imports lock held"));
         }
         if let Some(ledger) = device.resource_textures.upgrade()
             && !ledger.try_collect(&mut textures)
@@ -101,6 +117,15 @@ pub fn try_snapshot_memory_ledger(
         }
         try_add_device_objects(device, &mut out.views, &mut out.pending_free)?;
     }
+    let mut imported_guest = ImportedGuestWalk::default();
+    for &(base, bytes, used_as) in &imports {
+        let origin = match try_origin_query {
+            Some(q) => q(base)?.unwrap_or(GuestAllocationOrigin::Unknown),
+            None => GuestAllocationOrigin::Unknown,
+        };
+        imported_guest.add(bytes, used_as, origin);
+    }
+    out.imported_guest = imported_guest;
     out.inline_textures = aggregate_inline(&inline);
     count_inside_resources(&mut out.inline_textures, &inline, &textures);
     out.resource_textures = resource_textures::aggregate(&textures);

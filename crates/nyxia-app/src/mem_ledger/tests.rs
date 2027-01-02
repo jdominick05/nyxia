@@ -209,6 +209,37 @@ fn unexplained_subtracts_only_commit_counted_categories() {
 }
 
 #[test]
+fn imported_guest_breakdown_fields_emit_mb_without_affecting_unexplained() {
+    const MIB: u64 = 1 << 20;
+    let mut inputs = LedgerInputs::default();
+    inputs.process.private_bytes = Some(100 * MIB);
+    inputs.d3d12.imported_guest.placed_bytes = 2 * MIB;
+    inputs.d3d12.imported_guest.uma_bytes = 3 * MIB;
+    inputs.d3d12.imported_guest.other_use_bytes = 4 * MIB;
+    inputs.d3d12.imported_guest.origin_xmem_va_bytes = 5 * MIB;
+    inputs.d3d12.imported_guest.origin_mem_phys_bytes = 6 * MIB;
+    inputs.d3d12.imported_guest.origin_xmem_def_bytes = 7 * MIB;
+    inputs.d3d12.imported_guest.origin_valloc_bytes = 8 * MIB;
+    inputs.d3d12.imported_guest.origin_other_bytes = 9 * MIB;
+
+    let sample = build_sample(0, &inputs);
+    assert_eq!(sample.unexplained_bytes, Some(100 * MIB as i64));
+    let line = sample.line();
+    for expected in [
+        "imported_placed_mb=2",
+        "imported_uma_mb=3",
+        "imported_other_use_mb=4",
+        "imported_origin_xmem_va_mb=5",
+        "imported_origin_mem_phys_mb=6",
+        "imported_origin_xmem_def_mb=7",
+        "imported_origin_valloc_mb=8",
+        "imported_origin_other_mb=9",
+    ] {
+        assert!(line.contains(expected), "missing {expected} in {line}");
+    }
+}
+
+#[test]
 fn rust_allocations_are_listed_by_size_class() {
     let mut inputs = LedgerInputs::default();
     inputs.rust_heap.bytes[7] = 200;

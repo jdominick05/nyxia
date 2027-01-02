@@ -1280,6 +1280,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
         resource_textures: Arc::downgrade(&upload_tracker.resource_textures),
         baselines: Arc::downgrade(upload_tracker.staging_reaper().baselines()),
         imported_guest_bytes: active_host_imports.guest_import_counter(),
+        import_ranges: active_host_imports.weak_imports(),
         buffer_reaper: Arc::downgrade(&deferred_buffer_reaper),
         texture_reaper: Arc::downgrade(&deferred_texture_reaper),
         view_reaper: Arc::downgrade(&deferred_view_reaper),

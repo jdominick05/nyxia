@@ -38,5 +38,6 @@ pub use self::pins::{VirtualRangePin, VirtualRangePinBatch};
 pub(super) use self::state::VirtualMemoryState;
 pub use self::state::{VirtualAllocationInfo, VirtualMemoryBusy};
 pub use self::types::{
-    GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator, VirtualAllocationOrigin,
+    GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator, RebarEligibilityMode,
+    VirtualAllocationOrigin,
 };

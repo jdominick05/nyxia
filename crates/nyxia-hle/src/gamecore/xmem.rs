@@ -5,7 +5,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use nyxia_os::{ALLOCATION_GRANULARITY, PhysicalMapping, PhysicalSection};
@@ -31,6 +31,252 @@ const XMEM_CLASS_2M_ALIGNMENT: usize = 2 * 1024 * 1024;
 const XMEM_HOOK_TABLE_SYMBOL: &str = "__XMemAllocationHooks__";
 const XMEM_MAX_PAGES_PER_CALL: u64 = 262_144; // 16 GiB physical / 64 KiB page
 const XMEM_DIAG_WARN_CAP: u32 = 32;
+
+// Xbox console-specific VirtualAlloc flags; host backing uses standard Win32 reserve/commit bits.
+const XMEM_VA_MEM_GRAPHICS: u32 = 0x1000_0000;
+const XMEM_VA_MEM_LARGE_PAGES: u32 = 0x2000_0000;
+const XMEM_VA_MEM_TITLE: u32 = 0x4000_0000;
+const XMEM_VA_MEM_4MB_PAGES: u32 = 0x8000_0000;
+
+/// Snapshot of `XMemVirtualAlloc` flag telemetry counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XMemVirtualAllocStatsSnapshot {
+    pub total_calls: u64,
+    pub total_bytes: u64,
+    pub mem_graphics_calls: u64,
+    pub mem_graphics_bytes: u64,
+    pub mem_physical_calls: u64,
+    pub mem_physical_bytes: u64,
+    pub reserve_only_calls: u64,
+    pub reserve_only_bytes: u64,
+    pub commit_calls: u64,
+    pub commit_bytes: u64,
+    pub preferred_nonzero_calls: u64,
+    pub preferred_nonzero_bytes: u64,
+    pub mem_large_pages_calls: u64,
+    pub mem_large_pages_bytes: u64,
+    pub mem_4mb_pages_calls: u64,
+    pub mem_4mb_pages_bytes: u64,
+    pub mem_title_calls: u64,
+    pub mem_title_bytes: u64,
+    pub commit_plain_calls: u64,
+    pub commit_plain_bytes: u64,
+    pub rebar_eligible_calls: u64,
+    pub rebar_eligible_bytes: u64,
+}
+
+impl XMemVirtualAllocStatsSnapshot {
+    /// Component-wise saturating difference (`self - before`) for per-session deltas.
+    #[must_use]
+    pub const fn saturating_sub(self, before: Self) -> Self {
+        Self {
+            total_calls: self.total_calls.saturating_sub(before.total_calls),
+            total_bytes: self.total_bytes.saturating_sub(before.total_bytes),
+            mem_graphics_calls: self
+                .mem_graphics_calls
+                .saturating_sub(before.mem_graphics_calls),
+            mem_graphics_bytes: self
+                .mem_graphics_bytes
+                .saturating_sub(before.mem_graphics_bytes),
+            mem_physical_calls: self
+                .mem_physical_calls
+                .saturating_sub(before.mem_physical_calls),
+            mem_physical_bytes: self
+                .mem_physical_bytes
+                .saturating_sub(before.mem_physical_bytes),
+            reserve_only_calls: self
+                .reserve_only_calls
+                .saturating_sub(before.reserve_only_calls),
+            reserve_only_bytes: self
+                .reserve_only_bytes
+                .saturating_sub(before.reserve_only_bytes),
+            commit_calls: self.commit_calls.saturating_sub(before.commit_calls),
+            commit_bytes: self.commit_bytes.saturating_sub(before.commit_bytes),
+            preferred_nonzero_calls: self
+                .preferred_nonzero_calls
+                .saturating_sub(before.preferred_nonzero_calls),
+            preferred_nonzero_bytes: self
+                .preferred_nonzero_bytes
+                .saturating_sub(before.preferred_nonzero_bytes),
+            mem_large_pages_calls: self
+                .mem_large_pages_calls
+                .saturating_sub(before.mem_large_pages_calls),
+            mem_large_pages_bytes: self
+                .mem_large_pages_bytes
+                .saturating_sub(before.mem_large_pages_bytes),
+            mem_4mb_pages_calls: self
+                .mem_4mb_pages_calls
+                .saturating_sub(before.mem_4mb_pages_calls),
+            mem_4mb_pages_bytes: self
+                .mem_4mb_pages_bytes
+                .saturating_sub(before.mem_4mb_pages_bytes),
+            mem_title_calls: self.mem_title_calls.saturating_sub(before.mem_title_calls),
+            mem_title_bytes: self.mem_title_bytes.saturating_sub(before.mem_title_bytes),
+            commit_plain_calls: self
+                .commit_plain_calls
+                .saturating_sub(before.commit_plain_calls),
+            commit_plain_bytes: self
+                .commit_plain_bytes
+                .saturating_sub(before.commit_plain_bytes),
+            rebar_eligible_calls: self
+                .rebar_eligible_calls
+                .saturating_sub(before.rebar_eligible_calls),
+            rebar_eligible_bytes: self
+                .rebar_eligible_bytes
+                .saturating_sub(before.rebar_eligible_bytes),
+        }
+    }
+}
+
+struct XMemVirtualAllocCounters {
+    total_calls: AtomicU64,
+    total_bytes: AtomicU64,
+    mem_graphics_calls: AtomicU64,
+    mem_graphics_bytes: AtomicU64,
+    mem_physical_calls: AtomicU64,
+    mem_physical_bytes: AtomicU64,
+    reserve_only_calls: AtomicU64,
+    reserve_only_bytes: AtomicU64,
+    commit_calls: AtomicU64,
+    commit_bytes: AtomicU64,
+    preferred_nonzero_calls: AtomicU64,
+    preferred_nonzero_bytes: AtomicU64,
+    mem_large_pages_calls: AtomicU64,
+    mem_large_pages_bytes: AtomicU64,
+    mem_4mb_pages_calls: AtomicU64,
+    mem_4mb_pages_bytes: AtomicU64,
+    mem_title_calls: AtomicU64,
+    mem_title_bytes: AtomicU64,
+    commit_plain_calls: AtomicU64,
+    commit_plain_bytes: AtomicU64,
+    rebar_eligible_calls: AtomicU64,
+    rebar_eligible_bytes: AtomicU64,
+}
+
+impl XMemVirtualAllocCounters {
+    const fn new() -> Self {
+        Self {
+            total_calls: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(0),
+            mem_graphics_calls: AtomicU64::new(0),
+            mem_graphics_bytes: AtomicU64::new(0),
+            mem_physical_calls: AtomicU64::new(0),
+            mem_physical_bytes: AtomicU64::new(0),
+            reserve_only_calls: AtomicU64::new(0),
+            reserve_only_bytes: AtomicU64::new(0),
+            commit_calls: AtomicU64::new(0),
+            commit_bytes: AtomicU64::new(0),
+            preferred_nonzero_calls: AtomicU64::new(0),
+            preferred_nonzero_bytes: AtomicU64::new(0),
+            mem_large_pages_calls: AtomicU64::new(0),
+            mem_large_pages_bytes: AtomicU64::new(0),
+            mem_4mb_pages_calls: AtomicU64::new(0),
+            mem_4mb_pages_bytes: AtomicU64::new(0),
+            mem_title_calls: AtomicU64::new(0),
+            mem_title_bytes: AtomicU64::new(0),
+            commit_plain_calls: AtomicU64::new(0),
+            commit_plain_bytes: AtomicU64::new(0),
+            rebar_eligible_calls: AtomicU64::new(0),
+            rebar_eligible_bytes: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn add_pair(calls: &AtomicU64, bytes: &AtomicU64, size: u64) {
+        calls.fetch_add(1, Ordering::Relaxed);
+        bytes.fetch_add(size, Ordering::Relaxed);
+    }
+
+    fn record(
+        &self,
+        dw_size: usize,
+        fl_allocation_type: u32,
+        preferred: usize,
+        alloc_bits: u32,
+        rebar_eligible: bool,
+    ) {
+        let size = dw_size as u64;
+        let is_graphics = (fl_allocation_type & XMEM_VA_MEM_GRAPHICS) != 0;
+        let is_physical = (fl_allocation_type & MEM_PHYSICAL) != 0;
+        let is_commit = (alloc_bits & MEM_COMMIT) != 0;
+        let is_reserve_only = (alloc_bits & MEM_RESERVE) != 0 && !is_commit;
+
+        Self::add_pair(&self.total_calls, &self.total_bytes, size);
+        if is_graphics {
+            Self::add_pair(&self.mem_graphics_calls, &self.mem_graphics_bytes, size);
+        }
+        if is_physical {
+            Self::add_pair(&self.mem_physical_calls, &self.mem_physical_bytes, size);
+        }
+        if is_reserve_only {
+            Self::add_pair(&self.reserve_only_calls, &self.reserve_only_bytes, size);
+        }
+        if is_commit {
+            Self::add_pair(&self.commit_calls, &self.commit_bytes, size);
+        }
+        if preferred != 0 {
+            Self::add_pair(
+                &self.preferred_nonzero_calls,
+                &self.preferred_nonzero_bytes,
+                size,
+            );
+        }
+        if (fl_allocation_type & XMEM_VA_MEM_LARGE_PAGES) != 0 {
+            Self::add_pair(
+                &self.mem_large_pages_calls,
+                &self.mem_large_pages_bytes,
+                size,
+            );
+        }
+        if (fl_allocation_type & XMEM_VA_MEM_4MB_PAGES) != 0 {
+            Self::add_pair(&self.mem_4mb_pages_calls, &self.mem_4mb_pages_bytes, size);
+        }
+        if (fl_allocation_type & XMEM_VA_MEM_TITLE) != 0 {
+            Self::add_pair(&self.mem_title_calls, &self.mem_title_bytes, size);
+        }
+        if !is_graphics && !is_physical && is_commit && preferred == 0 {
+            Self::add_pair(&self.commit_plain_calls, &self.commit_plain_bytes, size);
+        }
+        if rebar_eligible {
+            Self::add_pair(&self.rebar_eligible_calls, &self.rebar_eligible_bytes, size);
+        }
+    }
+
+    fn snapshot(&self) -> XMemVirtualAllocStatsSnapshot {
+        XMemVirtualAllocStatsSnapshot {
+            total_calls: self.total_calls.load(Ordering::Relaxed),
+            total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            mem_graphics_calls: self.mem_graphics_calls.load(Ordering::Relaxed),
+            mem_graphics_bytes: self.mem_graphics_bytes.load(Ordering::Relaxed),
+            mem_physical_calls: self.mem_physical_calls.load(Ordering::Relaxed),
+            mem_physical_bytes: self.mem_physical_bytes.load(Ordering::Relaxed),
+            reserve_only_calls: self.reserve_only_calls.load(Ordering::Relaxed),
+            reserve_only_bytes: self.reserve_only_bytes.load(Ordering::Relaxed),
+            commit_calls: self.commit_calls.load(Ordering::Relaxed),
+            commit_bytes: self.commit_bytes.load(Ordering::Relaxed),
+            preferred_nonzero_calls: self.preferred_nonzero_calls.load(Ordering::Relaxed),
+            preferred_nonzero_bytes: self.preferred_nonzero_bytes.load(Ordering::Relaxed),
+            mem_large_pages_calls: self.mem_large_pages_calls.load(Ordering::Relaxed),
+            mem_large_pages_bytes: self.mem_large_pages_bytes.load(Ordering::Relaxed),
+            mem_4mb_pages_calls: self.mem_4mb_pages_calls.load(Ordering::Relaxed),
+            mem_4mb_pages_bytes: self.mem_4mb_pages_bytes.load(Ordering::Relaxed),
+            mem_title_calls: self.mem_title_calls.load(Ordering::Relaxed),
+            mem_title_bytes: self.mem_title_bytes.load(Ordering::Relaxed),
+            commit_plain_calls: self.commit_plain_calls.load(Ordering::Relaxed),
+            commit_plain_bytes: self.commit_plain_bytes.load(Ordering::Relaxed),
+            rebar_eligible_calls: self.rebar_eligible_calls.load(Ordering::Relaxed),
+            rebar_eligible_bytes: self.rebar_eligible_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static XMEM_VIRTUAL_ALLOC_STATS: XMemVirtualAllocCounters = XMemVirtualAllocCounters::new();
+
+/// Snapshot process-wide `XMemVirtualAlloc` flag telemetry counters (lock-free, `Relaxed`).
+#[must_use]
+pub fn xmem_virtual_alloc_stats() -> XMemVirtualAllocStatsSnapshot {
+    XMEM_VIRTUAL_ALLOC_STATS.snapshot()
+}
 
 static XMEM_DIAG_WARN_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -1834,12 +2080,6 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
     xmem_flags: u64,
     fl_protect: u32,
 ) -> *mut c_void {
-    // Xbox console-specific VirtualAlloc flags; host backing uses standard Win32 reserve/commit bits.
-    const MEM_GRAPHICS: u32 = 0x1000_0000;
-    const MEM_LARGE_PAGES: u32 = 0x2000_0000;
-    const MEM_TITLE: u32 = 0x4000_0000;
-    const MEM_4MB_PAGES: u32 = 0x8000_0000;
-
     let preferred = if lp_address.is_null() {
         0
     } else {
@@ -1859,6 +2099,13 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
     }
 
     if (fl_allocation_type & MEM_REPLACE_PLACEHOLDER) != 0 {
+        XMEM_VIRTUAL_ALLOC_STATS.record(
+            dw_size,
+            fl_allocation_type,
+            preferred,
+            fl_allocation_type & (MEM_RESERVE | MEM_COMMIT),
+            false,
+        );
         let Some(ctx) = KernelContext::current() else {
             set_last_error(ERROR_INVALID_PARAMETER);
             trace_xmem_virtual_alloc(
@@ -1903,6 +2150,13 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
     }
 
     if (fl_allocation_type & MEM_RESERVE_PLACEHOLDER) != 0 {
+        XMEM_VIRTUAL_ALLOC_STATS.record(
+            dw_size,
+            fl_allocation_type,
+            preferred,
+            fl_allocation_type & (MEM_RESERVE | MEM_COMMIT),
+            false,
+        );
         if (fl_allocation_type & MEM_RESERVE) == 0 || (fl_allocation_type & MEM_COMMIT) != 0 {
             set_last_error(ERROR_INVALID_PARAMETER);
             trace_xmem_virtual_alloc(
@@ -1944,6 +2198,13 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
         && (fl_allocation_type & MEM_COMMIT) == 0
         && let Some(ctx) = KernelContext::current()
     {
+        XMEM_VIRTUAL_ALLOC_STATS.record(
+            dw_size,
+            fl_allocation_type,
+            preferred,
+            fl_allocation_type & (MEM_RESERVE | MEM_COMMIT),
+            false,
+        );
         let ptr = ctx.virtual_alloc_physical(preferred, dw_size, xmem_flags);
         trace_xmem_virtual_alloc(
             preferred,
@@ -1956,9 +2217,11 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
         return ptr as *mut c_void;
     }
 
-    let is_graphics = (fl_allocation_type & MEM_GRAPHICS) != 0;
+    let is_graphics = (fl_allocation_type & XMEM_VA_MEM_GRAPHICS) != 0;
     let is_physical = (fl_allocation_type & MEM_PHYSICAL) != 0;
-    let _console_flags = fl_allocation_type & (MEM_LARGE_PAGES | MEM_TITLE | MEM_4MB_PAGES);
+    let has_console_hint =
+        (fl_allocation_type & (XMEM_VA_MEM_LARGE_PAGES | XMEM_VA_MEM_TITLE | XMEM_VA_MEM_4MB_PAGES))
+            != 0;
     let raw_alloc_bits = fl_allocation_type & (MEM_RESERVE | MEM_COMMIT);
     let alloc_bits = if raw_alloc_bits == 0 {
         MEM_RESERVE | MEM_COMMIT
@@ -1970,12 +2233,23 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
     let mut had_kernel_ctx = false;
     if let Some(ctx) = KernelContext::current() {
         had_kernel_ctx = true;
-        // Never route MEM_PHYSICAL (even with MEM_COMMIT) or reserve-only MEM_GRAPHICS
+        // Never route MEM_PHYSICAL (even with MEM_COMMIT) or reserve-only allocations
         // to ExternalGpuHeap, whose slabs are eagerly backed and reported as committed.
-        if is_graphics
-            && !is_physical
-            && (alloc_bits & MEM_COMMIT) != 0
-            && preferred == 0
+        let rebar_eligible = ctx.rebar_eligibility_mode().is_eligible(
+            is_graphics,
+            is_physical,
+            alloc_bits,
+            has_console_hint,
+            preferred,
+        );
+        XMEM_VIRTUAL_ALLOC_STATS.record(
+            dw_size,
+            fl_allocation_type,
+            preferred,
+            alloc_bits,
+            rebar_eligible,
+        );
+        if rebar_eligible
             && let Some(ptr) = ctx.virtual_alloc_graphics(preferred, dw_size, alloc_bits, prot)
         {
             trace_xmem_virtual_alloc(
@@ -2017,6 +2291,14 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
             );
             return std::ptr::null_mut();
         }
+    } else {
+        XMEM_VIRTUAL_ALLOC_STATS.record(
+            dw_size,
+            fl_allocation_type,
+            preferred,
+            alloc_bits,
+            false,
+        );
     }
     // Fallback to tracked XMem allocation without `XMemAlloc` trace double-logging.
     let ptr = xmem_alloc_default(dw_size, 0, None);
@@ -2475,5 +2757,63 @@ mod logical_extent_tests {
         }
         assert!(xmem_free_default(ptr, 0, None));
         assert!(!xmem_free_default(ptr, 0, None));
+    }
+
+    #[test]
+    fn xmem_virtual_alloc_counters_track_every_flag_bucket_exactly() {
+        let counters = XMemVirtualAllocCounters::new();
+        // Graphics + commit, preferred=0, rebar-eligible.
+        counters.record(
+            100,
+            XMEM_VA_MEM_GRAPHICS | MEM_RESERVE | MEM_COMMIT,
+            0,
+            MEM_RESERVE | MEM_COMMIT,
+            true,
+        );
+        // Physical reserve-only.
+        counters.record(200, MEM_PHYSICAL | MEM_RESERVE, 0, MEM_RESERVE, false);
+        // Plain commit with preferred != 0 (excluded from commit_plain).
+        counters.record(300, MEM_COMMIT, 0x1000, MEM_COMMIT, false);
+        // Plain commit with large pages + title hints, preferred=0.
+        counters.record(
+            400,
+            XMEM_VA_MEM_LARGE_PAGES | XMEM_VA_MEM_TITLE | MEM_RESERVE | MEM_COMMIT,
+            0,
+            MEM_RESERVE | MEM_COMMIT,
+            false,
+        );
+        // 4MB pages reserve-only.
+        counters.record(
+            500,
+            XMEM_VA_MEM_4MB_PAGES | MEM_RESERVE,
+            0,
+            MEM_RESERVE,
+            false,
+        );
+
+        let snap = counters.snapshot();
+        assert_eq!((snap.total_calls, snap.total_bytes), (5, 1500));
+        assert_eq!((snap.mem_graphics_calls, snap.mem_graphics_bytes), (1, 100));
+        assert_eq!((snap.mem_physical_calls, snap.mem_physical_bytes), (1, 200));
+        assert_eq!((snap.reserve_only_calls, snap.reserve_only_bytes), (2, 700));
+        assert_eq!((snap.commit_calls, snap.commit_bytes), (3, 800));
+        assert_eq!(
+            (snap.preferred_nonzero_calls, snap.preferred_nonzero_bytes),
+            (1, 300)
+        );
+        assert_eq!(
+            (snap.mem_large_pages_calls, snap.mem_large_pages_bytes),
+            (1, 400)
+        );
+        assert_eq!(
+            (snap.mem_4mb_pages_calls, snap.mem_4mb_pages_bytes),
+            (1, 500)
+        );
+        assert_eq!((snap.mem_title_calls, snap.mem_title_bytes), (1, 400));
+        assert_eq!((snap.commit_plain_calls, snap.commit_plain_bytes), (1, 400));
+        assert_eq!(
+            (snap.rebar_eligible_calls, snap.rebar_eligible_bytes),
+            (1, 100)
+        );
     }
 }

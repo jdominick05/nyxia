@@ -303,6 +303,29 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         ("section_committed_bytes", i.sections.committed_bytes),
         ("section_mapped_bytes", i.sections.mapped_bytes),
         ("imported_guest_bytes", d.imported_guest_bytes),
+        ("imported_placed_bytes", d.imported_guest.placed_bytes),
+        ("imported_uma_bytes", d.imported_guest.uma_bytes),
+        ("imported_other_use_bytes", d.imported_guest.other_use_bytes),
+        (
+            "imported_origin_xmem_va_bytes",
+            d.imported_guest.origin_xmem_va_bytes,
+        ),
+        (
+            "imported_origin_mem_phys_bytes",
+            d.imported_guest.origin_mem_phys_bytes,
+        ),
+        (
+            "imported_origin_xmem_def_bytes",
+            d.imported_guest.origin_xmem_def_bytes,
+        ),
+        (
+            "imported_origin_valloc_bytes",
+            d.imported_guest.origin_valloc_bytes,
+        ),
+        (
+            "imported_origin_other_bytes",
+            d.imported_guest.origin_other_bytes,
+        ),
         (
             "import_pin_rejected_frees_count",
             g.import_pin_rejected_frees,

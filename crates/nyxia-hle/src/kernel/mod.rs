@@ -16,7 +16,7 @@ pub(crate) use self::fs::{
 };
 pub use self::memory::{
     BackingAlias, GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator,
-    PhysicalPageMappingOp, PhysicalPageMappingOutcome, VirtualAllocationInfo,
+    PhysicalPageMappingOp, PhysicalPageMappingOutcome, RebarEligibilityMode, VirtualAllocationInfo,
     VirtualAllocationOrigin, VirtualMemoryBusy, VirtualRangePin, VirtualRangePinBatch,
 };
 pub(crate) use self::memory::{Check, GuestCharge, PhysicalChange, detached_ledger};
@@ -319,6 +319,7 @@ pub struct KernelContext {
     /// Shared handle to `virtual_memory.ledger` for lock-free [`Self::guest_memory_ledger`].
     guest_ledger: Arc<GuestMemoryLedger>,
     gpu_heap_allocator: OnceLock<Arc<dyn GuestGpuHeapAllocator>>,
+    rebar_eligibility_mode: AtomicU8,
     modules: ModuleManager,
     tls: TlsManager,
     heap: HeapManager,
@@ -807,6 +808,7 @@ impl KernelContext {
             virtual_memory: RwLock::new(virtual_memory),
             guest_ledger,
             gpu_heap_allocator: OnceLock::new(),
+            rebar_eligibility_mode: AtomicU8::new(RebarEligibilityMode::Graphics as u8),
             modules,
             tls: TlsManager::default(),
             heap: HeapManager::new(),

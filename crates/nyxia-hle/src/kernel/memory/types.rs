@@ -7,6 +7,77 @@ use std::sync::Arc;
 /// this ceiling (`base + size <= GUEST_VA_LIMIT_40BIT`).
 pub const GUEST_VA_LIMIT_40BIT: u64 = 1u64 << 40;
 
+/// Eligibility mode controlling which committed `XMemVirtualAlloc` calls may route to
+/// [`GuestGpuHeapAllocator`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RebarEligibilityMode {
+    /// Default: `MEM_GRAPHICS` only (non-physical, `MEM_COMMIT`, `preferred == 0`).
+    #[default]
+    Graphics = 0,
+    /// `MEM_GRAPHICS` or console page/title hints (`MEM_LARGE_PAGES | MEM_4MB_PAGES | MEM_TITLE`).
+    Wide = 1,
+    /// All non-physical committed `XMemVirtualAlloc` calls with `preferred == 0`.
+    All = 2,
+}
+
+impl RebarEligibilityMode {
+    /// Stable lowercase token suitable for environment parsing and telemetry.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Graphics => "graphics",
+            Self::Wide => "wide",
+            Self::All => "all",
+        }
+    }
+
+    /// Parse a case-insensitive mode name (`graphics`, `wide`, `all`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("graphics") {
+            Some(Self::Graphics)
+        } else if trimmed.eq_ignore_ascii_case("wide") {
+            Some(Self::Wide)
+        } else if trimmed.eq_ignore_ascii_case("all") {
+            Some(Self::All)
+        } else {
+            None
+        }
+    }
+
+    /// Decode a stored `u8` tag (unknown values fail closed to [`Self::Graphics`]).
+    #[must_use]
+    pub const fn from_u8(tag: u8) -> Self {
+        match tag {
+            1 => Self::Wide,
+            2 => Self::All,
+            _ => Self::Graphics,
+        }
+    }
+
+    /// Evaluate whether an `XMemVirtualAlloc` call is eligible to enter `virtual_alloc_graphics`.
+    #[must_use]
+    pub const fn is_eligible(
+        self,
+        is_graphics: bool,
+        is_physical: bool,
+        alloc_bits: u32,
+        has_console_hint: bool,
+        preferred: usize,
+    ) -> bool {
+        if is_physical || (alloc_bits & crate::kernel::MEM_COMMIT) == 0 || preferred != 0 {
+            return false;
+        }
+        match self {
+            Self::Graphics => is_graphics,
+            Self::Wide => is_graphics || has_console_hint,
+            Self::All => true,
+        }
+    }
+}
+
 /// Descriptor for a guest-visible GPU-coherent heap slab returned by [`GuestGpuHeapAllocator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuHeapAllocation {

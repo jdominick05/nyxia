@@ -90,10 +90,11 @@ pub use upload::{
 };
 pub(crate) use upload::{
     CommittedReadableRuns, DeferredInlineTextureReaper, GuestAllocation, GuestVaSync,
-    UploadFlushOutcome, coalesce_dirty_pages, collect_committed_readable_runs_in,
-    committed_readable_prefix_len, committed_readable_runs, has_any_committed_readable_guest_byte,
-    is_committed_readable_guest_range, is_committed_writable_guest_range,
-    is_readable_page_protection, normalize_written_range, range_touches_physical_allocation,
+    UploadFlushOutcome, WeakHostImportRegistry, coalesce_dirty_pages,
+    collect_committed_readable_runs_in, committed_readable_prefix_len, committed_readable_runs,
+    has_any_committed_readable_guest_byte, is_committed_readable_guest_range,
+    is_committed_writable_guest_range, is_readable_page_protection, normalize_written_range,
+    range_touches_physical_allocation,
 };
 use upload::{ShadowBacking, ShadowBuffer, merge_spans, union_range};
 pub(crate) use upload_buckets::TrackerBinding;

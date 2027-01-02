@@ -73,6 +73,22 @@ impl KernelContext {
         self.gpu_heap_allocator.get()
     }
 
+    /// Set the opt-in [`RebarEligibilityMode`] controlling which committed `XMemVirtualAlloc`
+    /// calls may route into [`Self::virtual_alloc_graphics`].
+    pub fn set_rebar_eligibility_mode(&self, mode: super::types::RebarEligibilityMode) {
+        self.rebar_eligibility_mode
+            .store(mode as u8, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Return the currently configured [`RebarEligibilityMode`].
+    #[must_use]
+    pub fn rebar_eligibility_mode(&self) -> super::types::RebarEligibilityMode {
+        super::types::RebarEligibilityMode::from_u8(
+            self.rebar_eligibility_mode
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
     /// Attempt to satisfy a `MEM_GRAPHICS` virtual allocation from the installed
     /// [`GuestGpuHeapAllocator`].
     ///

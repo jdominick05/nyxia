@@ -56,8 +56,8 @@ pub use exception_dispatch::{
 pub use exports::{ExportKey, ExportRegistry, normalize_module_name};
 pub use gamecore::{
     GuestLogicalExtent, GuestLogicalExtentSource, XMemTitleHookAllocOutcome,
-    query_xmem_logical_extent, register_gamecore_exports, xmem_alloc_guest,
-    xmem_alloc_through_title_hooks, xmem_free_guest,
+    XMemVirtualAllocStatsSnapshot, query_xmem_logical_extent, register_gamecore_exports,
+    xmem_alloc_guest, xmem_alloc_through_title_hooks, xmem_free_guest, xmem_virtual_alloc_stats,
 };
 pub use gdk::{
     DEFAULT_USER_GAMERTAG, DEFAULT_USER_LOCAL_ID, DEFAULT_USER_XUID, GameSaveBlobSummary,
@@ -76,10 +76,10 @@ pub use handles::{
 pub use heap::{HEAP_ALIGNMENT, HEAP_ZERO_MEMORY, HeapManager};
 pub use kernel::{
     GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestEntryOutcome, GuestGpuHeapAllocator,
-    KernelContext, KernelGuard, UnhandledExceptionFilterState, VirtualAllocationInfo,
-    VirtualAllocationOrigin, VirtualMemoryBusy, XInputCapabilities, XInputGamepad, XInputState,
-    XInputVibration, active_unhandled_exception_filter_state, register_kernel_exports,
-    run_guest_entry_catching_faults, translate_guest_path,
+    KernelContext, KernelGuard, RebarEligibilityMode, UnhandledExceptionFilterState,
+    VirtualAllocationInfo, VirtualAllocationOrigin, VirtualMemoryBusy, XInputCapabilities,
+    XInputGamepad, XInputState, XInputVibration, active_unhandled_exception_filter_state,
+    register_kernel_exports, run_guest_entry_catching_faults, translate_guest_path,
 };
 pub use kernel::{GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot};
 pub use loader::{LoadOptions, LoadedImage, PeLoader};
