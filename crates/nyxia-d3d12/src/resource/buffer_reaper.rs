@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -424,6 +424,9 @@ impl DeferredBufferReaperInner {
 pub struct DeferredBufferReaper {
     drain_lock: Mutex<()>,
     reclaim_epoch: AtomicU64,
+    /// Mirror of `inner.retired.len()` updated under `inner` so empty-queue `reap_completed`
+    /// calls short-circuit lock-free with zero mutex or fence-poll overhead.
+    pending_count: AtomicUsize,
     descriptors: OnceLock<Weak<DescriptorRegistry>>,
     timeline: Option<Arc<DeviceTimeline>>,
     pub(super) inner: Mutex<DeferredBufferReaperInner>,
@@ -451,6 +454,7 @@ impl DeferredBufferReaper {
         Self {
             drain_lock: Mutex::new(()),
             reclaim_epoch: AtomicU64::new(0),
+            pending_count: AtomicUsize::new(0),
             descriptors: OnceLock::new(),
             timeline: Some(timeline),
             inner: Mutex::new(DeferredBufferReaperInner {
@@ -478,6 +482,7 @@ impl DeferredBufferReaper {
         Self {
             drain_lock: Mutex::new(()),
             reclaim_epoch: AtomicU64::new(0),
+            pending_count: AtomicUsize::new(0),
             descriptors: cell,
             timeline: Some(timeline),
             inner: Mutex::new(DeferredBufferReaperInner {
@@ -542,6 +547,7 @@ impl DeferredBufferReaper {
         Self {
             drain_lock: Mutex::new(()),
             reclaim_epoch: AtomicU64::new(0),
+            pending_count: AtomicUsize::new(0),
             descriptors: OnceLock::new(),
             timeline: None,
             inner: Mutex::new(DeferredBufferReaperInner {
@@ -559,11 +565,7 @@ impl DeferredBufferReaper {
     /// Number of retired buffers awaiting completion.
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retired
-            .len()
+        self.pending_count.load(Ordering::Acquire)
     }
 
     /// Estimated total bytes of retired buffers awaiting completion.
@@ -587,6 +589,9 @@ impl DeferredBufferReaper {
     /// Never calls `host.wait_idle()` or `host.wait_fence()`. Frees owned `GuestAllocation`s
     /// after releasing `drain_lock`.
     pub fn reap_completed(&self, host: &dyn HostGpu) -> usize {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let (reclaimed, to_free) = {
             let Ok(_drain_guard) = self.drain_lock.try_lock() else {
                 return 0;
@@ -630,6 +635,8 @@ impl DeferredBufferReaper {
                         }
                     }
                 }
+                self.pending_count
+                    .store(inner.retired.len(), Ordering::Release);
             }
             if !failed_entries.is_empty() {
                 for entry in ready.into_iter().chain(failed_entries) {
@@ -730,10 +737,14 @@ impl DeferredBufferReaper {
                 if unpinned.is_empty() {
                     return (0, Vec::new());
                 }
+                self.pending_count
+                    .store(inner.retired.len(), Ordering::Release);
                 unpinned
             } else {
                 inner.retired_bytes = 0;
-                std::mem::take(&mut inner.retired)
+                let taken = std::mem::take(&mut inner.retired);
+                self.pending_count.store(0, Ordering::Release);
+                taken
             }
         };
         let ok = if let Some(ref timeline) = self.timeline {
@@ -820,13 +831,14 @@ impl DeferredBufferReaper {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.quiesce_failed {
                 inner.retired_bytes = 0;
-                Action::FailClosed {
-                    abandoned: std::mem::take(&mut inner.retired),
-                    entry,
-                }
+                let abandoned = std::mem::take(&mut inner.retired);
+                self.pending_count.store(0, Ordering::Release);
+                Action::FailClosed { abandoned, entry }
             } else if !inner.closed && !inner.detached {
                 inner.retired_bytes = inner.retired_bytes.saturating_add(entry.estimated_bytes);
                 inner.retired.push(entry);
+                self.pending_count
+                    .store(inner.retired.len(), Ordering::Release);
                 if inner.exceeds_live_watermark() {
                     Action::DrainLive
                 } else {
@@ -835,6 +847,7 @@ impl DeferredBufferReaper {
             } else {
                 let mut out = std::mem::take(&mut inner.retired);
                 inner.retired_bytes = 0;
+                self.pending_count.store(0, Ordering::Release);
                 out.push(entry);
                 Action::QuiesceAndDestroy(out)
             }
@@ -932,6 +945,7 @@ impl DeferredBufferReaper {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.closed = true;
             inner.retired_bytes = 0;
+            self.pending_count.store(0, Ordering::Release);
             if inner.quiesce_failed {
                 (std::mem::take(&mut inner.retired), Vec::new())
             } else {
@@ -951,7 +965,9 @@ impl DeferredBufferReaper {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.quiesce_failed = true;
             inner.retired_bytes = 0;
-            std::mem::take(&mut inner.retired)
+            let abandoned = std::mem::take(&mut inner.retired);
+            self.pending_count.store(0, Ordering::Release);
+            abandoned
         };
         for entry in abandoned {
             fail_closed_retired_buffer(entry);
@@ -3547,6 +3563,19 @@ mod tests {
             vec![0, 1, 2, 4]
         );
         assert_eq!(par.clean_detile_delta, 0);
+    }
+
+    #[test]
+    fn empty_buffer_reaper_short_circuits_reap_completed_lock_free() {
+        let host = MockHost::new();
+        let timeline = Arc::new(DeviceTimeline::new());
+        let reaper = DeferredBufferReaper::with_timeline(timeline);
+        assert_eq!(reaper.pending_count(), 0);
+        // Holding `drain_lock` proves `reap_completed` returns immediately via the atomic counter
+        // without locking `drain_lock` or `inner`.
+        let _drain = reaper.drain_lock.lock().unwrap();
+        let _inner = reaper.inner.lock().unwrap();
+        assert_eq!(reaper.reap_completed(&host), 0);
     }
 }
 

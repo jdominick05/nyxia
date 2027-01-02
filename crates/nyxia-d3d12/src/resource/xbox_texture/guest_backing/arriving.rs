@@ -429,7 +429,7 @@ impl XboxTextureGuestBacking {
     }
 
     /// Whether guest memory holds something of `level` that was not sent. `false` when less of
-    /// it is committed now than was sent.
+    /// it is committed now than was sent or the previously sent covering range overflows.
     pub(super) fn holds_unsent(
         &self,
         st: &XboxTextureUploadState,
@@ -441,7 +441,7 @@ impl XboxTextureGuestBacking {
             return true;
         };
         let Some(whole) = self.tiled_covering_byte_range(level, self.layout.total_size) else {
-            return true;
+            return false;
         };
         let cur_len = guest_bytes.committed_bytes_in(&whole);
         if cur_len > len {
@@ -462,6 +462,23 @@ impl XboxTextureGuestBacking {
             || self.map_count.load(Ordering::Acquire) > 0
         {
             return None;
+        }
+        if self.has_pending.load(Ordering::Acquire)
+            && self.clean_submit_streak() < super::LINEAR_COLD_STREAK_THRESHOLD
+        {
+            let sub_count = self.layout.subresources.len();
+            let all_hot_pending = {
+                let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+                sub_count > 0
+                    && st.pending_unpopulated.len() >= sub_count
+                    && (0..sub_count).all(|level| {
+                        st.uploaded_hashes.get(level).copied().flatten().is_none()
+                            && st.pending_unpopulated.contains(&level)
+                    })
+            };
+            if all_hot_pending {
+                return Some((0, false));
+            }
         }
         let Some(pinned) = self.pin_readable_guest_bytes() else {
             return Some((0, false));
@@ -488,8 +505,7 @@ impl XboxTextureGuestBacking {
                 }
                 continue;
             }
-            if !self.given_back(&st, level, &guest_bytes)
-                && self.holds_unsent(&st, level, &guest_bytes, &mut hashes)
+            if self.holds_unsent(&st, level, &guest_bytes, &mut hashes)
                 && self.subresource_has_nonzero_guest(&guest_bytes, level)
             {
                 return Some((hashes.bytes, true));

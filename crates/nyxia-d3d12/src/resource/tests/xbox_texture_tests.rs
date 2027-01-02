@@ -5773,3 +5773,143 @@ fn pin_readable_guest_bytes_uses_single_lock_batched_callback_and_falls_back_cle
     drop(pinned_adj);
     assert_eq!(active.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn pin_readable_guest_len_uses_batched_fast_path_and_falls_back_on_uncoalesced_runs() {
+    use crate::exports::{GuestMemoryPinner, GuestVirtualAllocation, PinnedReadableRun};
+    use crate::types::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use std::sync::atomic::AtomicUsize;
+
+    struct NoopPin(Arc<AtomicUsize>);
+    impl GuestMemoryPin for NoopPin {}
+    impl Drop for NoopPin {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    struct BatchedLenPinner {
+        active: Arc<AtomicUsize>,
+        batched_calls: Arc<AtomicUsize>,
+        pin_calls: Arc<AtomicUsize>,
+        runs: Vec<(usize, usize)>,
+    }
+    impl GuestMemoryPinner for BatchedLenPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.pin_calls.fetch_add(1, Ordering::AcqRel);
+            self.active.fetch_add(1, Ordering::AcqRel);
+            Some(Box::new(NoopPin(Arc::clone(&self.active))))
+        }
+        fn query_and_pin_readable_runs(
+            &self,
+            _range_start: usize,
+            _range_end: usize,
+            _align_base: usize,
+            _align_step: usize,
+            _max_steps: usize,
+        ) -> Option<Vec<PinnedReadableRun>> {
+            self.batched_calls.fetch_add(1, Ordering::AcqRel);
+            let mut out = Vec::with_capacity(self.runs.len());
+            for &(addr, len) in &self.runs {
+                self.active.fetch_add(1, Ordering::AcqRel);
+                out.push((
+                    addr,
+                    len,
+                    Box::new(NoopPin(Arc::clone(&self.active))) as Box<dyn GuestMemoryPin>,
+                ));
+            }
+            Some(out)
+        }
+    }
+
+    let rd = make_tex_desc(
+        32,
+        16,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let total = layout.total_size;
+    assert!(total >= 2);
+    let split = total / 2;
+    let guest = vec![0u8; total];
+    let base = guest.as_ptr() as usize;
+    let query_calls = Arc::new(AtomicUsize::new(0));
+    let qc = Arc::clone(&query_calls);
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        qc.fetch_add(1, Ordering::AcqRel);
+        (addr >= base && addr < base + total).then_some(GuestVirtualAllocation {
+            allocation_base: base,
+            allocation_size: total,
+            region_base: base,
+            region_size: total,
+            committed: true,
+            protection: 0x04,
+            is_physical: false,
+        })
+    });
+
+    // 1. Single-lock batched happy path: 1 batched call, 0 fallback queries, 0 pin_readable calls.
+    let active = Arc::new(AtomicUsize::new(0));
+    let batched_calls = Arc::new(AtomicUsize::new(0));
+    let pin_calls = Arc::new(AtomicUsize::new(0));
+    let backing_fast = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(10, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedLenPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        runs: vec![(base, total)],
+    })));
+    let (len, pin) = backing_fast
+        .pin_readable_guest_len()
+        .expect("single-lock batched linear pin");
+    assert_eq!(len, total);
+    assert_eq!(batched_calls.load(Ordering::Acquire), 1);
+    assert_eq!(query_calls.load(Ordering::Acquire), 0);
+    assert_eq!(pin_calls.load(Ordering::Acquire), 0);
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    drop(pin);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // 2. Non-coalesced adjacent runs for a linear texture: drops batched pins and falls through to
+    //    readable_guest_len + pin_readable + re-verify.
+    let active_fb = Arc::new(AtomicUsize::new(0));
+    let batched_fb = Arc::new(AtomicUsize::new(0));
+    let pin_fb = Arc::new(AtomicUsize::new(0));
+    query_calls.store(0, Ordering::Release);
+    let backing_fb = XboxTextureGuestBacking::new(
+        base,
+        layout,
+        query,
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(11, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedLenPinner {
+        active: Arc::clone(&active_fb),
+        batched_calls: Arc::clone(&batched_fb),
+        pin_calls: Arc::clone(&pin_fb),
+        runs: vec![(base, split), (base + split, total - split)],
+    })));
+    let (len_fb, pin_fb_guard) = backing_fb
+        .pin_readable_guest_len()
+        .expect("fallback pin should succeed on non-coalesced adjacent runs");
+    assert_eq!(len_fb, total);
+    assert_eq!(batched_fb.load(Ordering::Acquire), 1);
+    assert_eq!(pin_fb.load(Ordering::Acquire), 1);
+    assert!(query_calls.load(Ordering::Acquire) >= 2);
+    assert_eq!(active_fb.load(Ordering::Acquire), 1);
+    drop(pin_fb_guard);
+    assert_eq!(active_fb.load(Ordering::Acquire), 0);
+}

@@ -251,6 +251,18 @@ fn read_scheduled_value(
     }
 }
 
+fn read_full_scheduled_value(
+    words: &HashMap<u64, (u32, u64)>,
+    wait: PendingValueWait,
+) -> Option<u64> {
+    if !wait.is_64 {
+        return words.get(&wait.address).map(|&(v, _)| u64::from(v));
+    }
+    let lo = words.get(&wait.address).map(|&(v, _)| v)?;
+    let hi = words.get(&wait.address.wrapping_add(4)).map(|&(v, _)| v)?;
+    Some(u64::from(lo) | (u64::from(hi) << 32))
+}
+
 /// Evaluate whether `wait` is satisfied given tracked scheduled BOP words and optional verified
 /// guest RAM reads.
 pub(crate) fn is_value_wait_satisfied(
@@ -267,6 +279,22 @@ pub(crate) fn is_value_wait_satisfied(
     } else {
         u64::from(wait.value as u32)
     };
+    // Short-circuit against fully tracked scheduled BOP words before touching `va_query` or
+    // `pinner` so resolved waits never pay guest-RAM `VirtualQuery` + pin overhead.
+    if let Some(v) = read_full_scheduled_value(words, wait) {
+        let satisfied = eval_value_compare(v, wait.compare_op, expected);
+        if satisfied || !matches!(wait.compare_op, 5 | 7) {
+            return satisfied;
+        }
+        // Monotonic Greater / GreaterEqual where scheduled did not yet satisfy: fall back to
+        // guest RAM to see whether the CPU already wrote a value meeting `expected`.
+        let guest_ram = if wait.is_64 {
+            read_verified_guest_u64(wait.address, va_query, pinner)
+        } else {
+            read_verified_guest_u32(wait.address, va_query, pinner).map(u64::from)
+        };
+        return guest_ram.is_some_and(|g| eval_value_compare(g, wait.compare_op, expected));
+    }
     let guest_ram = if wait.is_64 {
         read_verified_guest_u64(wait.address, va_query, pinner)
     } else {
