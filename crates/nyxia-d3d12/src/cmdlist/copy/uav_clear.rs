@@ -1,7 +1,9 @@
 //! Unordered-access view clear handlers (`ClearUnorderedAccessViewUint`, `ClearUnorderedAccessViewFloat`).
 
 use crate::heap::{CpuDescriptorSlot, UavTextureSubresource, decode_gpu_handle};
-use crate::resource::{BufferHandleResolution, DirtyState, ID3D12Resource, ResourceHandle};
+use crate::resource::{
+    BufferHandleResolution, BufferSubrangeResolution, DirtyState, ID3D12Resource, ResourceHandle,
+};
 use crate::trace::{DepthUavSyncDiag, is_depth_uav_sync_target, trace_depth_uav_sync_op};
 use crate::types::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -202,39 +204,72 @@ unsafe fn record_clear_uav(
 
     match (uav_slot, res.state.inner.handle) {
         (UavSlot::Buffer(bv), ResourceHandle::Buffer(_)) => {
-            let resolved = match res.state.inner.try_buffer_handle_fast() {
-                Some(Ok(h)) => h,
-                Some(Err(())) => {
-                    drop(rec);
-                    let (again, found) = 'found: {
-                        for _ in 0..3 {
-                            if !matches!(
-                                res.state.inner.resolve_buffer_handle(op),
-                                BufferHandleResolution::Ready(_)
-                            ) {
-                                break;
+            let buf_size = res.state.inner.desc.width;
+            let named = buffer_view_meta.and_then(|meta| {
+                guest_view_range(
+                    meta.guest_va,
+                    meta.size,
+                    res.state.inner.gpu_address,
+                    buf_size,
+                )
+            });
+            let subrange_hint = named.or_else(|| {
+                (bv.size > 0 && bv.address >= res.state.inner.gpu_address).then(|| {
+                    let off = bv.address - res.state.inner.gpu_address;
+                    (off, bv.size.min(buf_size.saturating_sub(off)))
+                })
+            });
+            let (resolved_buf, resolved_host_off, span_base_rel) =
+                match res.state.inner.try_buffer_handle_fast() {
+                    Some(Ok(h)) => (h.buf_id, h.host_offset, 0u64),
+                    Some(Err(())) => {
+                        let mut pinned_epoch = rec.recording_epoch;
+                        drop(rec);
+                        let (again, found) = 'found: {
+                            for _ in 0..3 {
+                                let sub_result = if let Some((off, len)) = subrange_hint {
+                                    match res.state.inner.resolve_buffer_subrange(off, len, op) {
+                                        BufferSubrangeResolution::Ready(sub) => {
+                                            Some((sub.buf_id, sub.host_offset, off))
+                                        }
+                                        BufferSubrangeResolution::NotBuffer
+                                        | BufferSubrangeResolution::Refused(_) => break,
+                                    }
+                                } else {
+                                    match res.state.inner.resolve_buffer_handle(op) {
+                                        BufferHandleResolution::Ready(_) => None,
+                                        BufferHandleResolution::NotBuffer
+                                        | BufferHandleResolution::Refused(_) => break,
+                                    }
+                                };
+                                let mut again = obj
+                                    .state
+                                    .recording
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if again.closed || again.list_type == D3D12_COMMAND_LIST_TYPE_COPY {
+                                    return;
+                                }
+                                again.ensure_recording_epoch();
+                                if let Some(Ok(h)) = res.state.inner.try_buffer_handle_fast() {
+                                    break 'found (again, (h.buf_id, h.host_offset, 0u64));
+                                }
+                                if let Some(sub) = sub_result
+                                    && pinned_epoch.is_some()
+                                    && again.recording_epoch == pinned_epoch
+                                {
+                                    break 'found (again, sub);
+                                }
+                                pinned_epoch = again.recording_epoch;
                             }
-                            let mut again = obj
-                                .state
-                                .recording
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner());
-                            if again.closed || again.list_type == D3D12_COMMAND_LIST_TYPE_COPY {
-                                return;
-                            }
-                            again.ensure_recording_epoch();
-                            if let Some(Ok(h)) = res.state.inner.try_buffer_handle_fast() {
-                                break 'found (again, h);
-                            }
-                        }
-                        return;
-                    };
-                    rec = again;
-                    found
-                }
-                None => return,
-            };
-            let dst_buf = resolved.buf_id;
+                            return;
+                        };
+                        rec = again;
+                        found
+                    }
+                    None => return,
+                };
+            let dst_buf = resolved_buf;
             let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
                 == crate::rt_control::DiagPsbUmaMode::ShadowArena;
             let active_shadow = shadow_mode
@@ -245,29 +280,22 @@ unsafe fn record_clear_uav(
             if res.state.inner.memory_class != MemoryClass::Device && dst_shadow.is_none() {
                 return;
             }
-            let buf_size = res.state.inner.desc.width;
-            let host_base_off = resolved.host_offset;
-            let named = buffer_view_meta.and_then(|meta| {
-                guest_view_range(
-                    meta.guest_va,
-                    meta.size,
-                    res.state.inner.gpu_address,
-                    buf_size,
-                )
-            });
+            let host_base_off = resolved_host_off;
             let (view_off, view_len) = if let Some(range) = named {
                 range
-            } else if let Some(meta) = buffer_view_meta
-                // A view that came out of its token has no buffer yet: here it is the cleared
-                // one. Asked only now, as the buffer a view names may be destroyed.
-                .map(|meta| crate::heap::with_slab(meta, &*obj.state.host, |_| Some(dst_buf)))
-                .filter(|meta| meta.slab_id == Some(dst_buf) && meta.slab_offset >= host_base_off)
+            } else if span_base_rel == 0
+                && let Some(meta) = buffer_view_meta
+                    // A view that came out of its token has no buffer yet: here it is the cleared
+                    // one. Asked only now, as the buffer a view names may be destroyed.
+                    .map(|meta| crate::heap::with_slab(meta, &*obj.state.host, |_| Some(dst_buf)))
+                    .filter(|meta| {
+                        meta.slab_id == Some(dst_buf) && meta.slab_offset >= host_base_off
+                    })
             {
                 let off = meta.slab_offset - host_base_off;
                 (off, meta.size.min(buf_size.saturating_sub(off)))
-            } else if bv.size > 0 && bv.address >= res.state.inner.gpu_address {
-                let off = bv.address - res.state.inner.gpu_address;
-                (off, bv.size.min(buf_size.saturating_sub(off)))
+            } else if let Some(range) = subrange_hint {
+                range
             } else {
                 (0, buf_size)
             };
@@ -359,7 +387,10 @@ unsafe fn record_clear_uav(
                         return;
                     }
                     for (off, len) in spans {
-                        let Some(dst_off) = off.checked_add(host_base_off) else {
+                        let Some(dst_off) = off
+                            .checked_sub(span_base_rel)
+                            .and_then(|rel| rel.checked_add(host_base_off))
+                        else {
                             rec.record_err_for(op, Err(GpuError::OutOfRange));
                             return;
                         };
@@ -414,7 +445,10 @@ unsafe fn record_clear_uav(
                 let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
                 rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_dst]));
                 for (off, len) in spans {
-                    let Some(dst_off) = off.checked_add(host_base_off) else {
+                    let Some(dst_off) = off
+                        .checked_sub(span_base_rel)
+                        .and_then(|rel| rel.checked_add(host_base_off))
+                    else {
                         rec.record_err_for(op, Err(GpuError::OutOfRange));
                         return;
                     };
@@ -490,7 +524,10 @@ unsafe fn record_clear_uav(
                     let mut remaining = len;
                     while remaining > 0 {
                         let take = remaining.min(chunk_bytes);
-                        let Some(dst_cursor) = cursor.checked_add(host_base_off) else {
+                        let Some(dst_cursor) = cursor
+                            .checked_sub(span_base_rel)
+                            .and_then(|rel| rel.checked_add(host_base_off))
+                        else {
                             rec.record_err_for(op, Err(GpuError::OutOfRange));
                             return;
                         };
@@ -559,7 +596,10 @@ unsafe fn record_clear_uav(
                 let mut remaining = len;
                 while remaining > 0 {
                     let take = remaining.min(chunk_bytes);
-                    let Some(dst_cursor) = cursor.checked_add(host_base_off) else {
+                    let Some(dst_cursor) = cursor
+                        .checked_sub(span_base_rel)
+                        .and_then(|rel| rel.checked_add(host_base_off))
+                    else {
                         rec.record_err_for(op, Err(GpuError::OutOfRange));
                         return;
                     };

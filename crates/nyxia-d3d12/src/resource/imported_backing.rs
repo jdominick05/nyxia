@@ -96,6 +96,30 @@ pub(crate) enum BufferHandleResolution {
     Refused(ImportedBackingRefusal),
 }
 
+/// Resolved live host buffer handle for a specific byte subrange `[offset .. offset + len)` of a
+/// buffer resource.
+///
+/// Unlike [`ResolvedBufferHandle`] (whose `host_offset` points to byte `0` of the resource),
+/// `host_offset` here already includes the caller's resource-relative `offset` — callers must not
+/// add `offset` again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedBufferSubrange {
+    pub(crate) buf_id: BufferId,
+    pub(crate) host_offset: u64,
+}
+
+/// Result of resolving a buffer subrange's live host handle through the common entry point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferSubrangeResolution {
+    /// This resource is a texture, not a buffer.
+    NotBuffer,
+    /// A live host buffer handle whose `host_offset` already points to byte `offset`.
+    Ready(ResolvedBufferSubrange),
+    /// The underlying import was evicted and re-acquisition failed (already counted and logged
+    /// once).
+    Refused(ImportedBackingRefusal),
+}
+
 /// Privacy-safe reason why re-acquiring a host import after eviction failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImportedBackingRefusal {
@@ -283,6 +307,16 @@ impl DynamicImportedBacking {
         logical_size: u64,
         op: &'static str,
     ) -> Result<ResolvedImportedBuffer, ImportedBackingRefusal> {
+        self.reacquire_full_inner(guest_va, logical_size, op, true)
+    }
+
+    fn reacquire_full_inner(
+        &self,
+        guest_va: u64,
+        logical_size: u64,
+        op: &'static str,
+        record_refusal: bool,
+    ) -> Result<ResolvedImportedBuffer, ImportedBackingRefusal> {
         if let Some(live) = self.try_reacquired_live_full() {
             return Ok(live);
         }
@@ -291,8 +325,10 @@ impl DynamicImportedBacking {
             *guard = None;
             drop(guard);
             let refusal = ImportedBackingRefusal::InvalidRangeOrConfig;
-            self.refusals.fetch_add(1, Ordering::Relaxed);
-            record_evicted_refusal(op, refusal);
+            if record_refusal {
+                self.refusals.fetch_add(1, Ordering::Relaxed);
+                record_evicted_refusal(op, refusal);
+            }
             return Err(refusal);
         };
         for _ in 0..3 {
@@ -350,8 +386,10 @@ impl DynamicImportedBacking {
                     *guard = None;
                     drop(guard);
                     let refusal = ImportedBackingRefusal::from_importer_err(reason);
-                    self.refusals.fetch_add(1, Ordering::Relaxed);
-                    record_evicted_refusal(op, refusal);
+                    if record_refusal {
+                        self.refusals.fetch_add(1, Ordering::Relaxed);
+                        record_evicted_refusal(op, refusal);
+                    }
                     return Err(refusal);
                 }
             }
@@ -371,6 +409,105 @@ impl DynamicImportedBacking {
         }
         *guard = None;
         drop(guard);
+        let refusal = ImportedBackingRefusal::UnmappedOrUncommitted;
+        if record_refusal {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+            record_evicted_refusal(op, refusal);
+        }
+        Err(refusal)
+    }
+
+    fn reacquire_subrange(
+        &self,
+        guest_va: u64,
+        logical_size: u64,
+        offset: u64,
+        len: u64,
+        op: &'static str,
+    ) -> Result<ResolvedImportedBuffer, ImportedBackingRefusal> {
+        let offset_live = |live: ResolvedImportedBuffer| {
+            let host_offset = live.host_offset.checked_add(offset)?;
+            let map_addr = usize::try_from(offset)
+                .ok()
+                .and_then(|o| live.map_addr.checked_add(o))?;
+            Some(ResolvedImportedBuffer {
+                buf_id: live.buf_id,
+                host_offset,
+                map_addr,
+            })
+        };
+        if let Some(live) = self.try_reacquired_live_full() {
+            return offset_live(live).ok_or_else(|| {
+                let refusal = ImportedBackingRefusal::InvalidRangeOrConfig;
+                self.refusals.fetch_add(1, Ordering::Relaxed);
+                record_evicted_refusal(op, refusal);
+                refusal
+            });
+        }
+        // Prefer caching a full-range reacquisition whenever the entire logical buffer is live and
+        // unexcluded (so remapped placed buffers retain full-range fast-path caching across
+        // subsequent accesses). Only fall back to a partial subrange lease when the full range
+        // cannot be re-acquired (e.g. an excluded descriptor heap overlaps part of the buffer).
+        if let Ok(full) = self.reacquire_full_inner(guest_va, logical_size, op, false) {
+            return offset_live(full).ok_or_else(|| {
+                let refusal = ImportedBackingRefusal::InvalidRangeOrConfig;
+                self.refusals.fetch_add(1, Ordering::Relaxed);
+                record_evicted_refusal(op, refusal);
+                refusal
+            });
+        }
+        let Some(sub_va) = guest_va.checked_add(offset) else {
+            let refusal = ImportedBackingRefusal::InvalidRangeOrConfig;
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+            record_evicted_refusal(op, refusal);
+            return Err(refusal);
+        };
+        let sub_len = len.max(1);
+        let Some(importer) = self.importer.as_ref() else {
+            let mut guard = self.reacquired.write().unwrap_or_else(|p| p.into_inner());
+            *guard = None;
+            drop(guard);
+            let refusal = ImportedBackingRefusal::InvalidRangeOrConfig;
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+            record_evicted_refusal(op, refusal);
+            return Err(refusal);
+        };
+        for _ in 0..3 {
+            match importer.resolve_or_import_slab_lease(sub_va, sub_len) {
+                Ok(lease) => {
+                    let lease_evicted = lease
+                        .evicted
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst));
+                    if lease_evicted {
+                        if let Some(live) = self.try_reacquired_live_full()
+                            && let Some(shifted) = offset_live(live)
+                        {
+                            return Ok(shifted);
+                        }
+                        continue;
+                    }
+                    // Do not overwrite `self.reacquired` with a partial subrange lease that may not
+                    // cover `[guest_va .. guest_va + logical_size)`.
+                    return Ok(ResolvedImportedBuffer {
+                        buf_id: lease.buf_id,
+                        host_offset: lease.host_offset,
+                        map_addr: lease.map_addr,
+                    });
+                }
+                Err(reason) => {
+                    if let Some(live) = self.try_reacquired_live_full()
+                        && let Some(shifted) = offset_live(live)
+                    {
+                        return Ok(shifted);
+                    }
+                    let refusal = ImportedBackingRefusal::from_importer_err(reason);
+                    self.refusals.fetch_add(1, Ordering::Relaxed);
+                    record_evicted_refusal(op, refusal);
+                    return Err(refusal);
+                }
+            }
+        }
         let refusal = ImportedBackingRefusal::UnmappedOrUncommitted;
         self.refusals.fetch_add(1, Ordering::Relaxed);
         record_evicted_refusal(op, refusal);
@@ -470,6 +607,60 @@ impl ResourceInner {
                         host_offset: full.host_offset,
                     }),
                     Err(refusal) => BufferHandleResolution::Refused(refusal),
+                }
+            }
+        }
+    }
+
+    /// Resolve a live host buffer handle for the resource-relative subrange
+    /// `[offset .. offset + len)`.
+    ///
+    /// - Returns [`BufferSubrangeResolution::NotBuffer`] for textures.
+    /// - When the initial import was never evicted (or a live full-range reacquired backing is
+    ///   already cached), returns `Ready` with `host_offset = base_host_offset + offset`.
+    /// - After eviction with no live full-range backing, re-acquires only
+    ///   `[guest_va + offset .. guest_va + offset + len.max(1))` via clamped UMA slabs without
+    ///   overwriting the cached full-range reacquired backing.
+    /// - Callers must not add `offset` to the returned `host_offset`.
+    pub(crate) fn resolve_buffer_subrange(
+        &self,
+        offset: u64,
+        len: u64,
+        op: &'static str,
+    ) -> BufferSubrangeResolution {
+        match self.try_buffer_handle_fast() {
+            None => BufferSubrangeResolution::NotBuffer,
+            Some(Ok(handle)) => match handle.host_offset.checked_add(offset) {
+                Some(host_offset) => BufferSubrangeResolution::Ready(ResolvedBufferSubrange {
+                    buf_id: handle.buf_id,
+                    host_offset,
+                }),
+                None => {
+                    BufferSubrangeResolution::Refused(ImportedBackingRefusal::InvalidRangeOrConfig)
+                }
+            },
+            Some(Err(())) => {
+                let Some(dynamic) = self.dynamic_import.as_ref() else {
+                    return BufferSubrangeResolution::Refused(
+                        ImportedBackingRefusal::InvalidRangeOrConfig,
+                    );
+                };
+                if offset == 0 && len >= self.desc.width {
+                    return match dynamic.reacquire_full(self.gpu_address, self.desc.width, op) {
+                        Ok(full) => BufferSubrangeResolution::Ready(ResolvedBufferSubrange {
+                            buf_id: full.buf_id,
+                            host_offset: full.host_offset,
+                        }),
+                        Err(refusal) => BufferSubrangeResolution::Refused(refusal),
+                    };
+                }
+                match dynamic.reacquire_subrange(self.gpu_address, self.desc.width, offset, len, op)
+                {
+                    Ok(sub) => BufferSubrangeResolution::Ready(ResolvedBufferSubrange {
+                        buf_id: sub.buf_id,
+                        host_offset: sub.host_offset,
+                    }),
+                    Err(refusal) => BufferSubrangeResolution::Refused(refusal),
                 }
             }
         }

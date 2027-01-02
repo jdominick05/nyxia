@@ -5,7 +5,9 @@ mod resource_barrier;
 mod xbox_enhanced;
 
 use crate::enhanced_barriers::adapt_global_barrier_for_kind;
-use crate::resource::{BufferHandleResolution, ResourceInner, XboxTextureGuestBacking};
+use crate::resource::{
+    BufferHandleResolution, ImportedBackingRefusal, ResourceInner, XboxTextureGuestBacking,
+};
 use crate::types::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
 };
@@ -107,6 +109,13 @@ enum BarrierBufferStep<'a> {
         cmd: CommandListId,
         buf_id: BufferId,
     },
+    /// Full-range re-acquisition hit `ImportOverlap` (e.g. a placed descriptor heap excluded part
+    /// of the buffer's span); callers emit a conservative `GlobalBarrier::FULL` instead of
+    /// dropping the barrier.
+    GlobalFallback {
+        rec: MutexGuard<'a, Recording>,
+        cmd: CommandListId,
+    },
     Refused {
         rec: MutexGuard<'a, Recording>,
         cmd: CommandListId,
@@ -146,6 +155,18 @@ fn resolve_evicted_barrier_buffer_slow<'a>(
                     };
                 }
                 drop(rec);
+            }
+            BufferHandleResolution::Refused(ImportedBackingRefusal::ImportOverlap) => {
+                let mut rec = obj
+                    .state
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                rec.end_pass_if_active(&*obj.state.host);
+                let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
+                    return BarrierBufferStep::CmdListClosed;
+                };
+                return BarrierBufferStep::GlobalFallback { rec, cmd };
             }
             BufferHandleResolution::NotBuffer | BufferHandleResolution::Refused(_) => {
                 let mut rec = obj

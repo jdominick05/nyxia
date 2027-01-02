@@ -14,6 +14,7 @@ use crate::trace::{
 };
 use crate::types::{D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DIMENSION_TEXTURE3D};
 use gantry_host_api::command::Barrier;
+use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::resource::{ResourceState, SubresourceRange};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -887,6 +888,21 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                                     rec = next_rec;
                                     cmd = next_cmd;
                                     buf_id
+                                }
+                                BarrierBufferStep::GlobalFallback {
+                                    rec: next_rec,
+                                    cmd: next_cmd,
+                                } => {
+                                    rec = next_rec;
+                                    cmd = next_cmd;
+                                    recorded = true;
+                                    emit_global_barriers_op(
+                                        &*obj.state.host,
+                                        &mut rec,
+                                        cmd,
+                                        vec![GlobalBarrier::FULL],
+                                    );
+                                    continue;
                                 }
                                 BarrierBufferStep::Refused {
                                     rec: next_rec,

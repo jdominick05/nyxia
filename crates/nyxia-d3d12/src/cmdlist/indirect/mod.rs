@@ -17,7 +17,8 @@ use crate::command_signature::{
     is_live_command_signature,
 };
 use crate::resource::{
-    BufferHandleResolution, ID3D12Resource, ResolvedBufferHandle, ResourceInner, is_active_resource,
+    BufferSubrangeResolution, ID3D12Resource, ResolvedBufferHandle, ResourceInner,
+    is_active_resource,
 };
 use crate::trace::{
     ExecuteIndirectActionKind, classify_host_pipeline_error, record_execute_indirect_call,
@@ -189,8 +190,9 @@ struct ResolvedIndirectBuffer<'a> {
 
 /// What `ExecuteIndirect` found behind its buffers.
 struct IndirectBuffers<'a> {
-    arg: ResolvedBufferHandle,
-    count: Option<ResolvedBufferHandle>,
+    arg: Option<ResolvedBufferHandle>,
+    count: Option<Option<ResolvedBufferHandle>>,
+    arg_buf_id: BufferId,
     arg_host_off: u64,
     /// The direct bridge's buffers; `None` for a multi-argument signature.
     single: Option<(
@@ -201,10 +203,12 @@ struct IndirectBuffers<'a> {
 
 impl IndirectBuffers<'_> {
     /// Whether the buffers still lie where they were found: a memory call may have given an
-    /// import up since.
+    /// import up since. Partial subrange leases (not cached on the resource) always re-resolve
+    /// after waiting for pipeline compilation.
     fn still_current(&self, arg: &ResourceInner, count: Option<&ResourceInner>) -> bool {
-        let same =
-            |inner: &ResourceInner, found| inner.current_live_buffer_no_import() == Some(found);
+        let same = |inner: &ResourceInner, found: Option<ResolvedBufferHandle>| {
+            found.is_some() && inner.current_live_buffer_no_import() == found
+        };
         same(arg, self.arg)
             && count
                 .zip(self.count)
@@ -553,9 +557,13 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
     // signatures need the argument buffer only. A single argument goes straight to Gantry, at
     // `HostGpu::buffer_address(buf_id) + host_buffer_offset() + offset`, aligned to 4 bytes.
     let resolve = || {
-        let arg = match arg_inner.resolve_buffer_handle("ExecuteIndirect") {
-            BufferHandleResolution::Ready(handle) => handle,
-            BufferHandleResolution::Refused(reason) => {
+        let arg = match arg_inner.resolve_buffer_subrange(
+            argument_buffer_offset,
+            required_span,
+            "ExecuteIndirect",
+        ) {
+            BufferSubrangeResolution::Ready(handle) => handle,
+            BufferSubrangeResolution::Refused(reason) => {
                 reject_indirect(
                     action_kind,
                     reason.as_str(),
@@ -564,7 +572,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 );
                 return None;
             }
-            BufferHandleResolution::NotBuffer => {
+            BufferSubrangeResolution::NotBuffer => {
                 reject_indirect(
                     action_kind,
                     "argument_buffer_not_buffer",
@@ -575,16 +583,9 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             }
         };
         let arg_buf_id = arg.buf_id;
-        let Some(arg_host_off) = arg.host_offset.checked_add(argument_buffer_offset) else {
-            reject_indirect(
-                action_kind,
-                "host_offset_overflow",
-                max_command_count,
-                has_count_buffer,
-            );
-            return None;
-        };
-        let mut count_handle = None;
+        let arg_host_off = arg.host_offset;
+        let arg_live = arg_inner.current_live_buffer_no_import();
+        let mut count_live = None;
         let single = if multi {
             None
         } else {
@@ -651,13 +652,17 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             };
 
             let resolved_count = if let Some(cnt_inner) = count_info {
-                let cnt_resolved = match cnt_inner.resolve_buffer_handle("ExecuteIndirect") {
-                    BufferHandleResolution::Ready(handle) => handle,
-                    BufferHandleResolution::Refused(reason) => {
+                let cnt_resolved = match cnt_inner.resolve_buffer_subrange(
+                    count_buffer_offset,
+                    4,
+                    "ExecuteIndirect",
+                ) {
+                    BufferSubrangeResolution::Ready(handle) => handle,
+                    BufferSubrangeResolution::Refused(reason) => {
                         reject_indirect(action_kind, reason.as_str(), max_command_count, true);
                         return None;
                     }
-                    BufferHandleResolution::NotBuffer => {
+                    BufferSubrangeResolution::NotBuffer => {
                         reject_indirect(
                             action_kind,
                             "count_buffer_not_buffer",
@@ -667,15 +672,9 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                         return None;
                     }
                 };
-                count_handle = Some(cnt_resolved);
+                count_live = Some(cnt_inner.current_live_buffer_no_import());
                 let cnt_buf_id = cnt_resolved.buf_id;
-                let Some(cnt_host_off) = cnt_resolved
-                    .host_offset
-                    .checked_add(count_buffer_offset)
-                else {
-                    reject_indirect(action_kind, "host_offset_overflow", max_command_count, true);
-                    return None;
-                };
+                let cnt_host_off = cnt_resolved.host_offset;
                 let cnt_base = match obj.state.host.buffer_address(cnt_buf_id) {
                     Ok(addr) => addr,
                     Err(e) => {
@@ -724,8 +723,9 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             Some((resolved_arg, resolved_count))
         };
         Some(IndirectBuffers {
-            arg,
-            count: count_handle,
+            arg: arg_live,
+            count: count_live,
+            arg_buf_id,
             arg_host_off,
             single,
         })
@@ -781,12 +781,11 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         found = again;
     }
     let IndirectBuffers {
-        arg,
+        arg_buf_id,
         arg_host_off,
         single,
         ..
     } = found;
-    let arg_buf_id = arg.buf_id;
 
     // 12. Flush pending CPU shadow / `GuestVaSync` writes on argument & count buffers before recording.
     if let Err(e) = arg_inner.flush_upload_if_mapped() {

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use gantry_host_api::BufferId;
 
 use crate::query_heap::{query_entry_size_for_heap, query_heap_desc};
-use crate::resource::{BufferHandleResolution, ID3D12Resource, ResourceInner, is_active_resource};
+use crate::resource::{
+    BufferSubrangeResolution, ID3D12Resource, ResourceInner, is_active_resource,
+};
 use crate::trace::trace_cmdlist_query;
 use crate::types::D3D12_RESOURCE_DIMENSION_BUFFER;
 
@@ -30,10 +32,12 @@ pub(crate) struct PendingQueryResolve {
     /// Destination buffer resource kept alive until `Reset`/`Drop`.
     pub(crate) dst_res: Arc<ResourceInner>,
     /// Underlying host `BufferId` of `dst_res`.
+    #[allow(dead_code)]
     pub(crate) dst_buf_id: BufferId,
     /// Guest-relative destination byte offset (`aligned_destination_buffer_offset`).
     pub(crate) dst_offset: u64,
     /// Host-buffer destination byte offset (`dst_offset + dst_res.host_buffer_offset()`).
+    #[allow(dead_code)]
     pub(crate) host_offset: u64,
     /// `true` for Xbox-origin command lists where `dst_res.gpu_address` may name a guest VA.
     pub(crate) is_xbox: bool,
@@ -195,20 +199,44 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
             return;
         }
         let resolved = match inner.try_buffer_handle_fast() {
-            Some(Ok(h)) => h,
+            Some(Ok(h)) => {
+                let Some(host_offset) = aligned_destination_buffer_offset.checked_add(h.host_offset)
+                else {
+                    trace_cmdlist_query("ResolveQueryData", ty, num_queries, "host_offset_overflow");
+                    return;
+                };
+                (h.buf_id, host_offset)
+            }
             Some(Err(())) => {
+                let mut pinned_epoch = rec.recording_epoch;
                 drop(rec);
                 let (again, found) = 'found: {
                     for _ in 0..3 {
-                        let refused = match inner.resolve_buffer_handle("ResolveQueryData") {
-                            BufferHandleResolution::Ready(_) => None,
-                            BufferHandleResolution::NotBuffer => Some("destination_not_buffer"),
-                            BufferHandleResolution::Refused(reason) => Some(reason.as_str()),
+                        let sub = match inner.resolve_buffer_subrange(
+                            aligned_destination_buffer_offset,
+                            byte_len,
+                            "ResolveQueryData",
+                        ) {
+                            BufferSubrangeResolution::Ready(sub) => sub,
+                            BufferSubrangeResolution::NotBuffer => {
+                                trace_cmdlist_query(
+                                    "ResolveQueryData",
+                                    ty,
+                                    num_queries,
+                                    "destination_not_buffer",
+                                );
+                                return;
+                            }
+                            BufferSubrangeResolution::Refused(reason) => {
+                                trace_cmdlist_query(
+                                    "ResolveQueryData",
+                                    ty,
+                                    num_queries,
+                                    reason.as_str(),
+                                );
+                                return;
+                            }
                         };
-                        if let Some(reason) = refused {
-                            trace_cmdlist_query("ResolveQueryData", ty, num_queries, reason);
-                            return;
-                        }
                         let mut again = obj
                             .state
                             .recording
@@ -225,8 +253,23 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
                         }
                         again.ensure_recording_epoch();
                         if let Some(Ok(h)) = inner.try_buffer_handle_fast() {
-                            break 'found (again, h);
+                            let Some(host_offset) =
+                                aligned_destination_buffer_offset.checked_add(h.host_offset)
+                            else {
+                                trace_cmdlist_query(
+                                    "ResolveQueryData",
+                                    ty,
+                                    num_queries,
+                                    "host_offset_overflow",
+                                );
+                                return;
+                            };
+                            break 'found (again, (h.buf_id, host_offset));
                         }
+                        if pinned_epoch.is_some() && again.recording_epoch == pinned_epoch {
+                            break 'found (again, (sub.buf_id, sub.host_offset));
+                        }
+                        pinned_epoch = again.recording_epoch;
                     }
                     trace_cmdlist_query("ResolveQueryData", ty, num_queries, "destination_evicted");
                     return;
@@ -239,20 +282,15 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
                 return;
             }
         };
-        let Some(host_offset) = aligned_destination_buffer_offset.checked_add(resolved.host_offset)
-        else {
-            trace_cmdlist_query("ResolveQueryData", ty, num_queries, "host_offset_overflow");
-            return;
-        };
         epoch.keep();
         rec.pending_query_resolves.push(PendingQueryResolve {
             query_type: ty,
             entry_size,
             num_queries,
             dst_res: Arc::clone(inner),
-            dst_buf_id: resolved.buf_id,
+            dst_buf_id: resolved.0,
             dst_offset: aligned_destination_buffer_offset,
-            host_offset,
+            host_offset: resolved.1,
             is_xbox: obj.state.is_xbox,
         });
     }

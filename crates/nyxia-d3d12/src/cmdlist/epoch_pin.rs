@@ -6,7 +6,10 @@ use std::sync::MutexGuard;
 
 use gantry_host_api::CommandListId;
 
-use crate::resource::{BufferHandleResolution, ResolvedBufferHandle, ResourceInner};
+use crate::resource::{
+    BufferHandleResolution, BufferSubrangeResolution, ResolvedBufferHandle, ResolvedBufferSubrange,
+    ResourceInner,
+};
 
 use super::ID3D12GraphicsCommandList;
 use super::recording::Recording;
@@ -196,6 +199,80 @@ pub(super) fn resolve_two_buffers_for_recording<'a>(
         {
             return Some((rec, cmd, d, s));
         }
+        drop(rec);
+    }
+    give_back_fresh_epoch(obj, fresh);
+    None
+}
+
+/// Resolve one buffer subrange `[offset .. offset + len)` for an open command list whose recording
+/// epoch is already pinned. `fresh` says that the caller has just pinned it; a refusal then gives
+/// it back.
+///
+/// Hot path (when nothing was evicted): one `SeqCst` atomic load on `res` with no extra lock,
+/// keeping `rec` locked. Slow path (after import eviction): drops `rec`, re-acquires only the
+/// requested subrange through `res`'s `UmaAutoImporter`, re-locks `rec`, and verifies the command
+/// list still holds the same pinned recording epoch (retrying if a concurrent `Reset` replaced it).
+#[allow(dead_code)]
+pub(super) fn resolve_buffer_subrange_for_recording<'a>(
+    obj: &'a ID3D12GraphicsCommandList,
+    mut rec: MutexGuard<'a, Recording>,
+    mut cmd: CommandListId,
+    fresh: bool,
+    res: &ResourceInner,
+    offset: u64,
+    len: u64,
+    op: &'static str,
+) -> Option<(
+    MutexGuard<'a, Recording>,
+    CommandListId,
+    ResolvedBufferSubrange,
+)> {
+    if let Ok(handle) = res.try_buffer_handle_fast()? {
+        let Some(host_offset) = handle.host_offset.checked_add(offset) else {
+            drop(rec);
+            give_back_fresh_epoch(obj, fresh);
+            return None;
+        };
+        return Some((
+            rec,
+            cmd,
+            ResolvedBufferSubrange {
+                buf_id: handle.buf_id,
+                host_offset,
+            },
+        ));
+    }
+    let mut pinned_epoch = rec.recording_epoch;
+    drop(rec);
+    for _ in 0..3 {
+        let sub = match res.resolve_buffer_subrange(offset, len, op) {
+            BufferSubrangeResolution::Ready(sub) => sub,
+            BufferSubrangeResolution::NotBuffer | BufferSubrangeResolution::Refused(_) => break,
+        };
+        rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cmd = rec.active_segment_id_pinned(&*obj.state.host)?;
+        if let Some(Ok(handle)) = res.try_buffer_handle_fast()
+            && let Some(host_offset) = handle.host_offset.checked_add(offset)
+        {
+            return Some((
+                rec,
+                cmd,
+                ResolvedBufferSubrange {
+                    buf_id: handle.buf_id,
+                    host_offset,
+                },
+            ));
+        }
+        if pinned_epoch.is_some() && rec.recording_epoch == pinned_epoch {
+            return Some((rec, cmd, sub));
+        }
+        // Recording epoch changed while unlocked; retry under the current pinned epoch.
+        pinned_epoch = rec.recording_epoch;
         drop(rec);
     }
     give_back_fresh_epoch(obj, fresh);

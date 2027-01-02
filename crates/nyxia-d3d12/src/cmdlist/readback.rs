@@ -1,6 +1,6 @@
 //! Deferred `B4G4R4A4_UNORM` readback staging, tracking, and repacking helpers.
 
-use crate::resource::{BufferHandleResolution, ResourceInner};
+use crate::resource::{BufferSubrangeResolution, ResourceInner};
 use crate::types::pack_b8g8r8a8_to_b4g4r4a4;
 use gantry_host_api::command::Extent3;
 use gantry_host_api::{BufferId, FenceId, GpuError, GpuResult, HostGpu};
@@ -67,15 +67,22 @@ fn repack_b4g4r4a4_readbacks(
         host.unmap_buffer(mapped);
         read_res?;
         let _epoch = rb.dst_res.pin_dynamic_timeline_epoch();
-        let BufferHandleResolution::Ready(live) =
-            rb.dst_res.resolve_buffer_handle("B4g4r4a4Readback")
+        let dst_span = u64::from(rb.extent.depth - 1)
+            .checked_mul(rb.dst_slice_pitch)
+            .and_then(|v| {
+                v.checked_add(
+                    u64::from(rb.extent.height - 1).checked_mul(u64::from(rb.dst_row_pitch))?,
+                )
+            })
+            .and_then(|v| v.checked_add(u64::from(dst_row_bytes)))
+            .ok_or(GpuError::OutOfRange)?;
+        let BufferSubrangeResolution::Ready(live) =
+            rb.dst_res
+                .resolve_buffer_subrange(rb.dst_base_off, dst_span, "B4g4r4a4Readback")
         else {
             continue;
         };
-        let dst_host_base_off = live
-            .host_offset
-            .checked_add(rb.dst_base_off)
-            .ok_or(GpuError::OutOfRange)?;
+        let dst_host_base_off = live.host_offset;
         let mut packed_row = vec![0u8; dst_row_bytes as usize];
         for z in 0..u64::from(rb.extent.depth) {
             for y in 0..u64::from(rb.extent.height) {
