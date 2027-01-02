@@ -27,7 +27,7 @@ use gantry_host_api::{CommandListId, GpuResult, HostGpu};
 use super::completion::ScratchBufferReaper;
 
 /// Default maximum number of pooled (ready + pending) host command lists per [`CommandListKind`].
-pub(crate) const MAX_POOLED_CMDLISTS_PER_KIND: usize = 64;
+pub(crate) const MAX_POOLED_CMDLISTS_PER_KIND: usize = 512;
 
 /// Maximum number of live recorded `(CommandListId -> CommandListKind)` entries tracked so
 /// command lists dropped directly without going through the pool can never grow this map without
@@ -1029,6 +1029,45 @@ mod tests {
 
         drop(pool);
         assert_eq!(host.destroyed_count(), 10);
+        assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn default_pool_retains_above_64_up_to_cap_and_evicts_overflow() {
+        let host = Arc::new(CountingHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let pool =
+            CommandListPool::new_standalone(Arc::clone(&host_dyn), MAX_POOLED_CMDLISTS_PER_KIND);
+
+        let extra = 5;
+        let total = MAX_POOLED_CMDLISTS_PER_KIND + extra;
+        assert!(MAX_POOLED_CMDLISTS_PER_KIND > 64);
+        let ids: Vec<CommandListId> = (0..total)
+            .map(|_| pool.acquire_recorded(CommandListKind::Graphics).unwrap())
+            .collect();
+        assert_eq!(host.created_count(), total);
+
+        for &id in &ids[..MAX_POOLED_CMDLISTS_PER_KIND] {
+            pool.retire(id, CommandListKind::Graphics, CmdlistTicket::Ready);
+        }
+        assert_eq!(
+            pool.counts_for_kind(CommandListKind::Graphics),
+            (MAX_POOLED_CMDLISTS_PER_KIND, 0)
+        );
+        assert_eq!(host.destroyed_count(), 0);
+
+        for &id in &ids[MAX_POOLED_CMDLISTS_PER_KIND..] {
+            pool.retire(id, CommandListKind::Graphics, CmdlistTicket::Ready);
+        }
+        assert_eq!(
+            pool.counts_for_kind(CommandListKind::Graphics),
+            (MAX_POOLED_CMDLISTS_PER_KIND, 0)
+        );
+        assert_eq!(host.destroyed_count(), extra);
+        assert_eq!(host.live_count(), MAX_POOLED_CMDLISTS_PER_KIND);
+
+        drop(pool);
+        assert_eq!(host.destroyed_count(), total);
         assert_eq!(host.live_count(), 0);
     }
 

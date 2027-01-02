@@ -279,36 +279,63 @@ fn submit_and_wait_queue_copy_cmd(
     }
 }
 
-/// Whether `ptr` is a command list of a device in shadow-arena mode.
-fn is_shadow_arena_list(ptr: *mut c_void) -> bool {
-    // SAFETY: `ExecuteCommandLists` callers pass null or live `ID3D12GraphicsCommandList`
-    // pointers. `from_raw` checks only for null, so any other pointer has to be such a list.
-    unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }.is_some_and(|cl| {
-        cl.state.rt_control.diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena
-    })
+/// Consolidated pre-validation flags computed in a single pass over the submitted slice.
+struct SubmitPreScan {
+    any_shadow_arena: bool,
+    any_direct_heap: bool,
+    any_reads_heaps: bool,
+    any_value_waits: bool,
+    /// `Some(ids)` when every directly-indexed Xbox list reported known bound shader-visible
+    /// heaps; `None` when none are directly indexed or any directly-indexed list has unknown
+    /// bound heaps (fall back to scanning all shader-visible heaps).
+    full_scan_heap_ids: Option<std::collections::HashSet<gantry_host_api::DescriptorHeapId>>,
 }
 
-/// Whether one of `lists` can read arbitrary slots of a shader-visible descriptor heap
-/// (directly-indexed root signature / PSO, or unknown root-signature metadata on a draw/dispatch).
-fn needs_full_descriptor_heap_scan(obj: &ID3D12CommandQueue, lists: &[*mut c_void]) -> bool {
-    obj.state.device_origin == DeviceOrigin::Xbox
-        && lists.iter().any(|&ptr| {
-            // SAFETY: As in `is_shadow_arena_list`.
-            unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }
-                .is_some_and(|cl| cl.state.uses_directly_indexed_heap())
-        })
-}
-
-/// Whether one of `lists` can read a descriptor heap that the title fills in memory (either via
-/// direct heap indexing or via bound descriptor tables).
-fn reads_descriptor_heaps(obj: &ID3D12CommandQueue, lists: &[*mut c_void]) -> bool {
-    obj.state.device_origin == DeviceOrigin::Xbox
-        && lists.iter().any(|&ptr| {
-            // SAFETY: As in `is_shadow_arena_list`.
-            unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }.is_some_and(|cl| {
-                cl.state.uses_directly_indexed_heap() || cl.state.has_bound_table_ranges()
-            })
-        })
+/// Inspect `lists` in a single pass (one `recording` lock per list) for all pre-validation flags.
+fn pre_scan_submission(obj: &ID3D12CommandQueue, lists: &[*mut c_void]) -> SubmitPreScan {
+    let is_xbox = obj.state.device_origin == DeviceOrigin::Xbox;
+    let mut any_shadow_arena = false;
+    let mut any_direct_heap = false;
+    let mut any_reads_heaps = false;
+    let mut any_value_waits = false;
+    let mut heap_ids = std::collections::HashSet::new();
+    let mut heap_ids_unknown = false;
+    for &ptr in lists {
+        // SAFETY: `ExecuteCommandLists` callers pass null or live `ID3D12GraphicsCommandList`
+        // pointers. `from_raw` checks only for null, so any other pointer has to be such a list.
+        let Some(cl) = (unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }) else {
+            continue;
+        };
+        if cl.state.rt_control.diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena
+        {
+            any_shadow_arena = true;
+        }
+        let entry = cl.state.pre_scan_for_submit(is_xbox);
+        any_value_waits |= entry.has_value_waits;
+        if is_xbox {
+            if entry.uses_directly_indexed_heap {
+                any_direct_heap = true;
+                any_reads_heaps = true;
+                if !heap_ids_unknown {
+                    match entry.bound_shader_visible_heap_ids {
+                        Some(ids) => heap_ids.extend(ids),
+                        None => heap_ids_unknown = true,
+                    }
+                }
+            } else if entry.has_bound_table_ranges {
+                any_reads_heaps = true;
+            }
+        }
+    }
+    let full_scan_heap_ids =
+        (any_direct_heap && !heap_ids_unknown && !heap_ids.is_empty()).then_some(heap_ids);
+    SubmitPreScan {
+        any_shadow_arena,
+        any_direct_heap,
+        any_reads_heaps,
+        any_value_waits,
+        full_scan_heap_ids,
+    }
 }
 
 /// Collect host descriptor heap IDs that need full submit-time scanning across `lists`.
@@ -321,26 +348,6 @@ fn collect_full_scan_heap_ids(
     let mut ids = std::collections::HashSet::new();
     let mut saw_direct = false;
     for cl in lists {
-        if !cl.state.uses_directly_indexed_heap() {
-            continue;
-        }
-        saw_direct = true;
-        ids.extend(cl.state.snapshot_bound_shader_visible_heap_ids()?);
-    }
-    (saw_direct && !ids.is_empty()).then_some(ids)
-}
-
-/// Raw-pointer counterpart to [`collect_full_scan_heap_ids`] for the upload-overlap path.
-fn collect_full_scan_heap_ids_raw(
-    lists: &[*mut c_void],
-) -> Option<std::collections::HashSet<gantry_host_api::DescriptorHeapId>> {
-    let mut ids = std::collections::HashSet::new();
-    let mut saw_direct = false;
-    for &ptr in lists {
-        // SAFETY: As in `is_shadow_arena_list`.
-        let Some(cl) = (unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }) else {
-            continue;
-        };
         if !cl.state.uses_directly_indexed_heap() {
             continue;
         }
@@ -507,11 +514,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         .upload_tracker
         .shadow_arena()
         .and_then(|w| w.upgrade());
+    let pre_scan = pre_scan_submission(obj, slice);
     // One shadow-mode submission at a time per arena, from before its first change of shadow
     // ownership until `host.submit` (`#1167`). Other batches never wait for it.
     let submit_gate = submit_arena
         .as_deref()
-        .filter(|_| slice.iter().any(|&ptr| is_shadow_arena_list(ptr)))
+        .filter(|_| pre_scan.any_shadow_arena)
         .map(|sa| sa.lock_submit_gate());
     // Diagnostic-only Loop 3 late-write rescan, before the upload flush (`#1147`).
     if crate::cmdlist::shadow_arena::late_write_probes_pending()
@@ -544,21 +552,19 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     // Pin a device-timeline epoch strictly BEFORE any submit-time descriptor-heap sync so buffers
     // observed during `sync_all_shader_visible_heaps` / `sync_heap_range` cannot be destroyed until
     // this submission completes (even if a list did not pin during recording).
-    let submit_sync_epoch = if obj.state.device_origin == DeviceOrigin::Xbox
-        && reads_descriptor_heaps(obj, slice)
-    {
+    let submit_sync_epoch = if pre_scan.any_reads_heaps {
         Some(crate::cmdlist::ReplayEpochPinGuard::pin(
             obj.state.upload_tracker.device_timeline().cloned(),
         ))
     } else {
         None
     };
-    let (flushed, mut synced_heaps) = if !shadows && needs_full_descriptor_heap_scan(obj, slice) {
-        let only_ids = collect_full_scan_heap_ids_raw(slice);
+    let (flushed, mut synced_heaps) = if !shadows && pre_scan.any_direct_heap {
+        let only_ids = pre_scan.full_scan_heap_ids.as_ref();
         let sync = || {
             let _cost = frame_cost::scope(Category::Descriptors);
             let descriptors = &obj.state.descriptors;
-            Some(descriptors.sync_shader_visible_heaps_filtered(&*obj.state.host, only_ids.as_ref()))
+            Some(descriptors.sync_shader_visible_heaps_filtered(&*obj.state.host, only_ids))
         };
         obj.state.upload_tracker.flush_all_mapped_beside(sync)
     } else {
@@ -632,12 +638,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         .state
         .value_sync_scheduler
         .has_queued_for_queue(obj.state.queue_id);
-    let any_value_waits = slice.iter().any(|&ptr| {
-        // SAFETY: Valid `ID3D12GraphicsCommandList` pointers or null.
-        unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }
-            .is_some_and(|cl| cl.state.has_value_waits())
-    });
-    if queue_has_deferred || any_value_waits {
+    if queue_has_deferred || pre_scan.any_value_waits {
         enum SyncListPlan {
             Direct,
             Replayed {
@@ -931,10 +932,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             let query = cl.state.virtual_allocation_query();
             let pinner = cl.state.memory_pinner();
             let cl_shadow_arena = cl.state.shadow_arena().cloned();
-            let pending_rbs = cl.state.snapshot_pending_b4g4r4a4_readbacks();
-            let pending_uma_copies: Vec<QueuedGuestUmaCopy> = cl
-                .state
-                .snapshot_pending_uma_copies()
+            let capture_inspect = crate::frame_inspect::is_capturing();
+            let meta = cl.state.snapshot_deferred_submit_meta(capture_inspect);
+            let pending_uma_copies: Vec<QueuedGuestUmaCopy> = meta
+                .pending_uma_copies
                 .into_iter()
                 .map(|copy| QueuedGuestUmaCopy {
                     copy,
@@ -943,9 +944,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     shadow_arena: cl_shadow_arena.clone(),
                 })
                 .collect();
-            let pending_query_resolves: Vec<QueuedQueryResolve> = cl
-                .state
-                .snapshot_pending_query_resolves()
+            let pending_query_resolves: Vec<QueuedQueryResolve> = meta
+                .pending_query_resolves
                 .into_iter()
                 .map(|resolve| QueuedQueryResolve {
                     resolve,
@@ -954,12 +954,6 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     shadow_arena: cl_shadow_arena.clone(),
                 })
                 .collect();
-            let xbox_texture_transitions = cl.state.snapshot_xbox_texture_transitions();
-            let texture_state_transitions = cl.state.snapshot_texture_state_transitions();
-            let has_scratch = cl.state.has_scratch_buffers();
-            let split_compute = cl.state.has_split_compute_segments();
-            let submitted_reset_gen = cl.state.begin_deferred_submission();
-            let retained_handles = cl.state.snapshot_retained_handles();
             // SAFETY: `cl` is a live validated `ID3D12GraphicsCommandList` COM object.
             let cl_for_epoch_and_scratch = unsafe {
                 crate::com::ComPtr::from_raw_addref(
@@ -967,19 +961,15 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 )
             }
             .map(super::value_sync::SendComPtr);
-            let frame_inspect = if crate::frame_inspect::is_capturing() {
-                let (ops, skips, heaps) = cl.state.snapshot_for_frame_inspect();
-                let indirects = cl.state.snapshot_indirect_captures_for_frame_inspect();
-                Some(super::value_sync::DeferredFrameInspect {
-                    ops,
-                    skips,
-                    indirects,
-                    heaps,
+            let frame_inspect = meta
+                .frame_inspect
+                .map(|snap| super::value_sync::DeferredFrameInspect {
+                    ops: snap.ops,
+                    skips: snap.skips,
+                    indirects: snap.indirects,
+                    heaps: snap.heaps,
                     boundary_group,
-                })
-            } else {
-                None
-            };
+                });
             let list_sync_epoch = if list_idx == last_list_idx {
                 submit_sync_epoch.take()
             } else {
@@ -992,18 +982,18 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 replay_epoch: std::sync::Mutex::new(replay_epoch),
                 recording_epoch: std::sync::Mutex::new(recording_epoch),
                 submit_sync_epoch: std::sync::Mutex::new(list_sync_epoch),
-                _retained_handles: retained_handles,
+                _retained_handles: meta.retained_handles,
                 shadow_arena: batch_shadow_arena.clone(),
                 is_shadow_mode,
                 referenced_shadow_heaps: Arc::clone(&shared_shadow_heaps),
-                xbox_texture_transitions,
-                texture_state_transitions,
-                pending_rbs: std::sync::Mutex::new(pending_rbs),
+                xbox_texture_transitions: meta.xbox_texture_transitions,
+                texture_state_transitions: meta.texture_state_transitions,
+                pending_rbs: std::sync::Mutex::new(meta.pending_rbs),
                 pending_uma_copies: std::sync::Mutex::new(pending_uma_copies),
                 pending_query_resolves: std::sync::Mutex::new(pending_query_resolves),
                 cl_for_epoch_and_scratch,
-                has_scratch,
-                submitted_reset_gen,
+                has_scratch: meta.has_scratch,
+                submitted_reset_gen: meta.submitted_reset_gen,
                 last_submitted_ticket: std::sync::Mutex::new(None),
                 deferred_released: std::sync::atomic::AtomicBool::new(false),
                 frame_inspect: std::sync::Mutex::new(frame_inspect),
@@ -1016,7 +1006,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     value_waits: seg.value_waits,
                     bop_writes: seg.bop_writes,
                     dispatch_count: seg.dispatch_count,
-                    split_compute,
+                    split_compute: meta.split_compute,
                     pinner: pinner.clone(),
                     va_query: query.clone(),
                     scheduler_weak: Some(Arc::downgrade(&obj.state.value_sync_scheduler)),
@@ -1293,59 +1283,151 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             }
         }
         drop(descriptor_cost);
-        let pending_rbs: Vec<_> = validated_lists
-            .iter()
-            .flat_map(|cl| cl.state.snapshot_pending_b4g4r4a4_readbacks())
-            .collect();
-        let pending_uma_copies: Vec<QueuedGuestUmaCopy> = validated_lists
-            .iter()
-            .flat_map(|cl| {
-                let query = cl.state.virtual_allocation_query();
-                let pinner = cl.state.memory_pinner();
-                let shadow_arena = cl.state.shadow_arena().cloned();
-                cl.state
-                    .snapshot_pending_uma_copies()
-                    .into_iter()
-                    .map(move |copy| QueuedGuestUmaCopy {
+        let mut pending_rbs = Vec::new();
+        let mut pending_uma_copies: Vec<QueuedGuestUmaCopy> = Vec::new();
+        let mut pending_query_resolves: Vec<QueuedQueryResolve> = Vec::new();
+        let mut pending_bop_writes: Vec<QueuedBopWrite> = Vec::new();
+        let mut any_split_compute = false;
+        let mut any_scratch = false;
+        let mut any_va_uploads = !pending_replay_va_uploads.is_empty();
+        let mut any_rt_timestamps = false;
+        let mut any_diag_psb_uma_admitted = false;
+        let mut grouped_bvh_validate: Vec<(
+            (usize, usize),
+            Arc<crate::rt_control::RtControlState>,
+            Arc<crate::cmdlist::ShadowArenaOwner>,
+            Vec<crate::cmdlist::MutatingShadowSubrange>,
+        )> = Vec::new();
+        struct PendingBvhTraversalValidateTarget {
+            rt_control: Arc<crate::rt_control::RtControlState>,
+            buffer_addrs: Arc<crate::cmdlist::BufferAddressRegistry>,
+            shadow_arena: Option<Arc<crate::cmdlist::ShadowArenaOwner>>,
+            va_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+            memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
+            roots: Vec<u64>,
+        }
+        let mut bvh_traversal_validate_targets: Vec<PendingBvhTraversalValidateTarget> = Vec::new();
+        // Instrumented shaders of this batch, for the counter deltas
+        // (`NYXIA_RT_BVH_TELEMETRY=1`); nothing is read when telemetry is off.
+        let mut telemetry_shaders = Vec::new();
+        let mut telemetry_buffer = None;
+
+        for cl in &validated_lists {
+            let meta = cl.state.snapshot_direct_submit_meta();
+            any_split_compute |= meta.has_split_compute_segments;
+            any_scratch |= meta.has_scratch;
+            any_va_uploads |= meta.has_pending_va_table_uploads;
+            any_rt_timestamps |= meta.has_recorded_rt_timestamps;
+            any_diag_psb_uma_admitted |= meta.has_diag_psb_uma_admitted;
+            pending_rbs.extend(meta.pending_rbs);
+
+            let need_ctx = !meta.pending_uma_copies.is_empty()
+                || !meta.pending_query_resolves.is_empty()
+                || !meta.traversal_roots.is_empty();
+            let query = need_ctx
+                .then(|| cl.state.virtual_allocation_query())
+                .flatten();
+            let pinner = (need_ctx || !meta.pending_bop_writes.is_empty())
+                .then(|| cl.state.memory_pinner())
+                .flatten();
+            let shadow_arena = need_ctx.then(|| cl.state.shadow_arena().cloned()).flatten();
+
+            if !meta.pending_uma_copies.is_empty() {
+                pending_uma_copies.extend(meta.pending_uma_copies.into_iter().map(|copy| {
+                    QueuedGuestUmaCopy {
                         copy,
                         query: query.clone(),
                         pinner: pinner.clone(),
                         shadow_arena: shadow_arena.clone(),
-                    })
-            })
-            .collect();
-        let pending_query_resolves: Vec<QueuedQueryResolve> = validated_lists
-            .iter()
-            .flat_map(|cl| {
-                let query = cl.state.virtual_allocation_query();
-                let pinner = cl.state.memory_pinner();
-                let shadow_arena = cl.state.shadow_arena().cloned();
-                cl.state
-                    .snapshot_pending_query_resolves()
-                    .into_iter()
-                    .map(move |resolve| QueuedQueryResolve {
+                    }
+                }));
+            }
+            if !meta.pending_query_resolves.is_empty() {
+                pending_query_resolves.extend(meta.pending_query_resolves.into_iter().map(
+                    |resolve| QueuedQueryResolve {
                         resolve,
                         query: query.clone(),
                         pinner: pinner.clone(),
                         shadow_arena: shadow_arena.clone(),
-                    })
-            })
-            .collect();
-        let pending_bop_writes: Vec<QueuedBopWrite> = validated_lists
-            .iter()
-            .flat_map(|cl| {
-                let pinner = cl.state.memory_pinner();
-                cl.state
-                    .snapshot_pending_bop_writes()
-                    .into_iter()
-                    .map(move |write| QueuedBopWrite {
+                    },
+                ));
+            }
+            if !meta.pending_bop_writes.is_empty() {
+                pending_bop_writes.extend(meta.pending_bop_writes.into_iter().map(|write| {
+                    QueuedBopWrite {
                         write,
                         pinner: pinner.clone(),
                         bop_gen: 0,
                         scheduler: None,
-                    })
-            })
-            .collect();
+                    }
+                }));
+            }
+            if !meta.mutating_shadow_subranges.is_empty()
+                && let Some(sa) = cl.state.shadow_arena()
+            {
+                let key = (
+                    Arc::as_ptr(&cl.state.rt_control) as usize,
+                    Arc::as_ptr(sa) as usize,
+                );
+                let entry = match grouped_bvh_validate.iter_mut().find(|(k, _, _, _)| *k == key) {
+                    Some(e) => e,
+                    None => {
+                        grouped_bvh_validate.push((
+                            key,
+                            Arc::clone(&cl.state.rt_control),
+                            Arc::clone(sa),
+                            Vec::new(),
+                        ));
+                        grouped_bvh_validate.last_mut().expect("just pushed")
+                    }
+                };
+                for sub in meta.mutating_shadow_subranges {
+                    crate::cmdlist::shadow_arena::push_or_merge_mutating_subrange(
+                        &mut entry.3,
+                        sub,
+                    );
+                }
+            }
+            if !meta.traversal_roots.is_empty() {
+                let key = (
+                    Arc::as_ptr(&cl.state.rt_control) as usize,
+                    Arc::as_ptr(&cl.state.buffer_addrs) as usize,
+                );
+                let target = match bvh_traversal_validate_targets.iter_mut().find(|t| {
+                    (
+                        Arc::as_ptr(&t.rt_control) as usize,
+                        Arc::as_ptr(&t.buffer_addrs) as usize,
+                    ) == key
+                }) {
+                    Some(t) => t,
+                    None => {
+                        bvh_traversal_validate_targets.push(PendingBvhTraversalValidateTarget {
+                            rt_control: Arc::clone(&cl.state.rt_control),
+                            buffer_addrs: Arc::clone(&cl.state.buffer_addrs),
+                            shadow_arena: shadow_arena.clone(),
+                            va_query: query.clone(),
+                            memory_pinner: pinner.clone(),
+                            roots: Vec::new(),
+                        });
+                        bvh_traversal_validate_targets.last_mut().expect("just pushed")
+                    }
+                };
+                for root_va in meta.traversal_roots {
+                    if target.roots.len() >= crate::rt_control::MAX_TRAVERSAL_ROOTS {
+                        break;
+                    }
+                    if !target.roots.contains(&root_va) {
+                        target.roots.push(root_va);
+                    }
+                }
+            }
+            if !meta.telemetry_shaders.is_empty() {
+                telemetry_buffer = telemetry_buffer.or_else(|| cl.state.bvh_telemetry().cloned());
+                for shader in meta.telemetry_shaders {
+                    crate::rt_control::add_telemetry_shader(&mut telemetry_shaders, shader);
+                }
+            }
+        }
 
         let submission = crate::skip_ledger::next_submission();
         if crate::skip_ledger::any_skip() {
@@ -1355,24 +1437,6 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             }
         }
 
-        let any_split_compute = validated_lists
-            .iter()
-            .any(|cl| cl.state.has_split_compute_segments());
-        let has_scratch_flags: Vec<bool> = validated_lists
-            .iter()
-            .map(|cl| cl.state.has_scratch_buffers())
-            .collect();
-        let any_scratch = has_scratch_flags.iter().copied().any(|b| b);
-        let any_va_uploads = !pending_replay_va_uploads.is_empty()
-            || validated_lists
-                .iter()
-                .any(|cl| cl.state.has_pending_va_table_uploads());
-        let any_rt_timestamps = validated_lists
-            .iter()
-            .any(|cl| cl.state.has_recorded_rt_timestamps());
-        let any_diag_psb_uma_admitted = validated_lists
-            .iter()
-            .any(|cl| cl.state.has_diag_psb_uma_admitted());
         let validate_cost = frame_cost::scope(Category::DiagValidate);
         // Opt-in BVH shadow-subrange validator (`#1016`): strictly zero staging allocations,
         // zero `copy_buffer` calls, and zero fence waits when `NYXIA_RT_DIAG_VALIDATE` is off.
@@ -1398,53 +1462,11 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             }
         }
         let mut bvh_validate_targets: Vec<PendingBvhValidateTarget> = Vec::new();
-        if any_diag_psb_uma_admitted {
-            let mut grouped: Vec<(
-                (usize, usize),
-                Arc<crate::rt_control::RtControlState>,
-                Arc<crate::cmdlist::ShadowArenaOwner>,
-                Vec<crate::cmdlist::MutatingShadowSubrange>,
-            )> = Vec::new();
-            for cl in &validated_lists {
-                if !cl.state.has_diag_psb_uma_admitted()
-                    || !cl.state.rt_control.diag_validate_enabled()
-                {
-                    continue;
-                }
-                let Some(sa) = cl.state.shadow_arena() else {
-                    continue;
-                };
-                let list_subranges = cl.state.snapshot_recorded_mutating_shadow_subranges();
-                if list_subranges.is_empty() {
-                    continue;
-                }
-                let key = (
-                    Arc::as_ptr(&cl.state.rt_control) as usize,
-                    Arc::as_ptr(sa) as usize,
-                );
-                let entry = match grouped.iter_mut().find(|(k, _, _, _)| *k == key) {
-                    Some(e) => e,
-                    None => {
-                        grouped.push((
-                            key,
-                            Arc::clone(&cl.state.rt_control),
-                            Arc::clone(sa),
-                            Vec::new(),
-                        ));
-                        grouped.last_mut().expect("just pushed")
-                    }
-                };
-                for sub in list_subranges {
-                    crate::cmdlist::shadow_arena::push_or_merge_mutating_subrange(
-                        &mut entry.3,
-                        sub,
-                    );
-                }
-            }
+        if !grouped_bvh_validate.is_empty() {
             // Separate groups that have at least one currently live shadow subrange from groups
             // whose recorded subranges were all evicted/refreshed prior to submit (`#1046`).
-            let mut live_grouped = Vec::with_capacity(grouped.len());
-            for (key, rt_control, shadow_arena, subranges) in grouped {
+            let mut live_grouped = Vec::with_capacity(grouped_bvh_validate.len());
+            for (key, rt_control, shadow_arena, subranges) in grouped_bvh_validate {
                 if subranges.is_empty() {
                     continue;
                 }
@@ -1521,78 +1543,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
             }
         }
-        // Opt-in 4-stage BVH traversal progression walker targets (`NYXIA_RT_DIAG_VALIDATE=1`,
-        // `#1067`): strictly zero work and zero fence waits when `diag_validate_enabled` is false.
-        struct PendingBvhTraversalValidateTarget {
-            rt_control: Arc<crate::rt_control::RtControlState>,
-            buffer_addrs: Arc<crate::cmdlist::BufferAddressRegistry>,
-            shadow_arena: Option<Arc<crate::cmdlist::ShadowArenaOwner>>,
-            va_query: Option<crate::exports::VirtualAllocationQueryCallback>,
-            memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
-            roots: Vec<u64>,
-        }
-        let mut bvh_traversal_validate_targets: Vec<PendingBvhTraversalValidateTarget> = Vec::new();
-        for cl in &validated_lists {
-            if !cl.state.rt_control.diag_validate_enabled() {
-                continue;
-            }
-            let list_roots = cl.state.snapshot_recorded_traversal_roots();
-            if list_roots.is_empty() {
-                continue;
-            }
-            let key = (
-                Arc::as_ptr(&cl.state.rt_control) as usize,
-                Arc::as_ptr(&cl.state.buffer_addrs) as usize,
-            );
-            let target = match bvh_traversal_validate_targets.iter_mut().find(|t| {
-                (
-                    Arc::as_ptr(&t.rt_control) as usize,
-                    Arc::as_ptr(&t.buffer_addrs) as usize,
-                ) == key
-            }) {
-                Some(t) => t,
-                None => {
-                    bvh_traversal_validate_targets.push(PendingBvhTraversalValidateTarget {
-                        rt_control: Arc::clone(&cl.state.rt_control),
-                        buffer_addrs: Arc::clone(&cl.state.buffer_addrs),
-                        shadow_arena: cl.state.shadow_arena().cloned(),
-                        va_query: cl.state.virtual_allocation_query(),
-                        memory_pinner: cl.state.memory_pinner(),
-                        roots: Vec::new(),
-                    });
-                    bvh_traversal_validate_targets.last_mut().expect("just pushed")
-                }
-            };
-            for root_va in list_roots {
-                if target.roots.len() >= crate::rt_control::MAX_TRAVERSAL_ROOTS {
-                    break;
-                }
-                if !target.roots.contains(&root_va) {
-                    target.roots.push(root_va);
-                }
-            }
-        }
         drop(validate_cost);
         let needs_worker = !pending_bop_writes.is_empty()
             || !pending_uma_copies.is_empty()
             || !pending_query_resolves.is_empty();
-        // Instrumented shaders of this batch, for the counter deltas
-        // (`NYXIA_RT_BVH_TELEMETRY=1`); nothing is read when telemetry is off.
-        let mut telemetry_shaders = Vec::new();
-        let mut telemetry_buffer = None;
-        for cl in &validated_lists {
-            if !cl.state.rt_control.bvh_telemetry_enabled() {
-                continue;
-            }
-            let shaders = cl.state.telemetry_shaders();
-            if shaders.is_empty() {
-                continue;
-            }
-            telemetry_buffer = telemetry_buffer.or_else(|| cl.state.bvh_telemetry().cloned());
-            for shader in shaders {
-                crate::rt_control::add_telemetry_shader(&mut telemetry_shaders, shader);
-            }
-        }
         // Taken here so that only a batch that will be sampled changes how it is submitted.
         let traversal = telemetry_shaders.iter().any(|s| s.bvh);
         // Dropping the slot on any early return below counts the batch as unsampled.
@@ -1745,13 +1699,37 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         );
                     }
                     drop(_reconcile_read_guard);
-                    for (cl, &was_replayed) in validated_lists.iter().zip(&replayed) {
-                        cl.state
-                            .transition_recording_epoch_to_submitted(&tl.reaper, ticket);
-                        if was_replayed {
-                            cl.state.release_unexecuted_rt_timestamps();
-                        } else {
-                            cl.state.commit_rt_timestamps_for_submit(&tl.reaper, ticket);
+                    let capture_frame_inspect = crate::frame_inspect::is_capturing();
+                    let capture_last_rtv0 = crate::trace::d3d12_trace_enabled();
+                    let mixed_replay =
+                        replayed.iter().any(|&r| r) && replayed.iter().any(|&r| !r);
+                    for (list_idx, (cl, &was_replayed)) in
+                        validated_lists.iter().zip(&replayed).enumerate()
+                    {
+                        let post = cl.state.finish_direct_list_after_submit(
+                            &tl.reaper,
+                            ticket,
+                            was_replayed,
+                            !mixed_replay,
+                            capture_frame_inspect,
+                            capture_last_rtv0,
+                        );
+                        if let Some(inspect) = post.frame_inspect {
+                            let _cost = frame_cost::scope(Category::DiagCapture);
+                            crate::frame_inspect::harvest_submitted_command_list_with_boundary(
+                                &obj.state.host,
+                                &inspect.ops,
+                                &inspect.skips,
+                                &inspect.indirects,
+                                &inspect.heaps,
+                                boundary_groups.get(list_idx).copied().flatten(),
+                            );
+                        }
+                        if let Some(weak) = post.last_drawn_rtv0 {
+                            *obj.state
+                                .last_drawn_rtv0
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = Some(weak);
                         }
                     }
                     for replay_epoch in pending_replay_epochs.drain(..) {
@@ -1760,56 +1738,17 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     if let Some(sync_epoch) = submit_sync_epoch {
                         sync_epoch.transition_to_submitted(&tl.reaper, ticket);
                     }
-                    // Publish any device-local VA->BDA table uploads strictly AFTER
-                    // `HostGpu::submit` succeeds and the submission ticket is recorded (`#933`
-                    // / `#934`).
-                    for (cl, &was_replayed) in validated_lists.iter().zip(&replayed) {
-                        if !was_replayed {
-                            cl.state.commit_pending_va_table_uploads();
-                        }
-                    }
                     // Only after every submitted recorded segment has published: a list twice
                     // in one batch runs both its recorded segments and a replay.
-                    for (cl, &was_replayed) in validated_lists.iter().zip(&replayed) {
-                        if was_replayed {
-                            cl.state.discard_recorded_uploads_after_replay();
+                    if mixed_replay {
+                        for (cl, &was_replayed) in validated_lists.iter().zip(&replayed) {
+                            if was_replayed {
+                                cl.state.discard_recorded_uploads_after_replay();
+                            }
                         }
                     }
                     for upload in pending_replay_va_uploads {
                         upload.commit_after_submit();
-                    }
-                    for (list_idx, (cl, has_scratch)) in validated_lists
-                        .iter()
-                        .zip(has_scratch_flags.iter().copied())
-                        .enumerate()
-                    {
-                        cl.state.apply_xbox_texture_state_transitions();
-                        cl.state.apply_texture_state_transitions();
-                        if crate::frame_inspect::is_capturing() {
-                            let _cost = frame_cost::scope(Category::DiagCapture);
-                            let (ops, skips, heaps) = cl.state.snapshot_for_frame_inspect();
-                            let indirects = cl.state.snapshot_indirect_captures_for_frame_inspect();
-                            crate::frame_inspect::harvest_submitted_command_list_with_boundary(
-                                &obj.state.host,
-                                &ops,
-                                &skips,
-                                &indirects,
-                                &heaps,
-                                boundary_groups.get(list_idx).copied().flatten(),
-                            );
-                        }
-                        if has_scratch {
-                            cl.state
-                                .record_scratch_retire(Arc::clone(&tl.reaper), ticket);
-                        }
-                        if crate::trace::d3d12_trace_enabled()
-                            && let Some(weak) = cl.state.last_drawn_rtv0()
-                        {
-                            *obj.state
-                                .last_drawn_rtv0
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) = Some(weak);
-                        }
                     }
                     let has_shared_readbacks = !pending_rbs.is_empty();
                     if has_shared_readbacks {

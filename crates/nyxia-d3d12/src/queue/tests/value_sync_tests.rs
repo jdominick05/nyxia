@@ -78,6 +78,7 @@ struct OrderRecordingHost {
     destroyed_buffers: Mutex<Vec<BufferId>>,
     fail_next_submit: Mutex<Option<gantry_host_api::GpuError>>,
     global_barrier_count: AtomicU64,
+    fence_value_calls: AtomicU64,
 }
 
 impl OrderRecordingHost {
@@ -93,6 +94,7 @@ impl OrderRecordingHost {
             destroyed_buffers: Mutex::new(Vec::new()),
             fail_next_submit: Mutex::new(None),
             global_barrier_count: AtomicU64::new(0),
+            fence_value_calls: AtomicU64::new(0),
         }
     }
 
@@ -407,6 +409,7 @@ impl HostGpu for OrderRecordingHost {
         self.inner.destroy_fence(id)
     }
     fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+        self.fence_value_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.fence_value(id)
     }
     fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
@@ -2271,4 +2274,246 @@ fn batch_submit_failure_cleans_up_cmdlists_epoch_and_meta() {
             .reaper
             .is_failed()
     );
+}
+
+#[test]
+fn drain_ready_hoists_reaping_once_per_queue_across_multiple_batches() {
+    use crate::queue::value_sync::{DeferredSegment, SharedListSubmissionMeta};
+
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw_host) as Arc<dyn HostGpu>;
+    let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+        &host,
+        None,
+        Arc::clone(&device_timeline),
+        Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+            Arc::clone(&device_timeline),
+        )),
+    ));
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let q = new_command_queue_for_device(
+        Arc::clone(&host),
+        Arc::clone(&upload_tracker),
+        Arc::new(DescriptorRegistry::new()),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        DeviceOrigin::Xbox,
+        None,
+        None,
+        None,
+    );
+    unsafe {
+        (*q.as_ptr())
+            .state
+            .set_value_sync_scheduler(Arc::clone(&scheduler));
+    }
+    let ctx = q.state.queue_submit_ctx();
+
+    // Create a scratch buffer gated on a future ticket so `reaper.reap_completed()` polls
+    // `host.fence_value()` whenever it is invoked.
+    let init_fence = host.create_fence(0).unwrap();
+    let reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&host),
+        init_fence,
+    ));
+    let scratch_buf = make_buf(&host);
+    reaper.retire(999, vec![scratch_buf]);
+    *ctx.timeline.lock().unwrap() = Some(crate::queue::QueueTimeline {
+        reaper: Arc::clone(&reaper),
+        next_ticket: 1,
+        last_worker_ticket: 0,
+        worker: None,
+    });
+    ctx.has_timeline.store(true, Ordering::Release);
+
+    let make_seg = |bop_addr: u64, bop_val: u32, wait_addr: Option<(u64, u32)>| {
+        let cmd_id = ctx
+            .cmdlist_pool
+            .acquire_recorded(CommandListKind::Graphics)
+            .unwrap();
+        host.begin_command_list(cmd_id).unwrap();
+        host.end_command_list(cmd_id).unwrap();
+        let shared = Arc::new(SharedListSubmissionMeta {
+            va_uploads: Mutex::new(Vec::new()),
+            replay_epoch: Mutex::new(None),
+            recording_epoch: Mutex::new(None),
+            submit_sync_epoch: Mutex::new(None),
+            _retained_handles: Default::default(),
+            shadow_arena: None,
+            is_shadow_mode: false,
+            referenced_shadow_heaps: Arc::new(Vec::new()),
+            xbox_texture_transitions: Vec::new(),
+            texture_state_transitions: Vec::new(),
+            pending_rbs: Mutex::new(Vec::new()),
+            pending_uma_copies: Mutex::new(Vec::new()),
+            pending_query_resolves: Mutex::new(Vec::new()),
+            host: Arc::clone(&host),
+            cl_for_epoch_and_scratch: None,
+            has_scratch: false,
+            submitted_reset_gen: 0,
+            last_submitted_ticket: Mutex::new(None),
+            deferred_released: std::sync::atomic::AtomicBool::new(false),
+            frame_inspect: Mutex::new(None),
+            remaining_segments: std::sync::atomic::AtomicUsize::new(1),
+        });
+        DeferredSegment {
+            queue_ctx: ctx.clone(),
+            cmd_id: Some(cmd_id),
+            value_waits: wait_addr
+                .into_iter()
+                .map(|(address, value)| PendingValueWait {
+                    address,
+                    compare_op: 3, // EQUAL
+                    value: u64::from(value),
+                    is_64: false,
+                })
+                .collect(),
+            bop_writes: vec![PendingBottomOfPipeWrite::U32 {
+                address: bop_addr,
+                value: bop_val,
+            }],
+            dispatch_count: 0,
+            split_compute: false,
+            pinner: None,
+            va_query: None,
+            scheduler_weak: Some(Arc::downgrade(&scheduler)),
+            shared,
+        }
+    };
+
+    // Enqueue 4 segments on one queue where each segment waits on the BOP write of the previous
+    // segment, forcing 4 distinct `execute_queued_segment_batch` calls in one `drain_ready()`.
+    let addr = 0x1000_0000u64;
+    scheduler.enqueue_segments(
+        ctx.queue_id,
+        vec![
+            make_seg(addr, 1, None),
+            make_seg(addr, 2, Some((addr, 1))),
+            make_seg(addr, 3, Some((addr, 2))),
+            make_seg(addr, 4, Some((addr, 3))),
+        ],
+    );
+
+    raw_host.clear_tracking();
+    raw_host.fence_value_calls.store(0, Ordering::Release);
+    scheduler.drain_ready();
+
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    assert_eq!(raw_host.submit_calls().len(), 4);
+    assert_eq!(
+        raw_host.fence_value_calls.load(Ordering::Acquire),
+        1,
+        "expected hoisted reaper.reap_completed() to poll fence_value once per queue per drain"
+    );
+
+    reaper.drain_clean_for_test(999);
+}
+
+#[test]
+fn consolidated_submit_snapshots_preserve_pre_scan_and_post_submit_semantics() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw_host) as Arc<dyn HostGpu>;
+    let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+        &host,
+        None,
+        Arc::clone(&device_timeline),
+        Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+            Arc::clone(&device_timeline),
+        )),
+    ));
+    let q = new_command_queue_for_device(
+        Arc::clone(&host),
+        upload_tracker,
+        Arc::new(DescriptorRegistry::new()),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        DeviceOrigin::Xbox,
+        None,
+        None,
+        None,
+    );
+
+    let make_cl = || {
+        crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&host),
+            Arc::new(DescriptorRegistry::new()),
+            Arc::new(BufferAddressRegistry::default()),
+            Arc::new(DualDepthUavRegistry::default()),
+            None,
+            None,
+            Arc::new(crate::host_handle::DeferredHostHandleReaper::new()),
+            Some(Arc::clone(&device_timeline)),
+            None,
+            Arc::new(crate::rt_control::RtControlState::with_config(
+                crate::rt_control::RtControlConfig::default(),
+            )),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("cl")
+    };
+
+    // Direct-indexed list with no known bound heaps must yield `full_scan_heap_ids == None`
+    // (fallback to scanning all shader-visible heaps).
+    let cl_direct_unknown = make_cl();
+    cl_direct_unknown
+        .state
+        .set_uses_directly_indexed_heap_for_test(true);
+    let entry = cl_direct_unknown.state.pre_scan_for_submit(true);
+    assert!(entry.uses_directly_indexed_heap);
+    assert!(!entry.has_bound_table_ranges);
+    assert!(!entry.has_value_waits);
+    assert!(entry.bound_shader_visible_heap_ids.is_none());
+
+    // Direct submit snapshot captures scratch + diag flags under one lock.
+    let buf = make_buf(&host);
+    cl_direct_unknown.state.push_scratch_buffer_for_test(buf);
+    cl_direct_unknown
+        .state
+        .set_diag_psb_uma_admitted_for_test(true);
+    let direct_meta = cl_direct_unknown.state.snapshot_direct_submit_meta();
+    assert!(direct_meta.has_scratch);
+    assert!(direct_meta.has_diag_psb_uma_admitted);
+    assert!(!direct_meta.has_split_compute_segments);
+    assert!(!direct_meta.has_pending_va_table_uploads);
+    assert!(!direct_meta.has_recorded_rt_timestamps);
+
+    // Deferred submit snapshot increments `deferred_in_flight` and preserves flags.
+    assert_eq!(cl_direct_unknown.state.deferred_in_flight_for_test(), 0);
+    let deferred_meta = cl_direct_unknown.state.snapshot_deferred_submit_meta(false);
+    assert_eq!(cl_direct_unknown.state.deferred_in_flight_for_test(), 1);
+    assert!(deferred_meta.has_scratch);
+    assert!(!deferred_meta.split_compute);
+    assert!(deferred_meta.frame_inspect.is_none());
+
+    // `finish_direct_list_after_submit` transitions recording epoch and records scratch ticket.
+    let fence = host.create_fence(0).unwrap();
+    let reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&host),
+        fence,
+    ));
+    let rec_epoch = cl_direct_unknown.state.pin_recording_epoch_for_test();
+    assert!(device_timeline.is_epoch_active_pinned(rec_epoch));
+    let post = cl_direct_unknown
+        .state
+        .finish_direct_list_after_submit(&reaper, 7, false, true, false, false);
+    assert!(post.frame_inspect.is_none());
+    assert!(post.last_drawn_rtv0.is_none());
+    assert!(!device_timeline.is_epoch_active_pinned(rec_epoch));
+
+    // Clean up deferred_in_flight so drop doesn't wait.
+    cl_direct_unknown.state.finish_deferred_submission_aborted();
+    reaper.drain_clean_for_test(7);
+    let _ = q;
 }
