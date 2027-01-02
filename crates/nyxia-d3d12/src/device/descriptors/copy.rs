@@ -394,6 +394,144 @@ fn hold_copied_slots<'a>(chunks: &'a [DescriptorCopyChunk]) -> Vec<SomeSlots<'a>
     heaps.iter().map(hold).collect()
 }
 
+/// Zero-allocation fastpath for single-slot shader descriptor copies (`CBV_SRV_UAV` / `SAMPLER`).
+///
+/// Mirrors the exact lock ordering (`scrub_gate` read -> `SlotOrder` -> `src_slots` / side tables
+/// -> `tokens` -> `dst_slots` -> side tables -> Xbox token write), retired-view/dead-BDA
+/// nullification, and `Empty` slot handling of [`copy_host_descriptor_chunks_inner`] without
+/// allocating any temporary `Vec`s.
+fn copy_single_shader_descriptor(
+    host: &dyn HostGpu,
+    descriptors: &DescriptorRegistry,
+    device_origin: DeviceOrigin,
+    dst_entry: &Arc<HeapEntry>,
+    dst_slot: u32,
+    src_entry: &Arc<HeapEntry>,
+    src_slot: u32,
+) -> bool {
+    let is_xbox = device_origin == DeviceOrigin::Xbox;
+    if is_xbox {
+        let apart = crate::frame_cost::off_submit_sync();
+        descriptors.sync_copy_source_range(host, src_entry, src_slot, 1);
+        drop(apart);
+        if (src_entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0 {
+            trace_xbox_copy_desc_sv(1);
+        }
+    }
+    let _scrub_guard = descriptors.lock_scrub_read();
+    let (_ord_a, _ord_b);
+    if Arc::ptr_eq(src_entry, dst_entry) {
+        let pair = [src_slot, dst_slot];
+        let slots = if src_slot == dst_slot {
+            &pair[..1]
+        } else {
+            &pair[..]
+        };
+        _ord_a = src_entry.order.some(slots.iter().copied());
+        _ord_b = None;
+    } else if Arc::as_ptr(src_entry) < Arc::as_ptr(dst_entry) {
+        _ord_a = src_entry.order.some(std::iter::once(src_slot));
+        _ord_b = Some(dst_entry.order.some(std::iter::once(dst_slot)));
+    } else {
+        _ord_a = dst_entry.order.some(std::iter::once(dst_slot));
+        _ord_b = Some(src_entry.order.some(std::iter::once(src_slot)));
+    }
+    let src_val = {
+        let src_slots = src_entry.slots.read().unwrap_or_else(|p| p.into_inner());
+        let Some(&val) = src_slots.get(src_slot as usize) else {
+            return false;
+        };
+        val
+    };
+    let uav_meta = src_entry
+        .has_uav_subresources()
+        .then(|| src_entry.get_uav_subresource(src_slot))
+        .flatten();
+    let buf_meta = src_entry
+        .has_buffer_view_meta()
+        .then(|| src_entry.get_buffer_view_meta(src_slot))
+        .flatten();
+    let is_retired = crate::heap::slot_texture_view_id(src_val)
+        .is_some_and(|view| descriptors.is_texture_view_retired(view))
+        || crate::heap::slot_buffer_bda(src_val)
+            .is_some_and(|bda| descriptors.is_buffer_bda_dead(bda));
+    let (Some(dst_heap), Some(src_heap)) = (dst_entry.host_heap_id(), src_entry.host_heap_id())
+    else {
+        return false;
+    };
+    let null_desc = if is_retired {
+        let Some(nd) = crate::heap::null_descriptor_for_heap(dst_entry.desc.ty) else {
+            return false;
+        };
+        Some(nd)
+    } else {
+        None
+    };
+    if !is_retired {
+        let copy = [DescriptorCopy::new(
+            DescriptorRange::new(dst_heap, dst_slot, 1),
+            DescriptorRange::new(src_heap, src_slot, 1),
+        )];
+        if host.copy_descriptors(&copy).is_err() {
+            return false;
+        }
+        host.descriptors_written(DescriptorRange::new(dst_heap, dst_slot, 1));
+    } else if let Some(nd) = null_desc
+        && host.write_descriptors(dst_heap, dst_slot, &[nd]).is_ok()
+    {
+        host.descriptors_written(DescriptorRange::new(dst_heap, dst_slot, 1));
+    }
+    // Intern token BEFORE locking `dst_entry.slots` to preserve strict lock order (`tokens` -> `slots`).
+    let token_words: Option<[u64; 4]> = if is_xbox {
+        if is_retired {
+            Some([0; 4])
+        } else {
+            match src_val {
+                CpuDescriptorSlot::Shader(desc) => Some(
+                    descriptors
+                        .intern_xbox_token_with_meta(dst_entry.desc.ty, desc, uav_meta, buf_meta)
+                        .unwrap_or([0; 4]),
+                ),
+                CpuDescriptorSlot::Empty => Some([0; 4]),
+                _ => None,
+            }
+        }
+    } else {
+        None
+    };
+    let effective = if is_retired && let Some(nd) = null_desc {
+        CpuDescriptorSlot::Shader(nd)
+    } else {
+        src_val
+    };
+    let eff_uav = (!is_retired).then_some(uav_meta).flatten();
+    let eff_buf = (!is_retired).then_some(buf_meta).flatten();
+    let mut dst_slots = dst_entry.slots.write().unwrap_or_else(|p| p.into_inner());
+    let Some(target) = dst_slots.get_mut(dst_slot as usize) else {
+        return false;
+    };
+    let old = *target;
+    *target = effective;
+    if matches!(effective, CpuDescriptorSlot::Empty) {
+        dst_entry.mark_slot_empty(dst_slot);
+    } else {
+        dst_entry.mark_slot_written(dst_slot);
+    }
+    dst_entry.track_texture_view_slot_change(dst_slot, old, effective);
+    if crate::heap::slot_buffer_bda(effective).is_some() {
+        descriptors.note_buffer_descriptor_present();
+    }
+    dst_entry.track_buffer_bda_slot_change(dst_slot, old, effective);
+    dst_entry.set_uav_subresource(dst_slot, eff_uav);
+    dst_entry.set_buffer_view_meta(dst_slot, eff_buf);
+    drop(dst_slots);
+    if let Some(words) = token_words {
+        let _ = descriptors.write_xbox_slot_token(dst_entry, dst_slot, words);
+    }
+    descriptors.record_copied_run_stats(1, 1);
+    true
+}
+
 fn copy_host_descriptor_chunks_inner(
     host: &dyn HostGpu,
     descriptors: &DescriptorRegistry,
@@ -403,6 +541,18 @@ fn copy_host_descriptor_chunks_inner(
 ) -> bool {
     if chunks.is_empty() {
         return true;
+    }
+    if chunks.len() == 1 && chunks[0].count == 1 {
+        let chunk = &chunks[0];
+        return copy_single_shader_descriptor(
+            host,
+            descriptors,
+            device_origin,
+            &chunk.dst_entry,
+            chunk.dst_slot,
+            &chunk.src_entry,
+            chunk.src_slot,
+        );
     }
     let is_xbox = device_origin == DeviceOrigin::Xbox;
     if is_xbox {
@@ -736,11 +886,7 @@ fn copy_host_descriptor_chunks_inner(
                     .buffer_bda_slots
                     .write()
                     .unwrap_or_else(|p| p.into_inner());
-                for (dst_slot, old_bda, new_bda) in bda_changes {
-                    crate::heap::apply_buffer_bda_slot_change(
-                        &mut index, dst_slot, old_bda, new_bda,
-                    );
-                }
+                index.apply_changes(&bda_changes);
             }
             if saw_buffer_bda {
                 descriptors.note_buffer_descriptor_present();
@@ -1105,6 +1251,23 @@ pub(in crate::device) unsafe extern "win64" fn dev_copy_descriptors_simple(
     ) else {
         return;
     };
+    if num_descriptors == 1
+        && matches!(
+            heaps_type,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        )
+    {
+        let _ = copy_single_shader_descriptor(
+            &*dev.state.host,
+            &dev.state.descriptors,
+            dev.state.device_origin,
+            &dst_range.entry,
+            dst_range.start_slot,
+            &src_range.entry,
+            src_range.start_slot,
+        );
+        return;
+    }
     let dest_ranges = [dst_range];
     let src_ranges = [src_range];
     copy_descriptor_ranges(
@@ -1115,4 +1278,369 @@ pub(in crate::device) unsafe extern "win64" fn dev_copy_descriptors_simple(
         u64::from(num_descriptors),
     );
 }
+}
+
+#[cfg(test)]
+mod single_slot_copy_tests {
+    use super::*;
+    use crate::heap::{
+        DESCRIPTOR_HANDLE_INCREMENT, HeapCpuBacking, new_test_heap_entry,
+        try_alloc_descriptor_heap_storage,
+    };
+    use crate::placement::PlacementBacking;
+    use crate::types::D3D12_DESCRIPTOR_HEAP_DESC;
+    use gantry_host_api::descriptor::{BufferView, DescriptorHeapDesc, DescriptorKind};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::{BufferDesc, BufferUsage, Format, TextureDesc, TextureUsage};
+    use std::collections::HashSet;
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    struct TestPinner(usize, usize);
+    struct TestPin;
+    impl crate::exports::GuestMemoryPin for TestPin {}
+    impl crate::exports::GuestMemoryPinner for TestPinner {
+        fn pin_readable(
+            &self,
+            addr: usize,
+            size: usize,
+        ) -> Option<Box<dyn crate::exports::GuestMemoryPin>> {
+            let end = addr.checked_add(size)?;
+            (addr >= self.0 && end <= self.0 + self.1)
+                .then(|| Box::new(TestPin) as Box<dyn crate::exports::GuestMemoryPin>)
+        }
+        fn pin_writable(
+            &self,
+            addr: usize,
+            size: usize,
+        ) -> Option<Box<dyn crate::exports::GuestMemoryPin>> {
+            self.pin_readable(addr, size)
+        }
+    }
+
+    fn make_placed_heap(host: &Arc<dyn HostGpu>, count: u32, address: usize) -> Arc<HeapEntry> {
+        let host_heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::ShaderResourceView,
+                count,
+                shader_visible: true,
+            })
+            .expect("host heap");
+        Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: count,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(
+                crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(host), host_heap),
+            )),
+            slots: RwLock::new(vec![CpuDescriptorSlot::Empty; count as usize]),
+            texture_view_slots: Default::default(),
+            buffer_bda_slots: Default::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: vec![0u64; count as usize].into(),
+            cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
+                address,
+                byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
+            }),
+            com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
+        })
+    }
+
+    fn read_words(storage: &[crate::heap::CpuDescriptorSlotStorage], slot: usize) -> [u64; 4] {
+        // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]` wrapping `[AtomicU64; 4]`,
+        // and no concurrent writer is active during test assertions.
+        unsafe { *storage.as_ptr().cast::<[u64; 4]>().add(slot) }
+    }
+
+    fn make_texture_view(host: &dyn HostGpu) -> TextureViewId {
+        let tex = host
+            .create_texture(&TextureDesc::texture_2d(
+                4,
+                4,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    unordered_access: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .expect("tex");
+        host.create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .expect("view")
+    }
+
+    #[test]
+    fn single_slot_copy_covers_same_cross_heap_self_uav_bufmeta_empty_and_retired() {
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let reg = DescriptorRegistry::new();
+        let (dst_backing, _) = try_alloc_descriptor_heap_storage(8).expect("dst backing");
+        let dst_base = dst_backing.as_ptr() as usize;
+        let (src_backing, _) = try_alloc_descriptor_heap_storage(8).expect("src backing");
+        let src_base = src_backing.as_ptr() as usize;
+        // Cover only `dst_backing` so Xbox `sync_copy_source_range` on `src_placed` leaves
+        // intentionally seeded retired/dead mirror slots intact for direct nullification testing.
+        reg.set_memory_hooks(
+            None,
+            Some(Arc::new(TestPinner(
+                dst_base,
+                8 * DESCRIPTOR_HANDLE_INCREMENT,
+            ))),
+        );
+
+        let a = new_test_heap_entry(&host, 8);
+        let b = new_test_heap_entry(&host, 8);
+        let dst_placed = make_placed_heap(&host, 8, dst_base);
+        let src_placed = make_placed_heap(&host, 8, src_base);
+        reg.try_insert(Arc::clone(&a)).expect("a");
+        reg.try_insert(Arc::clone(&b)).expect("b");
+        reg.try_insert(Arc::clone(&dst_placed)).expect("dst");
+        reg.try_insert(Arc::clone(&src_placed)).expect("src");
+
+        let view_live = make_texture_view(&*host);
+        let view_uav = make_texture_view(&*host);
+        let view_retired = make_texture_view(&*host);
+        let buf = host
+            .create_buffer(&BufferDesc::new(
+                512,
+                BufferUsage {
+                    constant: true,
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("buf");
+        let bda = host.buffer_address(buf).expect("bda");
+        let dead_buf = host
+            .create_buffer(&BufferDesc::new(256, BufferUsage::CONSTANT))
+            .expect("dead");
+        let dead_bda = host.buffer_address(dead_buf).expect("dead bda");
+
+        let uav_sub = UavTextureSubresource {
+            base_mip: 0,
+            base_layer: 2,
+            layer_count: 1,
+        };
+        let buf_meta = BufferViewMeta {
+            slab_id: Some(buf),
+            slab_offset: 64,
+            size: 128,
+            stride: 0,
+            format: None,
+            is_uav: true,
+            is_rtas: false,
+            guest_va: 0x4000_0000,
+            guest_host_bda: bda,
+            currently_shadow: false,
+        };
+        let buf_desc = Descriptor::Buffer(BufferView::raw(bda, 128));
+        let uav_desc = Descriptor::StorageTexture(view_uav);
+        let tex_desc = Descriptor::Texture(view_live);
+        let null_slot = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)));
+
+        // Cross-heap Windows copies in both pointer orders (`a -> b` and `b -> a`).
+        a.set_slot_tracked(0, CpuDescriptorSlot::Shader(uav_desc));
+        a.set_uav_subresource(0, Some(uav_sub));
+        let before = reg.write_test_counters();
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Windows,
+            &b,
+            3,
+            &a,
+            0,
+        ));
+        let after = reg.write_test_counters();
+        assert_eq!((after.2 - before.2, after.3 - before.3), (1, 1));
+        assert_eq!(
+            b.slots.read().unwrap()[3],
+            CpuDescriptorSlot::Shader(uav_desc)
+        );
+        assert_eq!(b.get_uav_subresource(3), Some(uav_sub));
+        assert!(b.has_uav_subresources());
+        assert!(b.written_slots().unwrap().range_all_written(3, 1));
+
+        // Same-heap copy (`b[3] -> b[5]`) and self-copy (`b[5] -> b[5]`).
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Windows,
+            &b,
+            5,
+            &b,
+            3,
+        ));
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Windows,
+            &b,
+            5,
+            &b,
+            5,
+        ));
+        assert_eq!(
+            b.slots.read().unwrap()[5],
+            CpuDescriptorSlot::Shader(uav_desc)
+        );
+        assert_eq!(b.get_uav_subresource(5), Some(uav_sub));
+
+        // Reverse pointer order copy (`b[5] -> a[2]`) and overwrite with empty clears UAV meta +
+        // marks slot unwritten.
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Windows,
+            &a,
+            2,
+            &b,
+            5,
+        ));
+        assert_eq!(a.get_uav_subresource(2), Some(uav_sub));
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Windows,
+            &a,
+            2,
+            &b,
+            7, // Empty
+        ));
+        assert_eq!(a.slots.read().unwrap()[2], CpuDescriptorSlot::Empty);
+        assert_eq!(a.get_uav_subresource(2), None);
+        assert!(!a.written_slots().unwrap().range_all_written(2, 1));
+
+        // Xbox single-slot copies: live texture token, inline buffer view token + meta, retired
+        // texture view nullification, dead buffer BDA nullification, and empty slot zero token.
+        let tok_tex = reg
+            .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, tex_desc, None)
+            .expect("tex tok");
+        let tok_buf = reg
+            .intern_xbox_token_with_meta(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                buf_desc,
+                None,
+                Some(buf_meta),
+            )
+            .expect("buf tok");
+        let _tok_retired = reg
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Texture(view_retired),
+                None,
+            )
+            .expect("retired tok");
+        src_placed.set_slot_tracked(0, CpuDescriptorSlot::Shader(tex_desc));
+        src_placed.set_slot_tracked(1, CpuDescriptorSlot::Shader(buf_desc));
+        src_placed.set_buffer_view_meta(1, Some(buf_meta));
+        src_placed.set_slot_tracked(
+            2,
+            CpuDescriptorSlot::Shader(Descriptor::Texture(view_retired)),
+        );
+        src_placed.set_slot_tracked(
+            3,
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(dead_bda, 64))),
+        );
+        src_placed.set_slot_tracked(4, CpuDescriptorSlot::Empty);
+        assert_eq!(
+            reg.invalidate_texture_view_tokens(&HashSet::from([view_retired])),
+            1
+        );
+        reg.invalidate_buffer_views(&[(dead_bda, 64)]);
+
+        dst_placed.set_reconciled_shadow_state(55, false);
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Xbox,
+            &dst_placed,
+            0,
+            &src_placed,
+            0,
+        ));
+        assert_eq!(read_words(&dst_backing, 0), tok_tex);
+        assert_eq!(dst_placed.last_synced.get(0), Some(tok_tex[1]));
+        assert_eq!(dst_placed.last_reconciled_shadow_gen(), 55);
+
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Xbox,
+            &dst_placed,
+            1,
+            &src_placed,
+            1,
+        ));
+        assert_eq!(read_words(&dst_backing, 1), tok_buf);
+        assert_eq!(dst_placed.last_synced.get(1), Some(tok_buf[1]));
+        assert_eq!(dst_placed.get_buffer_view_meta(1), Some(buf_meta));
+        assert!(dst_placed.has_buffer_view_meta());
+        assert_eq!(dst_placed.last_reconciled_shadow_gen(), 0);
+
+        // Overwriting buffer meta slot with live texture clears `buffer_view_meta` and flips flag.
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Xbox,
+            &dst_placed,
+            1,
+            &src_placed,
+            0,
+        ));
+        assert_eq!(dst_placed.get_buffer_view_meta(1), None);
+        assert!(!dst_placed.has_buffer_view_meta());
+
+        // Retired texture view -> nullified + zero token + `last_synced == 0`.
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Xbox,
+            &dst_placed,
+            2,
+            &src_placed,
+            2,
+        ));
+        assert_eq!(dst_placed.slots.read().unwrap()[2], null_slot);
+        assert_eq!(read_words(&dst_backing, 2), [0; 4]);
+        assert_eq!(dst_placed.last_synced.get(2), Some(0));
+
+        // Dead buffer BDA -> nullified + zero token + `last_synced == 0`.
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Xbox,
+            &dst_placed,
+            3,
+            &src_placed,
+            3,
+        ));
+        assert_eq!(dst_placed.slots.read().unwrap()[3], null_slot);
+        assert_eq!(read_words(&dst_backing, 3), [0; 4]);
+        assert_eq!(dst_placed.last_synced.get(3), Some(0));
+
+        // Empty slot -> `Empty` + zero token + `last_synced == 0` + unwritten.
+        assert!(copy_single_shader_descriptor(
+            &*host,
+            &reg,
+            DeviceOrigin::Xbox,
+            &dst_placed,
+            0,
+            &src_placed,
+            4,
+        ));
+        assert_eq!(
+            dst_placed.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Empty
+        );
+        assert_eq!(read_words(&dst_backing, 0), [0; 4]);
+        assert_eq!(dst_placed.last_synced.get(0), Some(0));
+        assert!(!dst_placed.written_slots().unwrap().range_all_written(0, 1));
+    }
 }

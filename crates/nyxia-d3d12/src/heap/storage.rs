@@ -428,7 +428,9 @@ const SLOT_MAP_PAGE_MASK: usize = SLOT_MAP_PAGE_LEN - 1;
 /// Number of `u64` words in a page's occupancy bitmask (`256 / 64 = 4`).
 const SLOT_MAP_MASK_WORDS: usize = SLOT_MAP_PAGE_LEN / 64;
 /// Maximum number of empty pages retained in [`SlotMap`]'s freelist to avoid alloc/free churn.
-const SLOT_MAP_FREELIST_CAP: usize = 2;
+const SLOT_MAP_FREELIST_CAP: usize = 64;
+/// Maximum number of empty 32-byte pages retained in [`PagedSlotBitSet`]'s freelist.
+const BITSET_FREELIST_CAP: usize = 8;
 /// Upper bound on outer page pointers for a descriptor heap (`MAX_DESCRIPTOR_HEAP_DESCRIPTORS / 256`).
 const MAX_SLOT_MAP_PAGES: usize =
     (MAX_DESCRIPTOR_HEAP_DESCRIPTORS as usize).div_ceil(SLOT_MAP_PAGE_LEN);
@@ -1023,7 +1025,7 @@ const VIEW_SLOTS_PAGE_MASK: usize = VIEW_SLOTS_PAGE_SIZE - 1;
 /// Larger indices (such as synthetic test IDs) route directly to `overflow`.
 const VIEW_SLOTS_MAX_DIRECT_INDEX: u32 = 1 << 20;
 /// Maximum number of empty pages retained in [`ViewSlots`]'s freelist to avoid alloc/free churn.
-const VIEW_SLOTS_FREELIST_CAP: usize = 4;
+const VIEW_SLOTS_FREELIST_CAP: usize = 32;
 /// How far ahead `ViewSlots::apply_changes` prefetches upcoming direct-table entries on x86_64.
 #[cfg(target_arch = "x86_64")]
 const VIEW_SLOTS_PREFETCH_AHEAD: usize = 8;
@@ -1483,7 +1485,7 @@ impl PagedSlotBitSet {
         };
         if became_empty
             && let Some(empty_page) = page_opt.take()
-            && self.freelist.len() < SLOT_MAP_FREELIST_CAP
+            && self.freelist.len() < BITSET_FREELIST_CAP
         {
             self.freelist.push(empty_page);
         }
@@ -1561,7 +1563,7 @@ impl PagedSlotBitSet {
             };
             if became_empty
                 && let Some(empty_page) = page_opt.take()
-                && self.freelist.len() < SLOT_MAP_FREELIST_CAP
+                && self.freelist.len() < BITSET_FREELIST_CAP
             {
                 self.freelist.push(empty_page);
             }
@@ -1915,9 +1917,58 @@ impl BufferBdaSlots {
                 (None, Some(n)) => n,
                 (Some(p), None) => p,
                 (Some(p), Some(n)) => {
-                    self.remove_slot_in_bucket(p, slot);
-                    self.insert_slot_in_bucket(n, slot);
-                    i += 1;
+                    // Advance across consecutive transitions sharing the same (p -> n) pair
+                    // (plus interleaved same-bucket no-ops) so each BTreeMap bucket is looked up
+                    // at most once per run.
+                    let run_start = i;
+                    let mut run_end = i + 1;
+                    while run_end < changes.len() {
+                        let (_, ob, nb) = changes[run_end];
+                        let pb = bda_bucket_opt(ob);
+                        let nbb = bda_bucket_opt(nb);
+                        if pb == nbb || (pb == Some(p) && nbb == Some(n)) {
+                            run_end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if run_end == run_start + 1 {
+                        self.remove_slot_in_bucket(p, slot);
+                        self.insert_slot_in_bucket(n, slot);
+                    } else {
+                        let mut any_valid_insert = false;
+                        if let btree_map::Entry::Occupied(mut occ) = self.buckets.entry(p) {
+                            let bucket = occ.get_mut();
+                            for &(s, ob, nb) in &changes[run_start..run_end] {
+                                if bda_bucket_opt(ob) == Some(p) && bda_bucket_opt(nb) == Some(n) {
+                                    bucket.remove(s);
+                                    any_valid_insert |= s < MAX_DESCRIPTOR_HEAP_DESCRIPTORS;
+                                }
+                            }
+                            if bucket.is_empty() {
+                                occ.remove();
+                            }
+                        } else {
+                            any_valid_insert =
+                                changes[run_start..run_end].iter().any(|&(s, ob, nb)| {
+                                    s < MAX_DESCRIPTOR_HEAP_DESCRIPTORS
+                                        && bda_bucket_opt(ob) == Some(p)
+                                        && bda_bucket_opt(nb) == Some(n)
+                                });
+                        }
+                        if any_valid_insert {
+                            let bucket = self.buckets.entry(n).or_default();
+                            for &(s, ob, nb) in &changes[run_start..run_end] {
+                                if s < MAX_DESCRIPTOR_HEAP_DESCRIPTORS
+                                    && bda_bucket_opt(ob) == Some(p)
+                                    && bda_bucket_opt(nb) == Some(n)
+                                {
+                                    bucket.insert(s);
+                                }
+                            }
+                        }
+                    }
+                    i = run_end;
                     continue;
                 }
                 (None, None) => unreachable!(),
@@ -2003,6 +2054,92 @@ impl BufferBdaSlots {
     }
 }
 
+/// Side-table `RwLock<SlotMap<V>>` paired with an atomic `non_empty` flag so hot paths can skip
+/// locking empty tables with a single `Ordering::Acquire` load.
+///
+/// Any caller that inserts or removes entries MUST acquire the lock through [`Self::write_tracked`]
+/// so `non_empty` stays synchronized with `Ordering::Release` before the write lock drops.
+pub(crate) struct TrackedSlotMap<V> {
+    lock: RwLock<SlotMap<V>>,
+    non_empty: std::sync::atomic::AtomicBool,
+}
+
+impl<V> Default for TrackedSlotMap<V> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            lock: RwLock::new(SlotMap::new()),
+            non_empty: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl<V> std::ops::Deref for TrackedSlotMap<V> {
+    type Target = RwLock<SlotMap<V>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.lock
+    }
+}
+
+impl<V> TrackedSlotMap<V> {
+    #[inline]
+    pub(crate) fn has_entries(&self) -> bool {
+        self.non_empty.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty_fast(&self) -> bool {
+        !self.non_empty.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn write_tracked(&self) -> TrackedSlotMapWriteGuard<'_, V> {
+        let guard = self.lock.write().unwrap_or_else(|p| p.into_inner());
+        let was_non_empty = !guard.is_empty();
+        TrackedSlotMapWriteGuard {
+            guard,
+            non_empty: &self.non_empty,
+            was_non_empty,
+        }
+    }
+}
+
+/// Exclusive write guard for [`TrackedSlotMap`] that updates its atomic `non_empty` flag with
+/// `Ordering::Release` before releasing the lock whenever emptiness changed.
+pub(crate) struct TrackedSlotMapWriteGuard<'a, V> {
+    guard: std::sync::RwLockWriteGuard<'a, SlotMap<V>>,
+    non_empty: &'a std::sync::atomic::AtomicBool,
+    was_non_empty: bool,
+}
+
+impl<V> std::ops::Deref for TrackedSlotMapWriteGuard<'_, V> {
+    type Target = SlotMap<V>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<V> std::ops::DerefMut for TrackedSlotMapWriteGuard<'_, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<V> Drop for TrackedSlotMapWriteGuard<'_, V> {
+    #[inline]
+    fn drop(&mut self) {
+        let now_non_empty = !self.guard.is_empty();
+        if now_non_empty != self.was_non_empty {
+            self.non_empty.store(now_non_empty, Ordering::Release);
+        }
+    }
+}
+
 /// Per-heap backing entry stored in [`DescriptorRegistry`].
 pub struct HeapEntry {
     /// Heap description.
@@ -2029,9 +2166,9 @@ pub struct HeapEntry {
     /// Lock order: acquired strictly AFTER `slots` and `texture_view_slots` (never reverse).
     pub(crate) buffer_bda_slots: RwLock<BufferBdaSlots>,
     /// Sparse per-slot subresource metadata for `TEXTURE2D` / `TEXTURE2DARRAY` UAV views.
-    pub(crate) uav_subresources: RwLock<SlotMap<UavTextureSubresource>>,
+    pub(crate) uav_subresources: TrackedSlotMap<UavTextureSubresource>,
     /// Sparse per-slot buffer-view metadata for `ShadowArena` descriptor reconciliation (`#1066`).
-    pub(crate) buffer_view_meta: RwLock<SlotMap<BufferViewMeta>>,
+    pub(crate) buffer_view_meta: TrackedSlotMap<BufferViewMeta>,
     /// Last `ShadowArenaOwner::generation()` reconciled on this heap (`0` = never / dirty).
     pub(crate) last_reconciled_shadow_gen: AtomicU64,
     /// Compact packed `(token_id | (generation << 32))` mirror state for Xbox shader-visible
@@ -2204,6 +2341,20 @@ impl HeapEntry {
         self.replace_slot_tracked(&mut slots, slot, new_slot)
     }
 
+    /// Lock-free check whether `uav_subresources` currently holds any entry.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_uav_subresources(&self) -> bool {
+        self.uav_subresources.has_entries()
+    }
+
+    /// Lock-free check whether `buffer_view_meta` currently holds any entry.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_buffer_view_meta(&self) -> bool {
+        self.buffer_view_meta.has_entries()
+    }
+
     /// Record or clear subresource metadata for a UAV descriptor slot.
     ///
     /// Callers must keep this paired with the matching texture descriptor kind in `slots` (the
@@ -2214,19 +2365,10 @@ impl HeapEntry {
         if slot >= self.desc.num_descriptors {
             return;
         }
-        if sub.is_none()
-            && self
-                .uav_subresources
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty()
-        {
+        if sub.is_none() && self.uav_subresources.is_empty_fast() {
             return;
         }
-        let mut map = self
-            .uav_subresources
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut map = self.uav_subresources.write_tracked();
         match sub {
             Some(meta) => {
                 map.insert(slot, meta);
@@ -2240,6 +2382,9 @@ impl HeapEntry {
     /// Look up subresource metadata for a UAV descriptor slot, if present.
     #[must_use]
     pub fn get_uav_subresource(&self, slot: u32) -> Option<UavTextureSubresource> {
+        if self.uav_subresources.is_empty_fast() {
+            return None;
+        }
         self.uav_subresources
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -2260,19 +2405,39 @@ impl HeapEntry {
         if count == 0 {
             return;
         }
+        if src.uav_subresources.is_empty_fast() {
+            if !self.uav_subresources.is_empty_fast() {
+                let mut dst_map = self.uav_subresources.write_tracked();
+                if !dst_map.is_empty() {
+                    for i in 0..count {
+                        dst_map.remove(&(dst_start + i));
+                    }
+                }
+            }
+            return;
+        }
         let snapshot: Vec<Option<UavTextureSubresource>> = {
             let src_map = src
                 .uav_subresources
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
+            if src_map.is_empty() {
+                drop(src_map);
+                if !self.uav_subresources.is_empty_fast() {
+                    let mut dst_map = self.uav_subresources.write_tracked();
+                    if !dst_map.is_empty() {
+                        for i in 0..count {
+                            dst_map.remove(&(dst_start + i));
+                        }
+                    }
+                }
+                return;
+            }
             (0..count)
                 .map(|i| src_map.get(&(src_start + i)).copied())
                 .collect()
         };
-        let mut dst_map = self
-            .uav_subresources
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut dst_map = self.uav_subresources.write_tracked();
         for (i, meta) in snapshot.into_iter().enumerate() {
             let dst_slot = dst_start + i as u32;
             if dst_slot >= self.desc.num_descriptors {
@@ -2299,19 +2464,10 @@ impl HeapEntry {
         if slot >= self.desc.num_descriptors {
             return;
         }
-        if meta.is_none()
-            && self
-                .buffer_view_meta
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty()
-        {
+        if meta.is_none() && self.buffer_view_meta.is_empty_fast() {
             return;
         }
-        let mut map = self
-            .buffer_view_meta
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut map = self.buffer_view_meta.write_tracked();
         match meta {
             Some(m) => {
                 map.insert(slot, m);
@@ -2328,6 +2484,9 @@ impl HeapEntry {
     /// Look up sparse buffer-view metadata for `slot`, if present (`#1066`).
     #[must_use]
     pub fn get_buffer_view_meta(&self, slot: u32) -> Option<BufferViewMeta> {
+        if self.buffer_view_meta.is_empty_fast() {
+            return None;
+        }
         self.buffer_view_meta
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -2348,6 +2507,17 @@ impl HeapEntry {
         if count == 0 {
             return;
         }
+        if src.buffer_view_meta.is_empty_fast() {
+            if !self.buffer_view_meta.is_empty_fast() {
+                let mut dst_map = self.buffer_view_meta.write_tracked();
+                if !dst_map.is_empty() {
+                    for i in 0..count {
+                        dst_map.remove(&(dst_start + i));
+                    }
+                }
+            }
+            return;
+        }
         let snapshot: Vec<Option<BufferViewMeta>> = {
             let src_map = src
                 .buffer_view_meta
@@ -2356,13 +2526,12 @@ impl HeapEntry {
             if src_map.is_empty() {
                 // Fast check: clear destination only if `self` actually holds entries.
                 drop(src_map);
-                let mut dst_map = self
-                    .buffer_view_meta
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner());
-                if !dst_map.is_empty() {
-                    for i in 0..count {
-                        dst_map.remove(&(dst_start + i));
+                if !self.buffer_view_meta.is_empty_fast() {
+                    let mut dst_map = self.buffer_view_meta.write_tracked();
+                    if !dst_map.is_empty() {
+                        for i in 0..count {
+                            dst_map.remove(&(dst_start + i));
+                        }
                     }
                 }
                 return;
@@ -2372,10 +2541,7 @@ impl HeapEntry {
                 .collect()
         };
         let mut inserted_any = false;
-        let mut dst_map = self
-            .buffer_view_meta
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut dst_map = self.buffer_view_meta.write_tracked();
         for (i, meta) in snapshot.into_iter().enumerate() {
             let dst_slot = dst_start + i as u32;
             if dst_slot >= self.desc.num_descriptors {
@@ -2459,8 +2625,8 @@ impl HeapEntry {
             slots: RwLock::new(Vec::new()),
             texture_view_slots: RwLock::default(),
             buffer_bda_slots: RwLock::default(),
-            uav_subresources: RwLock::default(),
-            buffer_view_meta: RwLock::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
             last_synced: Default::default(),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(Box::new([]))),
@@ -3038,6 +3204,62 @@ mod buffer_bda_slots_tests {
     }
 
     #[test]
+    fn apply_changes_batches_cross_bucket_some_to_some_runs() {
+        let mut batched = BufferBdaSlots::default();
+        let mut single = BufferBdaSlots::default();
+        let b1 = BUCKET_SIZE + 0x100;
+        let b1_alt = BUCKET_SIZE + 0x200;
+        let b2 = BUCKET_SIZE * 2 + 0x100;
+        let b2_alt = BUCKET_SIZE * 2 + 0x300;
+        let b3 = BUCKET_SIZE * 3 + 0x100;
+        let b4 = BUCKET_SIZE * 4 + 0x100;
+
+        for s in 0..12u32 {
+            batched.insert_slot(b1, s);
+            single.insert_slot(b1, s);
+        }
+        // Contiguous (b1 -> b2) run with interleaved same-bucket no-ops, duplicate slot, and OOB.
+        let moves = [
+            (0, Some(b1), Some(b2)),
+            (1, Some(b1_alt), Some(b2_alt)),
+            (2, Some(b1), Some(b1_alt)), // same-bucket no-op inside run
+            (0, Some(b1), Some(b2)),     // duplicate inside run
+            (MAX_DESCRIPTOR_HEAP_DESCRIPTORS, Some(b1), Some(b2)),
+            (3, Some(b1), Some(b2)),
+            // Different destination bucket splits the run cleanly.
+            (4, Some(b1), Some(b3)),
+            (5, Some(b1), Some(b3)),
+            // Moves from an absent bucket still insert valid destination slots.
+            (20, Some(b4), Some(b3)),
+            (21, Some(b4), Some(b3)),
+        ];
+        batched.apply_changes(&moves);
+        for &(slot, prev, next) in &moves {
+            single.apply_change(slot, prev, next);
+        }
+        let b_keys: BTreeSet<u64> = batched.bucket_keys().copied().collect();
+        let s_keys: BTreeSet<u64> = single.bucket_keys().copied().collect();
+        assert_eq!(b_keys, s_keys);
+        for key in b_keys {
+            let addr = key << BDA_BUCKET_SHIFT;
+            assert_eq!(batched.bucket_slots(addr), single.bucket_slots(addr));
+        }
+
+        // Drain the remaining slots in b1 (slot 2 stayed after the no-op, plus 6..12).
+        let drain_b1: Vec<(u32, Option<u64>, Option<u64>)> =
+            (6..12u32).map(|s| (s, Some(b1), Some(b2))).collect();
+        batched.apply_changes(&drain_b1);
+        assert_eq!(batched.bucket_slots(b1), Some(vec![2]));
+        batched.apply_changes(&[(2, Some(b1), Some(b2))]);
+        assert!(!batched.contains_bucket(b1));
+        assert_eq!(
+            batched.bucket_slots(b2),
+            Some(vec![0, 1, 2, 3, 6, 7, 8, 9, 10, 11])
+        );
+        assert_eq!(batched.bucket_slots(b3), Some(vec![4, 5, 20, 21]));
+    }
+
+    #[test]
     fn apply_changes_matches_single_apply_change_reference() {
         let mut batched = BufferBdaSlots::default();
         let mut single = BufferBdaSlots::default();
@@ -3592,9 +3814,11 @@ mod slot_map_tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut map = SlotMap::<DropCounter>::new();
 
-        // Populate across 3 pages (plus overwrite one slot, which must drop the replaced value).
-        for page in 0..3u32 {
-            let slot = page * SLOT_MAP_PAGE_LEN as u32 + (page * 7);
+        // Populate across `SLOT_MAP_FREELIST_CAP + 1` pages (plus overwrite one slot, which must
+        // drop the replaced value).
+        let page_count = super::SLOT_MAP_FREELIST_CAP as u32 + 1;
+        for page in 0..page_count {
+            let slot = page * SLOT_MAP_PAGE_LEN as u32 + (page * 7 % SLOT_MAP_PAGE_LEN as u32);
             map.insert(
                 slot,
                 DropCounter {
@@ -3615,12 +3839,12 @@ mod slot_map_tests {
         drop(replaced);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
 
-        // Drain all 3 pages; freelist must cap at SLOT_MAP_FREELIST_CAP (2).
-        for page in 0..3u32 {
-            let slot = page * SLOT_MAP_PAGE_LEN as u32 + (page * 7);
+        // Drain all pages; freelist must cap at SLOT_MAP_FREELIST_CAP.
+        for page in 0..page_count {
+            let slot = page * SLOT_MAP_PAGE_LEN as u32 + (page * 7 % SLOT_MAP_PAGE_LEN as u32);
             assert!(map.remove(&slot).is_some());
         }
-        assert_eq!(drops.load(Ordering::Relaxed), 4);
+        assert_eq!(drops.load(Ordering::Relaxed), page_count as usize + 1);
         assert_eq!(map.allocated_pages(), 0);
         assert_eq!(map.freelist_len(), super::SLOT_MAP_FREELIST_CAP);
 
@@ -3637,7 +3861,7 @@ mod slot_map_tests {
         assert_eq!(map.len(), 8);
         assert_eq!(map.allocated_pages(), 1);
         drop(map);
-        assert_eq!(drops.load(Ordering::Relaxed), 12);
+        assert_eq!(drops.load(Ordering::Relaxed), page_count as usize + 9);
     }
 
     #[test]
@@ -3669,5 +3893,33 @@ mod slot_map_tests {
             256,
             "SlotMap pages must be 256 slots"
         );
+    }
+
+    #[test]
+    fn tracked_slot_map_tracks_empty_non_empty_transitions() {
+        let map = super::TrackedSlotMap::<u32>::default();
+        assert!(map.is_empty_fast());
+        assert!(!map.has_entries());
+
+        {
+            let mut guard = map.write_tracked();
+            guard.insert(3, 10);
+            guard.insert(7, 20);
+        }
+        assert!(map.has_entries());
+        assert!(!map.is_empty_fast());
+
+        {
+            let mut guard = map.write_tracked();
+            guard.remove(&3);
+        }
+        assert!(map.has_entries());
+
+        {
+            let mut guard = map.write_tracked();
+            guard.remove(&7);
+        }
+        assert!(!map.has_entries());
+        assert!(map.is_empty_fast());
     }
 }

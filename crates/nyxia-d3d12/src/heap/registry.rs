@@ -1912,18 +1912,22 @@ impl DescriptorRegistry {
             cost.resolve = spent(resolving);
             if !uses_last_synced {
                 let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
-                let uavs = entry
-                    .uav_subresources
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner());
-                let buffers = entry
-                    .buffer_view_meta
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner());
+                let uavs = entry.has_uav_subresources().then(|| {
+                    entry
+                        .uav_subresources
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                });
+                let buffers = entry.has_buffer_view_meta().then(|| {
+                    entry
+                        .buffer_view_meta
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                });
                 super::commit::retain_untracked_changes(
                     &slots,
-                    &uavs,
-                    &buffers,
+                    uavs.as_deref(),
+                    buffers.as_deref(),
                     null_desc,
                     &mut resolved,
                     &mut cleared,
@@ -3415,8 +3419,8 @@ mod readable_placed_runs_tests {
             slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
             texture_view_slots: RwLock::default(),
             buffer_bda_slots: RwLock::default(),
-            uav_subresources: RwLock::default(),
-            buffer_view_meta: RwLock::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
             last_synced: vec![0u64; 4].into(),
             cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
@@ -3494,8 +3498,8 @@ mod readable_placed_runs_tests {
             slots: RwLock::new(slots),
             texture_view_slots: RwLock::default(),
             buffer_bda_slots: RwLock::default(),
-            uav_subresources: RwLock::default(),
-            buffer_view_meta: RwLock::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
             last_synced: vec![0u64; 4].into(),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),

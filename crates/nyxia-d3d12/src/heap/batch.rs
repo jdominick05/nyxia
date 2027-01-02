@@ -14,7 +14,6 @@
 //!   [`DescriptorRegistry::collect_slot_changes`] across x86-64 and ARM64.
 
 use std::mem::align_of;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gantry_host_api::descriptor::Descriptor;
@@ -25,7 +24,9 @@ use super::encoding::{DESCRIPTOR_HANDLE_INCREMENT, encode_xbox_desc_token};
 use super::registry::{
     DescriptorRegistry, DescriptorTokenKey, descriptor_buffer_bda, descriptor_texture_view_id,
 };
-use super::storage::{BufferViewMeta, HeapCpuBacking, HeapEntry, SlotMap, UavTextureSubresource};
+use super::storage::{
+    BufferViewMeta, HeapCpuBacking, HeapEntry, TrackedSlotMap, UavTextureSubresource,
+};
 
 /// Input for one slot in a contiguous Xbox `CopyDescriptors*` destination run.
 #[derive(Clone, Copy)]
@@ -346,7 +347,7 @@ impl DescriptorRegistry {
 /// ranges have no metadata, `*out` remains `None` with zero heap allocation. Returns `false` on
 /// allocation failure.
 pub(crate) fn snapshot_slot_map_range<V: Copy>(
-    map: &RwLock<SlotMap<V>>,
+    map: &TrackedSlotMap<V>,
     start: u32,
     count: u32,
     prefix_len: usize,
@@ -354,6 +355,12 @@ pub(crate) fn snapshot_slot_map_range<V: Copy>(
     out: &mut Option<Vec<Option<V>>>,
 ) -> bool {
     if count == 0 {
+        return true;
+    }
+    if map.is_empty_fast() {
+        if let Some(vec) = out {
+            vec.resize(vec.len() + count as usize, None);
+        }
         return true;
     }
     let guard = map.read().unwrap_or_else(|p| p.into_inner());
@@ -385,7 +392,7 @@ pub(crate) fn snapshot_slot_map_range<V: Copy>(
 /// When no slot in the run inserts a `Some` value and `map` is already empty, returns `false`
 /// without taking a write lock. Returns `true` iff at least one `Some` entry was inserted.
 pub(crate) fn apply_slot_map_run<V: Copy>(
-    map: &RwLock<SlotMap<V>>,
+    map: &TrackedSlotMap<V>,
     dst_start: u32,
     count: u32,
     values: Option<&[Option<V>]>,
@@ -401,10 +408,10 @@ pub(crate) fn apply_slot_map_run<V: Copy>(
         })
     });
     if !has_insert {
-        if map.read().unwrap_or_else(|p| p.into_inner()).is_empty() {
+        if map.is_empty_fast() {
             return false;
         }
-        let mut dst = map.write().unwrap_or_else(|p| p.into_inner());
+        let mut dst = map.write_tracked();
         if !dst.is_empty() {
             for i in 0..count {
                 dst.remove(&(dst_start + i));
@@ -414,7 +421,7 @@ pub(crate) fn apply_slot_map_run<V: Copy>(
     }
     let values = values.expect("checked has_insert");
     let mut inserted_any = false;
-    let mut dst = map.write().unwrap_or_else(|p| p.into_inner());
+    let mut dst = map.write_tracked();
     for i in 0..count_usize {
         let dst_slot = dst_start + i as u32;
         let effective = if retired.is_some_and(|mask| mask.get(i).copied().unwrap_or(false)) {
