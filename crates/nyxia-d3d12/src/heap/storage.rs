@@ -61,6 +61,16 @@ impl CpuDescriptorSlotStorage {
     pub(crate) fn load_word0(&self) -> u64 {
         self.words[0].load(Ordering::Acquire)
     }
+
+    #[inline]
+    pub(crate) fn load_words(&self) -> [u64; 4] {
+        // Load the magic word with Acquire before payload and checksum, pairing with `write_words`.
+        let w0 = self.words[0].load(Ordering::Acquire);
+        let w1 = self.words[1].load(Ordering::Relaxed);
+        let w2 = self.words[2].load(Ordering::Relaxed);
+        let w3 = self.words[3].load(Ordering::Relaxed);
+        [w0, w1, w2, w3]
+    }
 }
 
 const _: () = assert!(
@@ -2817,8 +2827,23 @@ impl HeapEntry {
         old: CpuDescriptorSlot,
         new: CpuDescriptorSlot,
     ) {
-        let old_view = slot_texture_view_id(old);
-        let new_view = slot_texture_view_id(new);
+        self.track_texture_view_id_change(
+            slot,
+            slot_texture_view_id(old),
+            slot_texture_view_id(new),
+        );
+    }
+
+    /// Update `texture_view_slots` using pre-extracted `(old_view, new_view)` IDs.
+    ///
+    /// Lock order: caller holds `self.slots.write()`, never reverse.
+    #[inline]
+    pub(crate) fn track_texture_view_id_change(
+        &self,
+        slot: u32,
+        old_view: Option<TextureViewId>,
+        new_view: Option<TextureViewId>,
+    ) {
         if old_view == new_view {
             return;
         }
@@ -2838,8 +2863,19 @@ impl HeapEntry {
         old: CpuDescriptorSlot,
         new: CpuDescriptorSlot,
     ) {
-        let old_bda = slot_buffer_bda(old);
-        let new_bda = slot_buffer_bda(new);
+        self.track_buffer_bda_value_change(slot, slot_buffer_bda(old), slot_buffer_bda(new));
+    }
+
+    /// Update `buffer_bda_slots` using pre-extracted `(old_bda, new_bda)` addresses.
+    ///
+    /// Lock order: caller holds `self.slots.write()` (and not `buffer_bda_slots`), never reverse.
+    #[inline]
+    pub(crate) fn track_buffer_bda_value_change(
+        &self,
+        slot: u32,
+        old_bda: Option<u64>,
+        new_bda: Option<u64>,
+    ) {
         if bda_bucket_opt(old_bda) == bda_bucket_opt(new_bda) {
             return;
         }

@@ -1382,6 +1382,67 @@ impl DescriptorRegistry {
         Some(encode_xbox_desc_token(token_id, generation))
     }
 
+    /// Return `true` when `words` is a valid, live Xbox CPU descriptor token in this registry
+    /// whose decoded descriptor, heap type, UAV subresource metadata, and buffer-view metadata
+    /// match `(heap_type, desc, uav_subresource, buffer_view_meta)`.
+    ///
+    /// - Table tokens (`XBOX_DESC_TOKEN_MAGIC`) are verified via `decode_xbox_desc_token`,
+    ///   `view_generation`, and a direct O(1) `records[token_id - 1]` check under `tokens.read()`
+    ///   (no `DescriptorTokenKey` construction, hashing, or `dedup` probe).
+    /// - Inline buffer `view_token`s are validated without acquiring `tokens` (`view_formats.read()`
+    ///   is taken only for formatted typed views).
+    pub(crate) fn validate_xbox_token_matches(
+        &self,
+        words: [u64; 4],
+        heap_type: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+        buffer_view_meta: Option<BufferViewMeta>,
+    ) -> bool {
+        let [w0, _, _, _] = words;
+        if w0 == super::encoding::XBOX_DESC_TOKEN_MAGIC {
+            let Some((token_id, generation, _)) = decode_xbox_desc_token(words) else {
+                return false;
+            };
+            if generation != self.view_generation || token_id == 0 {
+                return false;
+            }
+            let Some(expected_key) = DescriptorKey::from_descriptor(desc) else {
+                return false;
+            };
+            let norm_buf_meta = buffer_view_meta.map(BufferViewMeta::normalized_for_token);
+            let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+            let Some(rec) = table.resolve_ref(token_id, generation, heap_type) else {
+                return false;
+            };
+            return DescriptorKey::from_descriptor(rec.desc) == Some(expected_key)
+                && rec.uav_subresource == uav_subresource
+                && rec.buffer_view_meta == norm_buf_meta;
+        }
+        if (w0 & 0xFFFF) == view_token::TAG {
+            if heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || uav_subresource.is_some() {
+                return false;
+            }
+            let Descriptor::Buffer(expected_view) = desc else {
+                return false;
+            };
+            if buffer_view_meta.is_some_and(|m| m.slab_id.is_some() && m.guest_va == 0) {
+                return false;
+            }
+            let formats_guard = view_token::has_format(words)
+                .then(|| self.view_formats.read().unwrap_or_else(|p| p.into_inner()));
+            let formats = formats_guard.as_deref().map_or(&[][..], Vec::as_slice);
+            let Some((decoded_view, decoded_meta)) =
+                view_token::decode(self.view_generation, words, formats)
+            else {
+                return false;
+            };
+            return decoded_view == expected_view
+                && super::commit::buffer_view_meta_matches_token(buffer_view_meta, decoded_meta);
+        }
+        false
+    }
+
     /// Write an encoded 32-byte Xbox CPU descriptor token into `entry`'s CPU backing at `slot`
     /// and update `entry.last_synced[slot]` when tracked.
     ///
@@ -2445,91 +2506,89 @@ impl DescriptorRegistry {
         undisturbed
     }
 
-    /// Mirror raw-copied Xbox descriptor tokens for a `CopyDescriptors*` source range, avoiding
-    /// unnecessary allocations and kernel pins when slots are unchanged or write-tracked clean.
-    pub(crate) fn sync_copy_source_range(
+    /// Synchronize a single `CopyDescriptorsSimple` source slot and return
+    /// `(undisturbed, unchanged_token_words)`.
+    ///
+    /// When the slot is unchanged (or clean under `On`-mode write tracking), skips
+    /// `frame_cost::off_submit_sync()` completely and returns any token words captured coherently
+    /// during the check so the caller can propagate them after validating against the slot mirror.
+    pub(crate) fn sync_copy_source_single(
         &self,
         host: &dyn HostGpu,
         entry: &HeapEntry,
-        start_slot: u32,
-        count: u32,
-    ) -> bool {
-        if count == 0 {
-            return true;
-        }
-        if count <= Self::COPY_SRC_FAST_PATH_MAX_SLOTS
-            && let Some(host_heap) = entry.host_heap_id()
+        slot: u32,
+    ) -> (bool, Option<[u64; 4]>) {
+        self.sync_copy_source_single_inner(host, entry, slot, true)
+    }
+
+    fn sync_copy_source_single_inner(
+        &self,
+        host: &dyn HostGpu,
+        entry: &HeapEntry,
+        slot: u32,
+        time_changes: bool,
+    ) -> (bool, Option<[u64; 4]>) {
+        if let Some(host_heap) = entry.host_heap_id()
             && let Some(null_desc) = null_descriptor_for_heap(entry.desc.ty)
-            && let Some(end_slot) = start_slot.checked_add(count)
+            && let Some(end_slot) = slot.checked_add(1)
             && end_slot <= entry.desc.num_descriptors
         {
             let last_synced = entry.last_synced.as_slice();
             match &entry.cpu_backing {
                 HeapCpuBacking::Owned(storage) => {
                     if !last_synced.is_empty()
-                        && let Some(words_slice) =
-                            last_synced.get(start_slot as usize..end_slot as usize)
-                        && let Some(slot_slice) =
-                            storage.get_range(start_slot as usize..end_slot as usize)
+                        && let Some(prev_word) = last_synced.get(slot as usize)
+                        && let Some(slot_cell) = storage.get(slot as usize)
                     {
-                        if count == 1 {
-                            let prev = super::synced_words::load(&words_slice[0]);
-                            // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]`
-                            // wrapping `[AtomicU64; 4]` with identical size and alignment.
-                            let cell = unsafe {
-                                &*(&slot_slice[0]
-                                    as *const super::storage::CpuDescriptorSlotStorage)
-                                    .cast::<[AtomicU64; 4]>()
-                            };
-                            let w0 = cell[0].load(Ordering::Acquire);
-                            let w1 = cell[1].load(Ordering::Relaxed);
-                            let is_tok = is_token_word(w0);
-                            let mask = 0u64.wrapping_sub(u64::from(is_tok));
-                            if ((w1 & mask) ^ prev) == 0 {
-                                return true;
-                            }
-                            let (changed, cleared) = if !is_tok {
-                                (
-                                    None,
-                                    Some(ClearedTokenCandidate {
-                                        slot: start_slot,
-                                        prev_w1: prev,
-                                        judged_w1: 0,
-                                    }),
-                                )
-                            } else {
+                        let prev = super::synced_words::load(prev_word);
+                        // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]`
+                        // wrapping `[AtomicU64; 4]` with identical size and alignment.
+                        let cell = unsafe {
+                            &*(slot_cell as *const super::storage::CpuDescriptorSlotStorage)
+                                .cast::<[AtomicU64; 4]>()
+                        };
+                        let w0 = cell[0].load(Ordering::Acquire);
+                        let w1 = cell[1].load(Ordering::Relaxed);
+                        let is_tok = is_token_word(w0);
+                        let mask = 0u64.wrapping_sub(u64::from(is_tok));
+                        if ((w1 & mask) ^ prev) == 0 {
+                            let words = (is_tok && w1 != 0).then(|| {
                                 let w2 = cell[2].load(Ordering::Relaxed);
                                 let w3 = cell[3].load(Ordering::Relaxed);
-                                classify_token_words(start_slot, prev, [w0, w1, w2, w3])
-                            };
-                            return self.commit_single_slot_sync(
+                                [w0, w1, w2, w3]
+                            });
+                            return (true, words);
+                        }
+                        let _apart = time_changes.then(crate::frame_cost::off_submit_sync);
+                        let (changed, cleared) = if !is_tok {
+                            (
+                                None,
+                                Some(ClearedTokenCandidate {
+                                    slot,
+                                    prev_w1: prev,
+                                    judged_w1: 0,
+                                }),
+                            )
+                        } else {
+                            let w2 = cell[2].load(Ordering::Relaxed);
+                            let w3 = cell[3].load(Ordering::Relaxed);
+                            classify_token_words(slot, prev, [w0, w1, w2, w3])
+                        };
+                        return (
+                            self.commit_single_slot_sync(
                                 host, host_heap, entry, null_desc, changed, cleared, "copy_src",
-                            );
-                        }
-                        let mut diff = 0u64;
-                        for (cell, prev) in slot_slice.iter().zip(words_slice) {
-                            // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]`
-                            // wrapping `[AtomicU64; 4]` with identical size and alignment.
-                            let words = unsafe {
-                                &*(cell as *const super::storage::CpuDescriptorSlotStorage)
-                                    .cast::<[AtomicU64; 4]>()
-                            };
-                            diff |= super::scan::slot_diff(words, prev);
-                        }
-                        if diff == 0 {
-                            return true;
-                        }
+                            ),
+                            None,
+                        );
                     }
                 }
                 HeapCpuBacking::Placed(backing) => {
-                    if self.is_range_clean_tracked(entry, start_slot, count) {
-                        return true;
+                    if self.is_range_clean_tracked(entry, slot, 1) {
+                        return (true, None);
                     }
-                    if count == 1
-                        && !last_synced.is_empty()
-                        && let Some(prev_word) = last_synced.get(start_slot as usize)
-                        && let Some(off) =
-                            (start_slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                    if !last_synced.is_empty()
+                        && let Some(prev_word) = last_synced.get(slot as usize)
+                        && let Some(off) = (slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
                         && let Some(end_off) = off.checked_add(DESCRIPTOR_HANDLE_INCREMENT)
                         && end_off <= backing.byte_len
                         && let Some(slot_addr) = backing.address.checked_add(off)
@@ -2573,15 +2632,20 @@ impl DescriptorRegistry {
                             let is_tok = is_token_word(w0);
                             let mask = 0u64.wrapping_sub(u64::from(is_tok));
                             if ((w1 & mask) ^ prev) == 0 {
+                                let words = (is_tok && w1 != 0).then(|| {
+                                    let w2 = cell[2].load(Ordering::Relaxed);
+                                    let w3 = cell[3].load(Ordering::Relaxed);
+                                    [w0, w1, w2, w3]
+                                });
                                 drop(check_pin);
-                                return true;
+                                return (true, words);
                             }
                             let (changed, cleared) = if !is_tok {
                                 drop(check_pin);
                                 (
                                     None,
                                     Some(ClearedTokenCandidate {
-                                        slot: start_slot,
+                                        slot,
                                         prev_w1: prev,
                                         judged_w1: 0,
                                     }),
@@ -2590,14 +2654,76 @@ impl DescriptorRegistry {
                                 let w2 = cell[2].load(Ordering::Relaxed);
                                 let w3 = cell[3].load(Ordering::Relaxed);
                                 drop(check_pin);
-                                classify_token_words(start_slot, prev, [w0, w1, w2, w3])
+                                classify_token_words(slot, prev, [w0, w1, w2, w3])
                             };
-                            return self.commit_single_slot_sync(
-                                host, host_heap, entry, null_desc, changed, cleared, "copy_src",
+                            let _apart = time_changes.then(crate::frame_cost::off_submit_sync);
+                            return (
+                                self.commit_single_slot_sync(
+                                    host, host_heap, entry, null_desc, changed, cleared, "copy_src",
+                                ),
+                                None,
                             );
                         } else {
-                            return false;
+                            return (false, None);
                         }
+                    }
+                }
+            }
+        }
+        let _apart = time_changes.then(crate::frame_cost::off_submit_sync);
+        (self.sync_heap_range(host, entry, slot, 1, "copy_src"), None)
+    }
+
+    /// Mirror raw-copied Xbox descriptor tokens for a `CopyDescriptors*` source range, avoiding
+    /// unnecessary allocations and kernel pins when slots are unchanged or write-tracked clean.
+    pub(crate) fn sync_copy_source_range(
+        &self,
+        host: &dyn HostGpu,
+        entry: &HeapEntry,
+        start_slot: u32,
+        count: u32,
+    ) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if count == 1 {
+            return self
+                .sync_copy_source_single_inner(host, entry, start_slot, false)
+                .0;
+        }
+        if count <= Self::COPY_SRC_FAST_PATH_MAX_SLOTS
+            && entry.host_heap_id().is_some()
+            && null_descriptor_for_heap(entry.desc.ty).is_some()
+            && let Some(end_slot) = start_slot.checked_add(count)
+            && end_slot <= entry.desc.num_descriptors
+        {
+            let last_synced = entry.last_synced.as_slice();
+            match &entry.cpu_backing {
+                HeapCpuBacking::Owned(storage) => {
+                    if !last_synced.is_empty()
+                        && let Some(words_slice) =
+                            last_synced.get(start_slot as usize..end_slot as usize)
+                        && let Some(slot_slice) =
+                            storage.get_range(start_slot as usize..end_slot as usize)
+                    {
+                        let mut diff = 0u64;
+                        for (cell, prev) in slot_slice.iter().zip(words_slice) {
+                            // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]`
+                            // wrapping `[AtomicU64; 4]` with identical size and alignment.
+                            let words = unsafe {
+                                &*(cell as *const super::storage::CpuDescriptorSlotStorage)
+                                    .cast::<[AtomicU64; 4]>()
+                            };
+                            diff |= super::scan::slot_diff(words, prev);
+                        }
+                        if diff == 0 {
+                            return true;
+                        }
+                    }
+                }
+                HeapCpuBacking::Placed(_) => {
+                    if self.is_range_clean_tracked(entry, start_slot, count) {
+                        return true;
                     }
                 }
             }

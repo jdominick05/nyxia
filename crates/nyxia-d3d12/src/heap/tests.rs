@@ -3006,3 +3006,229 @@ fn has_retired_texture_views_tracks_insert_partial_clear_and_full_clear() {
     assert!(!registry.is_texture_view_retired(v2));
     assert_eq!(registry.retired_texture_view_count(), 0);
 }
+
+#[test]
+fn sync_copy_source_single_and_token_validation_and_side_table_guards() {
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, TextureDesc, TextureUsage, TextureViewDesc,
+    };
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let reg = DescriptorRegistry::new();
+    let other_reg = DescriptorRegistry::new();
+    let entry = test_entry(4);
+    let host_heap = host
+        .create_descriptor_heap(&gantry_host_api::descriptor::DescriptorHeapDesc {
+            kind: gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+            count: 4,
+            shader_visible: true,
+        })
+        .expect("host heap");
+    let tracked = Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 4,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        host_heap: Some(Arc::new(
+            crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(&host), host_heap),
+        )),
+        slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
+        texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
+        uav_subresources: Default::default(),
+        buffer_view_meta: Default::default(),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
+        last_synced: vec![0u64; 4].into(),
+        cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(
+            try_alloc_descriptor_heap_storage(4).expect("storage").0,
+        )),
+        com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
+    });
+    reg.try_insert(Arc::clone(&tracked)).expect("insert");
+
+    // Empty side-table clears remain empty without inserting anything.
+    entry.set_uav_subresource(0, None);
+    entry.set_buffer_view_meta(0, None);
+    assert!(!entry.has_uav_subresources());
+    assert!(!entry.has_buffer_view_meta());
+
+    let tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                unordered_access: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .expect("tex");
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+        .expect("view");
+    let buf = host
+        .create_buffer(&BufferDesc::new(256, BufferUsage::CONSTANT))
+        .expect("buf");
+    let bda = host.buffer_address(buf).expect("bda");
+    let uav_sub = UavTextureSubresource {
+        base_mip: 0,
+        base_layer: 1,
+        layer_count: 1,
+    };
+    let buf_meta = BufferViewMeta {
+        slab_id: Some(buf),
+        slab_offset: 0,
+        size: 64,
+        stride: 0,
+        format: None,
+        is_uav: false,
+        is_rtas: false,
+        guest_va: 0x3000_0000,
+        guest_host_bda: bda,
+        currently_shadow: false,
+    };
+
+    // Pre-extracted ID tracking helpers.
+    {
+        let _slots = entry.slots.write().unwrap();
+        entry.track_texture_view_id_change(0, None, None);
+        assert!(entry.texture_view_slots.read().unwrap().is_empty());
+        entry.track_texture_view_id_change(0, None, Some(view));
+        assert!(
+            entry
+                .texture_view_slots
+                .read()
+                .unwrap()
+                .get(&view)
+                .is_some()
+        );
+        entry.track_texture_view_id_change(0, Some(view), Some(view));
+        assert!(
+            entry
+                .texture_view_slots
+                .read()
+                .unwrap()
+                .get(&view)
+                .is_some()
+        );
+        entry.track_texture_view_id_change(0, Some(view), None);
+        assert!(entry.texture_view_slots.read().unwrap().is_empty());
+
+        entry.track_buffer_bda_value_change(1, None, None);
+        assert!(entry.buffer_bda_slots.read().unwrap().is_empty());
+        entry.track_buffer_bda_value_change(1, None, Some(bda));
+        assert!(!entry.buffer_bda_slots.read().unwrap().is_empty());
+        entry.track_buffer_bda_value_change(1, Some(bda), Some(bda));
+        assert!(!entry.buffer_bda_slots.read().unwrap().is_empty());
+        entry.track_buffer_bda_value_change(1, Some(bda), None);
+        assert!(entry.buffer_bda_slots.read().unwrap().is_empty());
+    }
+
+    // Table token validation and load_words round-trip.
+    let tex_desc = Descriptor::StorageTexture(view);
+    let tok_tex = reg
+        .intern_xbox_token(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            tex_desc,
+            Some(uav_sub),
+        )
+        .expect("tok tex");
+    let tok_other_gen = other_reg
+        .intern_xbox_token(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            tex_desc,
+            Some(uav_sub),
+        )
+        .expect("tok other gen");
+    assert!(reg.validate_xbox_token_matches(
+        tok_tex,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        tex_desc,
+        Some(uav_sub),
+        None,
+    ));
+    assert!(!reg.validate_xbox_token_matches(
+        tok_tex,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        tex_desc,
+        Some(uav_sub),
+        None,
+    ));
+    assert!(!reg.validate_xbox_token_matches(
+        tok_tex,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        tex_desc,
+        None,
+        None,
+    ));
+    assert!(!reg.validate_xbox_token_matches(
+        tok_other_gen,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        tex_desc,
+        Some(uav_sub),
+        None,
+    ));
+    let mut corrupt = tok_tex;
+    corrupt[2] ^= 1;
+    assert!(!reg.validate_xbox_token_matches(
+        corrupt,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        tex_desc,
+        Some(uav_sub),
+        None,
+    ));
+
+    // Inline buffer view token validation.
+    let buf_desc = Descriptor::Buffer(BufferView::raw(bda, 64));
+    let tok_buf = reg
+        .intern_xbox_token_with_meta(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            buf_desc,
+            None,
+            Some(buf_meta),
+        )
+        .expect("tok buf");
+    assert!(reg.validate_xbox_token_matches(
+        tok_buf,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        buf_desc,
+        None,
+        Some(buf_meta),
+    ));
+    let mut zero_va_meta = buf_meta;
+    zero_va_meta.guest_va = 0;
+    assert!(!reg.validate_xbox_token_matches(
+        tok_buf,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        buf_desc,
+        None,
+        Some(zero_va_meta),
+    ));
+
+    // `sync_copy_source_single`: returns words when unchanged, `None` when changed/cleared.
+    assert!(reg.write_xbox_slot_token(&tracked, 0, tok_tex));
+    if let HeapCpuBacking::Owned(ref backing) = tracked.cpu_backing {
+        assert_eq!(backing.get(0).unwrap().load_words(), tok_tex);
+    }
+    assert_eq!(
+        reg.sync_copy_source_single(&*host, &tracked, 0),
+        (true, Some(tok_tex))
+    );
+    if let HeapCpuBacking::Owned(ref backing) = tracked.cpu_backing {
+        backing.get(0).unwrap().write_words(tok_buf);
+    }
+    assert_eq!(
+        reg.sync_copy_source_single(&*host, &tracked, 0),
+        (true, None)
+    );
+    assert_eq!(
+        reg.sync_copy_source_single(&*host, &tracked, 0),
+        (true, Some(tok_buf))
+    );
+}
