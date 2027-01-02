@@ -736,7 +736,7 @@ impl DescriptorRegistry {
                     .unwrap_or_else(|p| p.into_inner())
                     .iter()
                     .filter(|(_, slots)| !slots.is_empty())
-                    .map(|(&view, _)| view),
+                    .map(|(view, _)| view),
             );
         }
         views
@@ -783,7 +783,7 @@ impl DescriptorRegistry {
                 slots
                     .iter()
                     .filter(|(_, slots)| !slots.is_empty())
-                    .map(|(&view, _)| view),
+                    .map(|(view, _)| view),
             );
         }
         Ok(views)

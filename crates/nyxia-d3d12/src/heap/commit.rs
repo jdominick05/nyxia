@@ -14,8 +14,8 @@ use crate::frame_cost::DescriptorMirrorCost;
 
 use super::registry::{ClearedTokenCandidate, ResolvedMirrorEntry};
 use super::storage::{
-    BufferViewMeta, CpuDescriptorSlot, HeapEntry, SlotMap, UavTextureSubresource,
-    apply_texture_view_slot_change, slot_buffer_bda, slot_texture_view_id,
+    BufferViewMeta, CpuDescriptorSlot, HeapEntry, SlotMap, UavTextureSubresource, slot_buffer_bda,
+    slot_texture_view_id,
 };
 
 /// What a commit did.
@@ -622,9 +622,7 @@ fn record(
             .texture_view_slots
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        for &(slot, old_view, new_view) in &scratch.tex_changes {
-            apply_texture_view_slot_change(&mut views, slot, old_view, new_view);
-        }
+        views.apply_changes(&scratch.tex_changes);
     }
     if !scratch.bda_changes.is_empty() {
         let mut buffer_bdas = entry
