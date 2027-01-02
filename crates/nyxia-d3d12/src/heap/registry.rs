@@ -1676,40 +1676,48 @@ impl DescriptorRegistry {
                 if addr == 0 || !addr.is_multiple_of(align_of::<AtomicU64>()) {
                     return false;
                 }
-                let pinner = self
-                    .memory_pinner
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                let query = self
-                    .placed_range_query
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                let _pin = if let Some(pinner) = pinner {
-                    let Some(pin) = pinner.pin_writable(addr, DESCRIPTOR_HANDLE_INCREMENT) else {
-                        return false;
-                    };
-                    Some(pin)
-                } else if let Some(query) = query {
-                    if !is_committed_writable_guest_range(
-                        &query,
-                        addr as u64,
-                        DESCRIPTOR_HANDLE_INCREMENT as u64,
-                    ) {
-                        return false;
+                let _pin = {
+                    let pinner_guard = self.memory_pinner.read().unwrap_or_else(|p| p.into_inner());
+                    if let Some(pinner) = pinner_guard.as_ref() {
+                        let Some(pin) = pinner.pin_writable(addr, DESCRIPTOR_HANDLE_INCREMENT)
+                        else {
+                            return false;
+                        };
+                        Some(pin)
+                    } else {
+                        drop(pinner_guard);
+                        let query_guard = self
+                            .placed_range_query
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let Some(query) = query_guard.as_ref() else {
+                            return false;
+                        };
+                        if !is_committed_writable_guest_range(
+                            query,
+                            addr as u64,
+                            DESCRIPTOR_HANDLE_INCREMENT as u64,
+                        ) {
+                            return false;
+                        }
+                        None
                     }
-                    None
-                } else {
-                    return false;
                 };
                 // SAFETY: `addr` is non-null, 8-byte aligned, inside `backing`, and either held
                 // under a live writable `_pin` or verified committed+writable via `query`.
                 let atomics = unsafe { &*(addr as *const [AtomicU64; 4]) };
-                atomics[3].store(words[3], Ordering::Relaxed);
-                atomics[2].store(words[2], Ordering::Relaxed);
-                atomics[1].store(words[1], Ordering::Relaxed);
-                atomics[0].store(words[0], Ordering::Release);
+                // Skip stores when the slot already holds the exact same 32-byte token: avoids
+                // faulting on read-only write-tracked pages (and dirtying cache lines elsewhere).
+                if atomics[1].load(Ordering::Relaxed) != words[1]
+                    || atomics[0].load(Ordering::Acquire) != words[0]
+                    || atomics[2].load(Ordering::Relaxed) != words[2]
+                    || atomics[3].load(Ordering::Relaxed) != words[3]
+                {
+                    atomics[3].store(words[3], Ordering::Relaxed);
+                    atomics[2].store(words[2], Ordering::Relaxed);
+                    atomics[1].store(words[1], Ordering::Relaxed);
+                    atomics[0].store(words[0], Ordering::Release);
+                }
                 true
             }
         };
@@ -2787,31 +2795,32 @@ impl DescriptorRegistry {
                         && slot_addr.is_multiple_of(align_of::<AtomicU64>())
                         && backing.address.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
                     {
-                        let pinner = self
-                            .memory_pinner
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone();
-                        let (check_pin, readable) = if let Some(pinner) = pinner.as_ref() {
-                            let pin = pinner.pin_readable(slot_addr, DESCRIPTOR_HANDLE_INCREMENT);
-                            let ok = pin.is_some();
-                            (pin, ok)
-                        } else {
-                            let query = self
-                                .placed_range_query
-                                .read()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone();
-                            let ok = query.as_ref().is_some_and(|q| {
-                                q(slot_addr).is_some_and(|info| {
-                                    info.committed
-                                        && is_readable_page_protection(info.protection)
-                                        && info.region_base <= slot_addr
-                                        && info.region_base.saturating_add(info.region_size)
-                                            >= slot_addr.saturating_add(DESCRIPTOR_HANDLE_INCREMENT)
-                                })
-                            });
-                            (None, ok)
+                        let (check_pin, readable) = {
+                            let pinner_guard =
+                                self.memory_pinner.read().unwrap_or_else(|p| p.into_inner());
+                            if let Some(pinner) = pinner_guard.as_ref() {
+                                let pin =
+                                    pinner.pin_readable(slot_addr, DESCRIPTOR_HANDLE_INCREMENT);
+                                let ok = pin.is_some();
+                                (pin, ok)
+                            } else {
+                                drop(pinner_guard);
+                                let query_guard = self
+                                    .placed_range_query
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let ok = query_guard.as_ref().is_some_and(|q| {
+                                    q(slot_addr).is_some_and(|info| {
+                                        info.committed
+                                            && is_readable_page_protection(info.protection)
+                                            && info.region_base <= slot_addr
+                                            && info.region_base.saturating_add(info.region_size)
+                                                >= slot_addr
+                                                    .saturating_add(DESCRIPTOR_HANDLE_INCREMENT)
+                                    })
+                                });
+                                (None, ok)
+                            }
                         };
                         if readable {
                             // SAFETY: `slot_addr` is non-null, 8-byte aligned, inside `backing`,
@@ -4814,5 +4823,129 @@ mod readable_placed_runs_tests {
         assert!(small_changed.is_empty() && small_changed.capacity() == 0);
         assert_eq!(small_cleared.len(), 4);
         assert_eq!(small_cleared.capacity(), 4);
+    }
+
+    #[test]
+    fn write_xbox_slot_token_placed_skips_query_when_pinned_and_syncs_identical_words() {
+        struct CountingWritablePinner {
+            pin_calls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicUsize>,
+            allow: bool,
+        }
+        impl crate::exports::GuestMemoryPinner for CountingWritablePinner {
+            fn pin_readable(
+                &self,
+                _addr: usize,
+                _size: usize,
+            ) -> Option<Box<dyn crate::exports::GuestMemoryPin>> {
+                None
+            }
+            fn pin_writable(
+                &self,
+                _addr: usize,
+                _size: usize,
+            ) -> Option<Box<dyn crate::exports::GuestMemoryPin>> {
+                self.pin_calls.fetch_add(1, Ordering::Relaxed);
+                self.allow.then(|| {
+                    Box::new(DropCounterPin(Arc::clone(&self.dropped)))
+                        as Box<dyn crate::exports::GuestMemoryPin>
+                })
+            }
+        }
+        struct DropCounterPin(Arc<AtomicUsize>);
+        impl crate::exports::GuestMemoryPin for DropCounterPin {}
+        impl Drop for DropCounterPin {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        #[repr(C, align(32))]
+        struct AlignedSlot([AtomicU64; 4]);
+
+        let backing_buf = vec![AlignedSlot(std::array::from_fn(|_| AtomicU64::new(0)))];
+        let base = backing_buf.as_ptr() as usize;
+        let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 1,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: None,
+            slots: RwLock::new(vec![CpuDescriptorSlot::Empty]),
+            texture_view_slots: RwLock::default(),
+            buffer_bda_slots: RwLock::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: vec![0u64; 1].into(),
+            cpu_backing: HeapCpuBacking::Placed(crate::placement::PlacementBacking {
+                address: base,
+                byte_len: DESCRIPTOR_HANDLE_INCREMENT,
+            }),
+            com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
+        });
+
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let query_calls_cb = Arc::clone(&query_calls);
+        let reg = DescriptorRegistry::new();
+        *reg.placed_range_query.write().unwrap() = Some(Arc::new(move |addr| {
+            query_calls_cb.fetch_add(1, Ordering::Relaxed);
+            (addr == base).then_some(GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: 4096,
+                region_base: base,
+                region_size: 4096,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+        }));
+
+        // 1. With `memory_pinner` installed, `placed_range_query` is never locked or invoked.
+        let pin_calls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        *reg.memory_pinner.write().unwrap() = Some(Arc::new(CountingWritablePinner {
+            pin_calls: Arc::clone(&pin_calls),
+            dropped: Arc::clone(&dropped),
+            allow: true,
+        }));
+        let words = encode_xbox_desc_token(42, 1);
+        assert!(reg.write_xbox_slot_token(&entry, 0, words));
+        assert_eq!(pin_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(entry.last_synced.get(0), Some(words[1]));
+        for i in 0..4 {
+            assert_eq!(backing_buf[0].0[i].load(Ordering::Relaxed), words[i]);
+        }
+
+        // 2. Rewriting identical words still succeeds and restores `last_synced` if cleared.
+        entry.last_synced.set(0, 0);
+        assert!(reg.write_xbox_slot_token(&entry, 0, words));
+        assert_eq!(entry.last_synced.get(0), Some(words[1]));
+        assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+
+        // 3. When `memory_pinner` denies writability, return `false` without falling back.
+        *reg.memory_pinner.write().unwrap() = Some(Arc::new(CountingWritablePinner {
+            pin_calls: Arc::clone(&pin_calls),
+            dropped: Arc::clone(&dropped),
+            allow: false,
+        }));
+        assert!(!reg.write_xbox_slot_token(&entry, 0, encode_xbox_desc_token(99, 1)));
+        assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+
+        // 4. Without `memory_pinner`, fall back to `placed_range_query`.
+        *reg.memory_pinner.write().unwrap() = None;
+        let words2 = encode_xbox_desc_token(77, 1);
+        assert!(reg.write_xbox_slot_token(&entry, 0, words2));
+        assert_eq!(query_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(entry.last_synced.get(0), Some(words2[1]));
+        for i in 0..4 {
+            assert_eq!(backing_buf[0].0[i].load(Ordering::Relaxed), words2[i]);
+        }
     }
 }
