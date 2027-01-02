@@ -34,7 +34,7 @@ pub use self::pin_release::{
     GuestPinReleaser, GuestSparseAliasClearer, PinReleaseScope, WeakGuestPinReleaser,
     WeakGuestSparseAliasClearer,
 };
-pub use self::pins::VirtualRangePin;
+pub use self::pins::{VirtualRangePin, VirtualRangePinBatch};
 pub(super) use self::state::VirtualMemoryState;
 pub use self::state::{VirtualAllocationInfo, VirtualMemoryBusy};
 pub use self::types::{

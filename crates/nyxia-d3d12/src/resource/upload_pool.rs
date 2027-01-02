@@ -59,19 +59,19 @@ impl Shared {
     }
 }
 
-struct CompletedSlot<J, O> {
+struct SlotState<J, O> {
     job: Option<J>,
     outcome: Option<O>,
 }
 
-struct BatchInner<J, O> {
-    pending: VecDeque<(usize, J)>,
-    slots: Vec<Option<CompletedSlot<J, O>>>,
-    remaining: usize,
-}
-
 struct BatchState<J, O, F, P> {
-    inner: Mutex<BatchInner<J, O>>,
+    /// Fixed-length per-index slots indexed via the atomic work-stealing cursor `next_idx`.
+    /// Each slot is uniquely claimed by one worker, eliminating shared batch-mutex contention
+    /// while requiring only `J: Send` and keeping every `J` dropped strictly on the submit thread.
+    slots: Vec<Mutex<SlotState<J, O>>>,
+    next_idx: AtomicUsize,
+    remaining: AtomicUsize,
+    done_lock: Mutex<()>,
     done: Condvar,
     run: F,
     on_panic: P,
@@ -94,8 +94,24 @@ where
     P: Fn(String) -> O,
 {
     fn drop(&mut self) {
-        self.batch
-            .complete_slot(self.idx, self.job.take(), self.outcome.take());
+        {
+            let mut slot = self.batch.slots[self.idx]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            slot.job = self.job.take();
+            slot.outcome = self.outcome.take();
+        }
+        let prev = self.batch.remaining.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            // Brief lock prevents lost wakeups between submit thread's `remaining` check and
+            // `Condvar::wait`.
+            let _g = self
+                .batch
+                .done_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.batch.done.notify_all();
+        }
     }
 }
 
@@ -114,25 +130,21 @@ where
     F: Fn(&J) -> O,
     P: Fn(String) -> O,
 {
-    fn pop_next(&self) -> Option<(usize, J)> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pending
-            .pop_front()
-    }
-
-    fn complete_slot(&self, idx: usize, job: Option<J>, outcome: Option<O>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.slots[idx] = Some(CompletedSlot { job, outcome });
-        inner.remaining = inner.remaining.saturating_sub(1);
-        if inner.remaining == 0 {
-            self.done.notify_all();
-        }
-    }
-
     fn drain_pending(&self) {
-        while let Some((idx, job)) = self.pop_next() {
+        let job_count = self.slots.len();
+        loop {
+            let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= job_count {
+                break;
+            }
+            let job = self.slots[idx]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .job
+                .take();
+            let Some(job) = job else {
+                continue;
+            };
             let mut guard = SlotGuard {
                 batch: self,
                 idx,
@@ -150,34 +162,30 @@ where
                     std::panic::catch_unwind(AssertUnwindSafe(|| (self.on_panic)(msg))).ok()
                 }
             };
-            // Moves `job` and `outcome` back into `inner.slots[idx]` and notifies on the last
-            // slot, ensuring workers never drop `J` and completion runs even across panics.
+            // Stores `job` and `outcome` back into `slots[idx]` and decrements `remaining`
+            // (notifying on the final slot), ensuring workers never drop `J` even across panics.
             drop(guard);
         }
     }
 
     fn wait_and_take_results(&self) -> Vec<O> {
-        let completed = {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            while inner.remaining > 0 {
-                inner = self.done.wait(inner).unwrap_or_else(|p| p.into_inner());
-            }
-            std::mem::take(&mut inner.slots)
-        };
-        let mut returned_jobs = Vec::with_capacity(completed.len());
-        let mut raw_outcomes = Vec::with_capacity(completed.len());
-        for entry in completed {
-            if let Some(slot) = entry {
-                if let Some(job) = slot.job {
-                    returned_jobs.push(job);
-                }
-                raw_outcomes.push(slot.outcome);
-            } else {
-                raw_outcomes.push(None);
+        if self.remaining.load(Ordering::Acquire) > 0 {
+            let mut g = self.done_lock.lock().unwrap_or_else(|p| p.into_inner());
+            while self.remaining.load(Ordering::Acquire) > 0 {
+                g = self.done.wait(g).unwrap_or_else(|p| p.into_inner());
             }
         }
-        // Drop every owned job strictly on the submit thread outside the batch lock and in
-        // original snapshot order.
+        let mut returned_jobs = Vec::with_capacity(self.slots.len());
+        let mut raw_outcomes = Vec::with_capacity(self.slots.len());
+        for cell in &self.slots {
+            let mut slot = cell.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(job) = slot.job.take() {
+                returned_jobs.push(job);
+            }
+            raw_outcomes.push(slot.outcome.take());
+        }
+        // Drop every owned job strictly on the submit thread outside any lock and in original
+        // snapshot order.
         drop(returned_jobs);
         raw_outcomes
             .into_iter()
@@ -302,14 +310,20 @@ impl UploadPreparePool {
         self.ensure_workers(desired_bg);
         let bg_workers = self.spawned_count.load(Ordering::Acquire).min(desired_bg);
 
-        let mut slots = Vec::with_capacity(job_count);
-        slots.resize_with(job_count, || None);
+        let slots: Vec<Mutex<SlotState<J, O>>> = jobs
+            .into_iter()
+            .map(|job| {
+                Mutex::new(SlotState {
+                    job: Some(job),
+                    outcome: None,
+                })
+            })
+            .collect();
         let batch = Arc::new(BatchState {
-            inner: Mutex::new(BatchInner {
-                pending: jobs.into_iter().enumerate().collect(),
-                slots,
-                remaining: job_count,
-            }),
+            slots,
+            next_idx: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(job_count),
+            done_lock: Mutex::new(()),
             done: Condvar::new(),
             run,
             on_panic,

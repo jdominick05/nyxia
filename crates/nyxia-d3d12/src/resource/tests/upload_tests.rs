@@ -3253,3 +3253,266 @@ fn clean_texture_prepare_is_not_folded_into_upload_scan_ms() {
     );
     drop(res);
 }
+
+#[test]
+fn guest_va_sync_batch_pin_drops_before_host_upload_and_handles_mixed_validity() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use std::sync::atomic::AtomicUsize;
+
+    struct BatchPinGuard {
+        state: Arc<Mutex<RecordingState>>,
+        active: Arc<AtomicUsize>,
+    }
+    impl GuestMemoryPin for BatchPinGuard {}
+    impl Drop for BatchPinGuard {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            self.state.lock().unwrap().events.push("batch_pin_drop");
+        }
+    }
+
+    struct BatchPinner {
+        valid_flags: Arc<Mutex<Vec<bool>>>,
+        state: Arc<Mutex<RecordingState>>,
+        batch_calls: Arc<AtomicUsize>,
+        single_calls: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+    }
+    impl GuestMemoryPinner for BatchPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.single_calls.fetch_add(1, Ordering::AcqRel);
+            None
+        }
+
+        fn pin_readable_batch(
+            &self,
+            ranges: &[(usize, usize)],
+        ) -> Option<(Box<dyn GuestMemoryPin>, Vec<bool>)> {
+            self.batch_calls.fetch_add(1, Ordering::AcqRel);
+            self.active.fetch_add(1, Ordering::AcqRel);
+            self.state.lock().unwrap().events.push("batch_pin_acquire");
+            let flags = self.valid_flags.lock().unwrap();
+            let valid = (0..ranges.len())
+                .map(|i| flags.get(i).copied().unwrap_or(true))
+                .collect();
+            Some((
+                Box::new(BatchPinGuard {
+                    state: Arc::clone(&self.state),
+                    active: Arc::clone(&self.active),
+                }),
+                valid,
+            ))
+        }
+    }
+
+    // 4 buffers of 64 KiB each = 256 KiB total, crossing the parallel prepare threshold when
+    // `parallel_prepare_worker_override` > 1 and staying sequential when override == 1.
+    let size = 64 * 1024usize;
+    let mut mems: Vec<Vec<u8>> = (0..4).map(|i| vec![0x10u8 + i as u8; size]).collect();
+    let query_calls = Arc::new(AtomicUsize::new(0));
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let valid_flags = Arc::new(Mutex::new(vec![true, true, false, true]));
+    let batch_calls = Arc::new(AtomicUsize::new(0));
+    let single_calls = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(BatchPinner {
+        valid_flags: Arc::clone(&valid_flags),
+        state: Arc::clone(&state),
+        batch_calls: Arc::clone(&batch_calls),
+        single_calls: Arc::clone(&single_calls),
+        active: Arc::clone(&active),
+    });
+    let host = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+
+    let mut resources = Vec::new();
+    let mut buf_ids = Vec::new();
+    for (i, mem) in mems.iter().enumerate() {
+        let base = mem.as_ptr() as usize;
+        let qc = Arc::clone(&query_calls);
+        let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            qc.fetch_add(1, Ordering::AcqRel);
+            (addr >= base && addr < base + size).then_some(GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: size,
+                region_base: base,
+                region_size: size,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        });
+        // Buffer 2 is flagged invalid by `pin_readable_batch`; point it at a readable buffer to
+        // verify it is still skipped without invoking `query` or writing host bytes.
+        let sync = if i == 1 {
+            GuestVaSync::with_initial_and_transient_pinner(
+                base,
+                size,
+                query,
+                mem.clone(),
+                Some(Arc::clone(&pinner)),
+            )
+        } else {
+            GuestVaSync::with_transient_pinner(base, size, query, Some(Arc::clone(&pinner)))
+        };
+        let (res, buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            base as u64,
+            size,
+            sync,
+        );
+        resources.push(res);
+        buf_ids.push(buf_id);
+    }
+
+    // 1. Sequential hot path (`workers == 1`): single batch pin dropped BEFORE first `host_map`.
+    tracker.set_parallel_prepare_worker_override(1);
+    query_calls.store(0, Ordering::Release);
+    state.lock().unwrap().events.clear();
+    let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(skipped, 1, "buffer 1 starts clean");
+    assert_eq!(batch_calls.load(Ordering::Acquire), 1);
+    assert_eq!(single_calls.load(Ordering::Acquire), 0);
+    assert_eq!(query_calls.load(Ordering::Acquire), 0);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    {
+        let events = &state.lock().unwrap().events;
+        assert_eq!(events[0], "batch_pin_acquire");
+        assert_eq!(events[1], "batch_pin_drop");
+        assert!(events[2..].iter().all(|e| *e == "host_map"));
+        assert_eq!(events.len(), 4, "only buffers 0 and 3 should upload");
+    }
+    assert_eq!(read_host_bytes(&host, buf_ids[0], 0, 16), vec![0x10u8; 16]);
+    assert_eq!(read_host_bytes(&host, buf_ids[2], 0, 16), vec![0x00u8; 16]);
+    assert_eq!(read_host_bytes(&host, buf_ids[3], 0, 16), vec![0x13u8; 16]);
+
+    // 2. Parallel hot path (`workers == 4`): single batch pin dropped BEFORE first `host_map`.
+    tracker.set_parallel_prepare_worker_override(4);
+    mems[0][0..64].fill(0xAA);
+    mems[3][4096..4160].fill(0xBB);
+    query_calls.store(0, Ordering::Release);
+    batch_calls.store(0, Ordering::Release);
+    state.lock().unwrap().events.clear();
+    let skipped2 = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(skipped2, 1, "buffer 1 remains clean");
+    assert_eq!(batch_calls.load(Ordering::Acquire), 1);
+    assert_eq!(single_calls.load(Ordering::Acquire), 0);
+    assert_eq!(query_calls.load(Ordering::Acquire), 0);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    {
+        let events = &state.lock().unwrap().events;
+        assert_eq!(events[0], "batch_pin_acquire");
+        assert_eq!(events[1], "batch_pin_drop");
+        assert!(events[2..].iter().all(|e| *e == "host_map"));
+        assert_eq!(events.len(), 4, "only dirty buffers 0 and 3 should upload");
+    }
+    assert_eq!(read_host_bytes(&host, buf_ids[0], 0, 16), vec![0xAAu8; 16]);
+    assert_eq!(read_host_bytes(&host, buf_ids[2], 0, 16), vec![0x00u8; 16]);
+    assert_eq!(
+        read_host_bytes(&host, buf_ids[3], 4096, 16),
+        vec![0xBBu8; 16]
+    );
+
+    // 3. Cold buffer path: demote buffer 1 to cold and verify batch pin drops before host upload.
+    *valid_flags.lock().unwrap() = vec![true];
+    for _ in 0..GUEST_VA_SYNC_COLD_STREAK_THRESHOLD {
+        tracker.flush_all_mapped().unwrap();
+    }
+    mems[1][0..32].fill(0xCC);
+    // Keep all buffers valid for cold check.
+    *valid_flags.lock().unwrap() = vec![true; 4];
+    query_calls.store(0, Ordering::Release);
+    batch_calls.store(0, Ordering::Release);
+    state.lock().unwrap().events.clear();
+    tracker.flush_all_mapped().unwrap();
+    assert!(batch_calls.load(Ordering::Acquire) >= 1);
+    assert_eq!(single_calls.load(Ordering::Acquire), 0);
+    assert_eq!(query_calls.load(Ordering::Acquire), 0);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    {
+        let events = &state.lock().unwrap().events;
+        let first_map = events.iter().position(|e| *e == "host_map").unwrap();
+        let last_drop = events.iter().rposition(|e| *e == "batch_pin_drop").unwrap();
+        let last_acquire = events
+            .iter()
+            .rposition(|e| *e == "batch_pin_acquire")
+            .unwrap();
+        assert!(last_acquire < last_drop && last_drop < first_map);
+    }
+    assert_eq!(read_host_bytes(&host, buf_ids[1], 0, 32), vec![0xCCu8; 32]);
+
+    drop(resources);
+}
+
+#[test]
+fn block_differs_raw_scalar_and_avx2_match_across_lengths_and_alignments() {
+    use super::super::{block_differs_raw, block_differs_raw_scalar};
+
+    let lengths = [
+        0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 127, 128, 129, 255, 256, 257, 4096,
+    ];
+    let offsets = [0usize, 1, 3, 7, 15, 31];
+    let buf_cap = 4096 + 64;
+
+    let mut src_buf = vec![0u8; buf_cap];
+    let mut prev_buf = vec![0u8; buf_cap];
+    for i in 0..buf_cap {
+        let v = ((i * 37 + 11) & 0xFF) as u8;
+        src_buf[i] = v;
+        prev_buf[i] = v;
+    }
+
+    let check = |src_ptr: *const u8, prev: &[u8], expected: bool, ctx: &str| {
+        let got_dispatch = unsafe { block_differs_raw(src_ptr, prev) };
+        let got_scalar = unsafe { block_differs_raw_scalar(src_ptr, prev) };
+        assert_eq!(got_dispatch, expected, "dispatch mismatch: {ctx}");
+        assert_eq!(got_scalar, expected, "scalar mismatch: {ctx}");
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let got_avx2 = unsafe { super::super::block_differs_raw_avx2(src_ptr, prev) };
+            assert_eq!(got_avx2, expected, "avx2 mismatch: {ctx}");
+        }
+    };
+
+    for &len in &lengths {
+        for &src_off in &offsets {
+            for &prev_off in &offsets {
+                let src_ptr = unsafe { src_buf.as_ptr().add(src_off) };
+                let prev = &prev_buf[prev_off..prev_off + len];
+                // Make equal for baseline check.
+                for j in 0..len {
+                    src_buf[src_off + j] = prev[j];
+                }
+                check(
+                    src_ptr,
+                    prev,
+                    false,
+                    &format!("equal len={len} src_off={src_off} prev_off={prev_off}"),
+                );
+                if len == 0 {
+                    continue;
+                }
+                // Flip bytes at start, middle, end, and 32/128-byte boundaries.
+                let mut flip_positions = vec![0, len / 2, len - 1];
+                for boundary in [31, 32, 64, 96, 127, 128, 129, 255, 256] {
+                    if boundary < len {
+                        flip_positions.push(boundary);
+                    }
+                }
+                flip_positions.sort_unstable();
+                flip_positions.dedup();
+                for pos in flip_positions {
+                    src_buf[src_off + pos] ^= 0x80;
+                    check(
+                        src_ptr,
+                        prev,
+                        true,
+                        &format!("flip pos={pos} len={len} src_off={src_off} prev_off={prev_off}"),
+                    );
+                    src_buf[src_off + pos] ^= 0x80;
+                }
+            }
+        }
+    }
+}

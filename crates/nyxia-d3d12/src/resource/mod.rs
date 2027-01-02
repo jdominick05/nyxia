@@ -868,6 +868,17 @@ impl ResourceInner {
     /// imported) return [`PreparedBufferUpload::FallbackSequential`] or [`PreparedBufferUpload::NoOp`]
     /// so they stay on the submitting thread without holding `self.shadow` across threads.
     pub(super) fn prepare_buffer_upload_for_tracker(&self) -> PreparedBufferUpload {
+        self.prepare_buffer_upload_for_tracker_inner(false)
+    }
+
+    /// Variant of [`Self::prepare_buffer_upload_for_tracker`] for a `GuestVaSync` buffer that has
+    /// already been atomically verified committed, CPU-readable, and pinned by a live batch pin
+    /// guard held strictly across the caller's CPU prepare phase.
+    pub(super) fn prepare_buffer_upload_for_tracker_prepinned(&self) -> PreparedBufferUpload {
+        self.prepare_buffer_upload_for_tracker_inner(true)
+    }
+
+    fn prepare_buffer_upload_for_tracker_inner(&self, prepinned: bool) -> PreparedBufferUpload {
         let buf_id = match self.handle {
             ResourceHandle::Buffer(buf_id) => buf_id,
             ResourceHandle::Texture { .. } => return PreparedBufferUpload::FallbackSequential,
@@ -878,24 +889,35 @@ impl ResourceInner {
         let Some(sync) = self.guest_va_sync.as_ref() else {
             return PreparedBufferUpload::FallbackSequential;
         };
-        if sync.size == 0
-            || !is_committed_readable_guest_range(&sync.query, sync.addr as u64, sync.size as u64)
-        {
+        if sync.size == 0 {
             return PreparedBufferUpload::NoOp;
         }
-        let transient_pin = if !sync.has_lifetime_pin()
-            && let Some(pinner) = sync.transient_pinner.as_ref()
-        {
-            let Some(pin) = pinner.pin_readable(sync.addr, sync.size) else {
-                return PreparedBufferUpload::NoOp;
-            };
+        let transient_pin = if prepinned {
+            // Caller guarantees `pin_readable_batch` atomically verified commit/readability and
+            // holds a live batch pin guard across this entire CPU-only preparation call.
+            None
+        } else {
             if !is_committed_readable_guest_range(&sync.query, sync.addr as u64, sync.size as u64) {
-                drop(pin);
                 return PreparedBufferUpload::NoOp;
             }
-            Some(pin)
-        } else {
-            None
+            if !sync.has_lifetime_pin()
+                && let Some(pinner) = sync.transient_pinner.as_ref()
+            {
+                let Some(pin) = pinner.pin_readable(sync.addr, sync.size) else {
+                    return PreparedBufferUpload::NoOp;
+                };
+                if !is_committed_readable_guest_range(
+                    &sync.query,
+                    sync.addr as u64,
+                    sync.size as u64,
+                ) {
+                    drop(pin);
+                    return PreparedBufferUpload::NoOp;
+                }
+                Some(pin)
+            } else {
+                None
+            }
         };
         let force_full = self.force_full_flush.load(Ordering::Relaxed);
         let guard = sync.last_flushed.lock().unwrap_or_else(|p| p.into_inner());
@@ -905,8 +927,9 @@ impl ResourceInner {
             && prev.len() == sync.size
         {
             let (spans, staging) = {
-                // SAFETY: `is_committed_readable_guest_range` verified readability and either
-                // `sync._pin` or `transient_pin` guards the range for the duration of the scan.
+                // SAFETY: either `prepinned` guarantees readability under a live batch pin, or
+                // `is_committed_readable_guest_range` verified readability and `sync._pin` /
+                // `transient_pin` guards the range for the duration of the scan.
                 unsafe { diff_blocks_single_pass(sync.addr as *const u8, prev.as_slice()) }
             };
             drop(transient_pin);
@@ -923,8 +946,9 @@ impl ResourceInner {
                 staging,
             };
         }
-        // SAFETY: `is_committed_readable_guest_range` verified readability and either `sync._pin`
-        // or `transient_pin` guards the range for the duration of the snapshot copy.
+        // SAFETY: either `prepinned` guarantees readability under a live batch pin, or
+        // `is_committed_readable_guest_range` verified readability and `sync._pin` /
+        // `transient_pin` guards the range for the duration of the snapshot copy.
         let staging = unsafe { copy_snapshot_once(sync.addr as *const u8, sync.size) };
         drop(transient_pin);
         drop(guard);
@@ -2091,16 +2115,13 @@ pub(super) enum PreparedBufferUpload {
     FallbackSequential,
 }
 
-/// Return `true` when the `prev.len()` bytes starting at `src` differ from `prev`.
-///
-/// Compares raw memory in unaligned `u64` chunks (4x unrolled) plus trailing bytes without forming
-/// a `&[u8]` reference over concurrently mutable guest memory.
+/// Scalar fallback for [`block_differs_raw`] using 4x unrolled unaligned `u64` loads.
 ///
 /// # Safety
 /// `[src .. src + prev.len())` must be committed, CPU-readable memory for the duration of this
 /// call.
 #[inline]
-unsafe fn block_differs_raw(src: *const u8, prev: &[u8]) -> bool {
+unsafe fn block_differs_raw_scalar(src: *const u8, prev: &[u8]) -> bool {
     let len = prev.len();
     let prev_ptr = prev.as_ptr();
     let mut i = 0usize;
@@ -2141,6 +2162,113 @@ unsafe fn block_differs_raw(src: *const u8, prev: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+/// AVX2 fast path for [`block_differs_raw`] using 128-byte unrolled 256-bit unaligned loads,
+/// a 32-byte AVX2 tail, and a scalar tail.
+///
+/// # Safety
+/// - The calling CPU must support AVX2.
+/// - `[src .. src + prev.len())` must be committed, CPU-readable memory for the duration of this
+///   call.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn block_differs_raw_avx2(src: *const u8, prev: &[u8]) -> bool {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256,
+    };
+
+    let len = prev.len();
+    let prev_ptr = prev.as_ptr();
+    let mut i = 0usize;
+    while i + 128 <= len {
+        // SAFETY: Caller guarantees AVX2 support, `[src .. src + len)` is readable, and
+        // `i + 128 <= len`.
+        let differs = unsafe {
+            let s0 = _mm256_loadu_si256(src.add(i).cast::<__m256i>());
+            let p0 = _mm256_loadu_si256(prev_ptr.add(i).cast::<__m256i>());
+            let d0 = _mm256_xor_si256(s0, p0);
+
+            let s1 = _mm256_loadu_si256(src.add(i + 32).cast::<__m256i>());
+            let p1 = _mm256_loadu_si256(prev_ptr.add(i + 32).cast::<__m256i>());
+            let d1 = _mm256_xor_si256(s1, p1);
+
+            let s2 = _mm256_loadu_si256(src.add(i + 64).cast::<__m256i>());
+            let p2 = _mm256_loadu_si256(prev_ptr.add(i + 64).cast::<__m256i>());
+            let d2 = _mm256_xor_si256(s2, p2);
+
+            let s3 = _mm256_loadu_si256(src.add(i + 96).cast::<__m256i>());
+            let p3 = _mm256_loadu_si256(prev_ptr.add(i + 96).cast::<__m256i>());
+            let d3 = _mm256_xor_si256(s3, p3);
+
+            let acc = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+            _mm256_testz_si256(acc, acc) == 0
+        };
+        if differs {
+            return true;
+        }
+        i += 128;
+    }
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`.
+        let differs = unsafe {
+            let s = _mm256_loadu_si256(src.add(i).cast::<__m256i>());
+            let p = _mm256_loadu_si256(prev_ptr.add(i).cast::<__m256i>());
+            let d = _mm256_xor_si256(s, p);
+            _mm256_testz_si256(d, d) == 0
+        };
+        if differs {
+            return true;
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`.
+        let diff = unsafe {
+            src.add(i).cast::<u64>().read_unaligned()
+                ^ prev_ptr.add(i).cast::<u64>().read_unaligned()
+        };
+        if diff != 0 {
+            return true;
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len`.
+        if unsafe { src.add(i).read() != prev_ptr.add(i).read() } {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Return `true` when the `prev.len()` bytes starting at `src` differ from `prev`.
+///
+/// Compares raw memory using runtime-detected AVX2 (128-byte unrolled) on x86/x86-64 with a
+/// 4x unrolled unaligned `u64` fallback elsewhere, without forming a `&[u8]` reference over
+/// concurrently mutable guest memory.
+///
+/// # Safety
+/// `[src .. src + prev.len())` must be committed, CPU-readable memory for the duration of this
+/// call.
+#[inline]
+unsafe fn block_differs_raw(src: *const u8, prev: &[u8]) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if prev.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support, and caller
+            // guarantees `[src .. src + prev.len())` is committed and CPU-readable.
+            return unsafe { block_differs_raw_avx2(src, prev) };
+        }
+    }
+    // SAFETY: Caller guarantees `[src .. src + prev.len())` is committed and CPU-readable.
+    unsafe { block_differs_raw_scalar(src, prev) }
 }
 
 /// Return `true` when a diagnostic consumer of per-unmap upload durations is active.
