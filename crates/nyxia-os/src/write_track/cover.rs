@@ -3,7 +3,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use super::{CHUNK, State, Tracked, bit};
+use super::{CHUNK, State, Tracked, bit, held_unwatchable};
 
 /// What a device was handed memory as.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +68,7 @@ pub(super) fn of(state: &State, range: &Tracked) -> Vec<Cover> {
             Some(backing) => state.device_backing.get(backing),
             None => state.device_chunks.get(&chunk),
         }
+        .filter(|held| held_unwatchable(held))
         .map(|held| held.used_as);
         let start = address.saturating_sub(range.addr);
         match found.last_mut() {

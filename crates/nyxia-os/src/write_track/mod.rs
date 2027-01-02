@@ -67,7 +67,13 @@ const COOL_EVERY: u64 = 64;
 /// Writes are noted only where this environment variable is `check` or `on`.
 pub const ENV: &str = "NYXIA_DESC_WRITE_TRACKING";
 
+/// Watch pages held solely by [`DeviceUse::PlacedBuffer`] when this environment variable is `1`.
+pub const WATCH_PLACED_OVERLAP_ENV: &str = "NYXIA_DESC_WT_WATCH_PLACED_OVERLAP";
+
 static ENABLED_BY_CALL: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static WATCH_PLACED_OVERLAP_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 /// Note writes although [`ENV`] does not ask. Call it before the memory to be tracked is mapped:
 /// what was mapped or handed to a device earlier is not known.
@@ -79,6 +85,38 @@ fn enabled() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     ENABLED_BY_CALL.load(Ordering::Relaxed)
         || *ASKED.get_or_init(|| matches!(std::env::var(ENV).as_deref(), Ok("check" | "on")))
+}
+
+fn watch_placed_overlap() -> bool {
+    #[cfg(test)]
+    match WATCH_PLACED_OVERLAP_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        matches!(
+            std::env::var(WATCH_PLACED_OVERLAP_ENV).as_deref(),
+            Ok("1" | "on" | "true")
+        )
+    })
+}
+
+#[cfg(test)]
+struct WatchPlacedOverlapGuard(u8);
+
+#[cfg(test)]
+impl Drop for WatchPlacedOverlapGuard {
+    fn drop(&mut self) {
+        WATCH_PLACED_OVERLAP_OVERRIDE.store(self.0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+fn set_watch_placed_overlap_for_test(enabled: bool) -> WatchPlacedOverlapGuard {
+    let prev = WATCH_PLACED_OVERLAP_OVERRIDE.swap(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+    WatchPlacedOverlapGuard(prev)
 }
 
 /// Whether any hook has kept anything since the program began.
@@ -267,7 +305,12 @@ struct State {
 #[derive(Clone, Copy, Debug)]
 struct Held {
     count: u32,
+    placed_count: u32,
     used_as: DeviceUse,
+}
+
+fn held_unwatchable(held: &Held) -> bool {
+    !(watch_placed_overlap() && held.count > 0 && held.placed_count == held.count)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -597,9 +640,12 @@ fn unwatchable(state: &State, at: usize) -> bool {
     match state.views.get(&at) {
         Some(backing) => {
             state.mapped.get(backing).is_some_and(|views| *views > 1)
-                || state.device_backing.contains_key(backing)
+                || state
+                    .device_backing
+                    .get(backing)
+                    .is_some_and(held_unwatchable)
         }
-        None => state.device_chunks.contains_key(&at),
+        None => state.device_chunks.get(&at).is_some_and(held_unwatchable),
     }
 }
 
@@ -631,7 +677,12 @@ pub(crate) fn view_mapped(addr: usize, len: usize, section: usize, offset: u64) 
             state.views.insert(at, backing);
             let views = state.mapped.entry(backing).or_insert(0);
             *views += 1;
-            if *views > 1 || state.device_backing.contains_key(&backing) {
+            if *views > 1
+                || state
+                    .device_backing
+                    .get(&backing)
+                    .is_some_and(held_unwatchable)
+            {
                 exclude_chunks(state, |state, at| state.views.get(&at) == Some(&backing));
             }
         }
@@ -760,26 +811,71 @@ pub(crate) fn mapping_change(addr: usize, len: usize) -> WriteHold {
     })
 }
 
-/// A device's hold on memory: while it lasts, the pages are writable and read every time.
+/// A device's hold on memory: while it lasts, the pages are writable and read every time
+/// (except placed-buffer-only chunks when [`WATCH_PLACED_OVERLAP_ENV`] is enabled).
 /// Dropping it gives them up to be watched again.
 #[must_use]
 #[derive(Debug, Default)]
-pub struct DeviceHold(Vec<HeldChunk>);
+pub struct DeviceHold {
+    chunks: Vec<HeldChunk>,
+    marked_placed: AtomicBool,
+}
 
 impl DeviceHold {
-    /// Name what the device holds the memory as, for the cover line.
+    /// Name what the device holds the memory as, for the cover line and overlap policy.
     pub fn used_as(&self, used_as: DeviceUse) {
-        if self.0.is_empty() {
+        if self.chunks.is_empty() {
             return;
         }
         with_state(|state| {
-            for &chunk in &self.0 {
+            let is_placed = used_as == DeviceUse::PlacedBuffer;
+            let was_placed = self.marked_placed.swap(is_placed, Ordering::AcqRel);
+            let delta_placed: i8 = match (is_placed, was_placed) {
+                (true, false) => 1,
+                (false, true) => -1,
+                _ => 0,
+            };
+            let mut changed_watchability = false;
+            for &chunk in &self.chunks {
                 let held = match chunk {
                     HeldChunk::Section(backing) => state.device_backing.get_mut(&backing),
                     HeldChunk::Other(at) => state.device_chunks.get_mut(&at),
                 };
                 if let Some(held) = held {
-                    held.used_as = used_as;
+                    match delta_placed {
+                        1 => {
+                            held.placed_count = held.placed_count.saturating_add(1).min(held.count);
+                            if held.placed_count == held.count || held.used_as == DeviceUse::Other {
+                                held.used_as = DeviceUse::PlacedBuffer;
+                            }
+                            if held.placed_count == held.count {
+                                changed_watchability = true;
+                            }
+                        }
+                        -1 => {
+                            held.placed_count = held.placed_count.saturating_sub(1);
+                            held.used_as = used_as;
+                            changed_watchability = true;
+                        }
+                        _ => {
+                            if is_placed {
+                                if held.placed_count == held.count
+                                    || held.used_as == DeviceUse::Other
+                                {
+                                    held.used_as = DeviceUse::PlacedBuffer;
+                                }
+                            } else {
+                                held.used_as = used_as;
+                            }
+                        }
+                    }
+                }
+            }
+            if changed_watchability && watch_placed_overlap() {
+                if delta_placed == 1 {
+                    recheck(state);
+                } else {
+                    exclude_chunks(state, unwatchable);
                 }
             }
         });
@@ -788,15 +884,19 @@ impl DeviceHold {
 
 impl Drop for DeviceHold {
     fn drop(&mut self) {
-        if self.0.is_empty() {
+        if self.chunks.is_empty() {
             return;
         }
+        let was_placed = *self.marked_placed.get_mut();
         with_state(|state| {
-            for chunk in self.0.drain(..) {
+            for chunk in self.chunks.drain(..) {
                 match chunk {
                     HeldChunk::Section(backing) => {
                         if let Some(held) = state.device_backing.get_mut(&backing) {
                             held.count -= 1;
+                            if was_placed {
+                                held.placed_count = held.placed_count.saturating_sub(1);
+                            }
                             if held.count == 0 {
                                 state.device_backing.remove(&backing);
                             }
@@ -805,6 +905,9 @@ impl Drop for DeviceHold {
                     HeldChunk::Other(at) => {
                         if let Some(held) = state.device_chunks.get_mut(&at) {
                             held.count -= 1;
+                            if was_placed {
+                                held.placed_count = held.placed_count.saturating_sub(1);
+                            }
                             if held.count == 0 {
                                 state.device_chunks.remove(&at);
                             }
@@ -837,6 +940,7 @@ pub fn device_hold(addr: usize, len: usize) -> DeviceHold {
                     HeldChunk::Section(backing),
                     state.device_backing.entry(backing).or_insert(Held {
                         count: 0,
+                        placed_count: 0,
                         used_as: DeviceUse::Other,
                     }),
                 ),
@@ -844,6 +948,7 @@ pub fn device_hold(addr: usize, len: usize) -> DeviceHold {
                     HeldChunk::Other(at),
                     state.device_chunks.entry(at).or_insert(Held {
                         count: 0,
+                        placed_count: 0,
                         used_as: DeviceUse::Other,
                     }),
                 ),
@@ -851,14 +956,11 @@ pub fn device_hold(addr: usize, len: usize) -> DeviceHold {
             held.count += 1;
             holds.push(chunk);
         }
-        exclude_chunks(state, |state, at| {
-            state
-                .views
-                .get(&at)
-                .is_some_and(|backing| state.device_backing.contains_key(backing))
-                || state.device_chunks.contains_key(&at)
-        });
-        DeviceHold(holds)
+        exclude_chunks(state, unwatchable);
+        DeviceHold {
+            chunks: holds,
+            marked_placed: AtomicBool::new(false),
+        }
     })
 }
 
@@ -876,7 +978,7 @@ pub fn device_access_as(addr: usize, len: usize, used_as: DeviceUse) {
         hold.used_as(used_as);
     }
     // Never given up.
-    hold.0.clear();
+    hold.chunks.clear();
 }
 
 /// The pages of range `index` that are excluded although nothing keeps them so any more.
