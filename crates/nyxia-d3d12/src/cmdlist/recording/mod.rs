@@ -86,8 +86,9 @@ pub(super) fn trace_cmdlist_resubmit(ops: usize, empty: bool, status: &str) {
 
 /// Maximum compute dispatches recorded into one `CommandListKind::Compute` segment before
 /// splitting onto a fresh segment so chunked queue submission can insert WDDM preemption
-/// boundaries without CPU `wait_fence` stalls.
-pub(crate) const COMPUTE_SEGMENT_MAX_DISPATCHES: u32 = 128;
+/// boundaries without CPU `wait_fence` stalls. Raised to 512 to reduce segment-split and
+/// `vkQueueSubmit` overhead on compute-heavy frames.
+pub(crate) const COMPUTE_SEGMENT_MAX_DISPATCHES: u32 = 512;
 
 pub(super) struct Segment {
     pub(super) id: Option<CommandListId>,

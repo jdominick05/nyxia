@@ -40,9 +40,28 @@ struct RecordScratch {
 #[derive(Clone, Copy)]
 struct CombinedWrite {
     slot: u32,
-    desc: Descriptor,
+    orig_idx: u32,
     is_resolved: bool,
-    orig_idx: usize,
+}
+
+const _: () = assert!(std::mem::size_of::<CombinedWrite>() <= 12);
+
+/// How far ahead random `Vec<CpuDescriptorSlot>` accesses prefetch into L1/L2 on x86_64.
+#[cfg(target_arch = "x86_64")]
+const SLOT_PREFETCH_AHEAD: usize = 8;
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn prefetch_slot(slots: &[CpuDescriptorSlot], slot: u32) {
+    let idx = slot as usize;
+    if idx < slots.len() {
+        // SAFETY: `idx < slots.len()`, strictly inside the live `slots` slice.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                slots.as_ptr().add(idx).cast(),
+            );
+        }
+    }
 }
 
 /// Reusable scratch buffers carried across pieces in [`Target::commit_all`].
@@ -441,9 +460,18 @@ fn choose(
     }
     let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
     let null_slot = CpuDescriptorSlot::Shader(null);
-    let any_null_slot = cleared[..kept_cleared]
-        .iter()
-        .any(|item| slots.get(item.slot as usize) == Some(&null_slot));
+    let mut any_null_slot = false;
+    let cleared_slice = &cleared[..kept_cleared];
+    for (idx, item) in cleared_slice.iter().enumerate() {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(next) = cleared_slice.get(idx + SLOT_PREFETCH_AHEAD) {
+            prefetch_slot(&slots, next.slot);
+        }
+        if slots.get(item.slot as usize) == Some(&null_slot) {
+            any_null_slot = true;
+            break;
+        }
+    }
     let uavs = any_null_slot.then(|| {
         entry
             .uav_subresources
@@ -456,21 +484,31 @@ fn choose(
             .read()
             .unwrap_or_else(|p| p.into_inner())
     });
-    kept_cleared = retain_in_place(&mut cleared[..kept_cleared], |item| {
+    let mut write_idx = 0;
+    for read_idx in 0..kept_cleared {
+        #[cfg(target_arch = "x86_64")]
+        if read_idx + SLOT_PREFETCH_AHEAD < kept_cleared {
+            prefetch_slot(&slots, cleared[read_idx + SLOT_PREFETCH_AHEAD].slot);
+        }
+        let item = cleared[read_idx];
         let already_clear = slots.get(item.slot as usize).is_none_or(|current| {
             matches!(current, CpuDescriptorSlot::Empty)
                 || (*current == null_slot
                     && !uavs.as_ref().is_some_and(|m| m.contains_key(&item.slot))
                     && !buffers.as_ref().is_some_and(|m| m.contains_key(&item.slot)))
         });
-        if !already_clear {
-            return true;
+        if already_clear {
+            if item.prev_w1 != item.judged_w1 {
+                entry.set_last_synced_word(item.slot, item.judged_w1);
+            }
+            continue;
         }
-        if item.prev_w1 != item.judged_w1 {
-            entry.set_last_synced_word(item.slot, item.judged_w1);
+        if write_idx != read_idx {
+            cleared[write_idx] = item;
         }
-        false
-    });
+        write_idx += 1;
+    }
+    kept_cleared = write_idx;
     (undisturbed, kept_resolved, kept_cleared)
 }
 
@@ -502,7 +540,15 @@ fn record(
     let mut uav_inserts = false;
     let mut buf_meta_inserts = false;
 
-    let mut apply_slot = |slot: u32, descriptor: Descriptor| -> Option<CpuDescriptorSlot> {
+    #[inline]
+    fn apply_slot(
+        slots: &mut [CpuDescriptorSlot],
+        written_tracker: Option<&crate::heap::WrittenSlotTracker>,
+        tex_changes: &mut Vec<(u32, Option<TextureViewId>, Option<TextureViewId>)>,
+        bda_changes: &mut Vec<(u32, Option<u64>, Option<u64>)>,
+        slot: u32,
+        descriptor: Descriptor,
+    ) -> Option<CpuDescriptorSlot> {
         let current = slots.get_mut(slot as usize)?;
         let old = *current;
         let new = CpuDescriptorSlot::Shader(descriptor);
@@ -513,16 +559,27 @@ fn record(
             tracker.mark_written_slot(slot);
         }
         if old_view != new_view {
-            scratch.tex_changes.push((slot, old_view, new_view));
+            tex_changes.push((slot, old_view, new_view));
         }
         if old_bda != new_bda {
-            scratch.bda_changes.push((slot, old_bda, new_bda));
+            bda_changes.push((slot, old_bda, new_bda));
         }
         Some(old)
-    };
+    }
 
-    for item in resolved {
-        let Some(old) = apply_slot(item.slot, item.desc) else {
+    for (idx, item) in resolved.iter().enumerate() {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(next) = resolved.get(idx + SLOT_PREFETCH_AHEAD) {
+            prefetch_slot(&slots, next.slot);
+        }
+        let Some(old) = apply_slot(
+            &mut slots,
+            written_tracker,
+            &mut scratch.tex_changes,
+            &mut scratch.bda_changes,
+            item.slot,
+            item.desc,
+        ) else {
             continue;
         };
         if item.uav_subresource.is_some() {
@@ -536,8 +593,19 @@ fn record(
             scratch.buf_remove_slots.push(item.slot);
         }
     }
-    for item in cleared {
-        let Some(old) = apply_slot(item.slot, null) else {
+    for (idx, item) in cleared.iter().enumerate() {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(next) = cleared.get(idx + SLOT_PREFETCH_AHEAD) {
+            prefetch_slot(&slots, next.slot);
+        }
+        let Some(old) = apply_slot(
+            &mut slots,
+            written_tracker,
+            &mut scratch.tex_changes,
+            &mut scratch.bda_changes,
+            item.slot,
+            null,
+        ) else {
             continue;
         };
         // Invariant: side-table entries are paired with matching slot kinds under `SlotOrder`
@@ -859,6 +927,7 @@ fn commit_with_scratch(
     } else {
         // Combine resolved and cleared entries for this piece under one `write_descriptor_runs`
         // call. The producer guarantees each slot appears in `resolved` XOR `cleared`.
+        assert!(resolved.len() <= u32::MAX as usize && cleared.len() <= u32::MAX as usize);
         scratch.combined.clear();
         scratch.combined.reserve(resolved.len() + cleared.len());
         let resolved_sorted = resolved.windows(2).all(|w| w[0].slot <= w[1].slot);
@@ -873,17 +942,15 @@ fn commit_with_scratch(
                 if resolved[ri].slot < cleared[ci].slot {
                     scratch.combined.push(CombinedWrite {
                         slot: resolved[ri].slot,
-                        desc: resolved[ri].desc,
+                        orig_idx: ri as u32,
                         is_resolved: true,
-                        orig_idx: ri,
                     });
                     ri += 1;
                 } else {
                     scratch.combined.push(CombinedWrite {
                         slot: cleared[ci].slot,
-                        desc: null,
+                        orig_idx: ci as u32,
                         is_resolved: false,
-                        orig_idx: ci,
                     });
                     ci += 1;
                 }
@@ -891,34 +958,30 @@ fn commit_with_scratch(
             for (ri, item) in resolved.iter().enumerate().skip(ri) {
                 scratch.combined.push(CombinedWrite {
                     slot: item.slot,
-                    desc: item.desc,
+                    orig_idx: ri as u32,
                     is_resolved: true,
-                    orig_idx: ri,
                 });
             }
             for (ci, item) in cleared.iter().enumerate().skip(ci) {
                 scratch.combined.push(CombinedWrite {
                     slot: item.slot,
-                    desc: null,
+                    orig_idx: ci as u32,
                     is_resolved: false,
-                    orig_idx: ci,
                 });
             }
         } else {
             for (ri, item) in resolved.iter().enumerate() {
                 scratch.combined.push(CombinedWrite {
                     slot: item.slot,
-                    desc: item.desc,
+                    orig_idx: ri as u32,
                     is_resolved: true,
-                    orig_idx: ri,
                 });
             }
             for (ci, item) in cleared.iter().enumerate() {
                 scratch.combined.push(CombinedWrite {
                     slot: item.slot,
-                    desc: null,
+                    orig_idx: ci as u32,
                     is_resolved: false,
-                    orig_idx: ci,
                 });
             }
             scratch.combined.sort_unstable_by_key(|w| w.slot);
@@ -931,7 +994,13 @@ fn commit_with_scratch(
         let (all_ok, kept) = writes.write_runs(
             &mut scratch.combined,
             |item| item.slot,
-            |item| item.desc,
+            |item| {
+                if item.is_resolved {
+                    resolved[item.orig_idx as usize].desc
+                } else {
+                    null
+                }
+            },
             Some(&mut scratch.combined_refused),
         );
         undisturbed &= all_ok;
@@ -944,11 +1013,12 @@ fn commit_with_scratch(
             scratch.accepted_resolved.clear();
             scratch.accepted_cleared.clear();
             for &w in &scratch.combined[..kept] {
+                let idx = w.orig_idx as usize;
                 if w.is_resolved {
-                    scratch.resolved_kept_mask[w.orig_idx] = true;
-                    scratch.accepted_resolved.push(resolved[w.orig_idx]);
+                    scratch.resolved_kept_mask[idx] = true;
+                    scratch.accepted_resolved.push(resolved[idx]);
                 } else {
-                    scratch.accepted_cleared.push(cleared[w.orig_idx]);
+                    scratch.accepted_cleared.push(cleared[idx]);
                 }
             }
             for (i, item) in resolved.iter().enumerate() {
