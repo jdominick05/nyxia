@@ -14,6 +14,18 @@ fn main() {
 
     win32_icon_res::embed_windows_icon("nyxia-app");
 
+    // On Windows x64 MSVC, default `/HIGHENTROPYVA` forces unhinted `vkMapMemory`
+    // mappings for `MemoryClass::DeviceHostCoherent` (ReBAR) buffers to 42-bit+
+    // addresses (> 1 TiB), exceeding `GUEST_VA_LIMIT_40BIT`. Disabling it keeps
+    // `/DYNAMICBASE`, `/NXCOMPAT`, and `/LARGEADDRESSAWARE` enabled (keeping
+    // `nyxia-app.exe` in `0x7ff6_xxxx_xxxx`) while placing ReBAR mappings safely
+    // below 1 TiB.
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if should_disable_high_entropy_va(&target_os, &target_env) {
+        println!("cargo:rustc-link-arg-bin=nyxia-app=/HIGHENTROPYVA:NO");
+    }
+
     let release_tag = env::var("NYXIA_RELEASE_TAG")
         .ok()
         .map(|s| s.trim().to_string())
@@ -37,6 +49,10 @@ fn main() {
     println!("cargo:rustc-env=NYXIA_RELEASE_TAG={release_tag}");
     println!("cargo:rustc-env=NYXIA_GIT_SHA={git_sha}");
     println!("cargo:rustc-env=NYXIA_GANTRY_SHA={gantry_sha}");
+}
+
+fn should_disable_high_entropy_va(target_os: &str, target_env: &str) -> bool {
+    target_os == "windows" && target_env == "msvc"
 }
 
 fn resolve_gantry_sha(manifest_dir: &Path) -> String {

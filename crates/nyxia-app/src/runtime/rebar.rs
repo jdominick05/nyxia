@@ -300,6 +300,10 @@ fn align_up_usize(value: usize, align: usize) -> Option<usize> {
 }
 
 /// [`GuestGpuHeapAllocator`] backed by Gantry `MemoryClass::DeviceHostCoherent` buffers.
+///
+/// On Windows MSVC, `nyxia-app` is linked with `/HIGHENTROPYVA:NO` (see `build.rs`) so
+/// driver-placed ReBAR `vkMapMemory` mappings stay below `GUEST_VA_LIMIT_40BIT` while
+/// preserving `/DYNAMICBASE`, `/NXCOMPAT`, and `/LARGEADDRESSAWARE`.
 pub struct RebarGpuHeapAllocator {
     host: Arc<dyn HostGpu>,
     config: RebarConfig,
