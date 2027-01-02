@@ -32,6 +32,7 @@ impl SyncedWords {
         self.0.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, slot: usize) -> Option<u64> {
         self.0.get(slot).map(load)
     }
@@ -52,6 +53,20 @@ impl SyncedWords {
 #[inline(always)]
 pub(super) fn load(word: &AtomicU64) -> u64 {
     word.load(Ordering::Acquire)
+}
+
+/// Read a word with `Relaxed` ordering. Callers must issue an `Acquire` fence after a batch of
+/// relaxed loads before reading any mirror or side-table state published before those words.
+#[inline(always)]
+pub(super) fn load_relaxed(word: &AtomicU64) -> u64 {
+    word.load(Ordering::Relaxed)
+}
+
+/// Write a word with `Relaxed` ordering. Callers must issue a `Release` fence after updating the
+/// mirror and every side table, and before calling this for the batch.
+#[inline(always)]
+pub(super) fn store_relaxed(word: &AtomicU64, value: u64) {
+    word.store(value, Ordering::Relaxed);
 }
 
 impl From<Vec<u64>> for SyncedWords {
