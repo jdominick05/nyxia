@@ -94,55 +94,218 @@ pub(super) fn slot_diff(cell: &[AtomicU64; 4], prev: &AtomicU64) -> u64 {
     (w1 & mask) ^ prev
 }
 
-/// Branchless 4-slot-at-a-time atomic scan of a full [`BLOCK_SLOTS`]-slot block.
+/// Branchless per-slot difference word against an already-acquired `prev` word.
+#[inline(always)]
+fn slot_diff_acquired(cell: &[AtomicU64; 4], prev: u64) -> u64 {
+    let magic = cell[0].load(Ordering::Relaxed);
+    let w1 = cell[1].load(Ordering::Relaxed);
+    let mask = 0u64.wrapping_sub(u64::from(is_token_word(magic)));
+    (w1 & mask) ^ prev
+}
+
+/// Branchless 4-slot-at-a-time scalar scan of a full [`BLOCK_SLOTS`]-slot block.
 ///
-/// Uses `synced_words::load` (`Ordering::Acquire`) strictly before each slot's
-/// `AtomicU64::load(Ordering::Relaxed)` so every load is data-race-free under the Rust memory
-/// model and satisfies the `SyncedWords` acquire-before-slot contract on all architectures.
+/// Batches each 4-slot group's `last_synced` reads with `Ordering::Relaxed` followed by a single
+/// `Ordering::Acquire` fence (C++20 / Rust `[atomics.fences]`), keeping `prev` in registers with
+/// zero stack buffer and preserving the `SyncedWords` acquire-before-slot contract on all
+/// architectures.
 ///
 /// # Safety
 ///
 /// `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
 /// duration of this call.
 #[inline]
-unsafe fn block_differs_full(
+unsafe fn block_differs_full_scalar(
     slots: *const [AtomicU64; 4],
     words: &[AtomicU64; BLOCK_SLOTS],
 ) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    const PREFETCH_AHEAD_SLOTS: usize = 16;
     let mut d0 = 0u64;
     let mut d1 = 0u64;
     let mut d2 = 0u64;
     let mut d3 = 0u64;
     for (g, group) in words.chunks_exact(UNROLL_SLOTS).enumerate() {
         let offset = g * UNROLL_SLOTS;
-        #[cfg(target_arch = "x86_64")]
-        if offset + PREFETCH_AHEAD_SLOTS < BLOCK_SLOTS {
-            // SAFETY: `BLOCK_SLOTS` is 64 and `offset` is a multiple of 4, so
-            // `offset + PREFETCH_AHEAD_SLOTS + 2 <= 62 < BLOCK_SLOTS`, strictly inside the
-            // caller-verified readable block. `_mm_prefetch` is a cache hint only and preserves
-            // all `SyncedWords` acquire-before-slot semantics in `slot_diff`.
-            unsafe {
-                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                _mm_prefetch::<_MM_HINT_T0>(slots.add(offset + PREFETCH_AHEAD_SLOTS).cast());
-                _mm_prefetch::<_MM_HINT_T0>(slots.add(offset + PREFETCH_AHEAD_SLOTS + 2).cast());
-                if g.is_multiple_of(2) {
-                    _mm_prefetch::<_MM_HINT_T0>(
-                        words.as_ptr().add(offset + PREFETCH_AHEAD_SLOTS).cast(),
-                    );
-                }
-            }
-        }
+        let p0 = group[0].load(Ordering::Relaxed);
+        let p1 = group[1].load(Ordering::Relaxed);
+        let p2 = group[2].load(Ordering::Relaxed);
+        let p3 = group[3].load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
         // SAFETY: `offset + 3 < BLOCK_SLOTS`, inside the caller's readable block.
         unsafe {
-            d0 |= slot_diff(&*slots.add(offset), &group[0]);
-            d1 |= slot_diff(&*slots.add(offset + 1), &group[1]);
-            d2 |= slot_diff(&*slots.add(offset + 2), &group[2]);
-            d3 |= slot_diff(&*slots.add(offset + 3), &group[3]);
+            d0 |= slot_diff_acquired(&*slots.add(offset), p0);
+            d1 |= slot_diff_acquired(&*slots.add(offset + 1), p1);
+            d2 |= slot_diff_acquired(&*slots.add(offset + 2), p2);
+            d3 |= slot_diff_acquired(&*slots.add(offset + 3), p3);
         }
     }
     (d0 | d1 | d2 | d3) != 0
+}
+
+/// Branchless x86_64 AVX2 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block using
+/// pre-broadcast magic/tag constants so callers can hoist them across an entire chunk.
+///
+/// Batches each 4-slot group's `last_synced` reads with `Ordering::Relaxed` followed by a single
+/// `Ordering::Acquire` fence directly into a YMM register (zero stack buffer, zero software
+/// prefetch hints). Each slot word is loaded via `AtomicU64::load(Ordering::Relaxed)` so
+/// concurrent guest writes stay data-race-free under the Rust memory model.
+///
+/// # Safety
+///
+/// - Caller must verify AVX2 support at runtime (`std::arch::is_x86_feature_detected!("avx2")`).
+/// - `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
+///   duration of this call.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn block_differs_full_avx2_with_consts(
+    slots: *const [AtomicU64; 4],
+    words: &[AtomicU64; BLOCK_SLOTS],
+    v_magic: std::arch::x86_64::__m256i,
+    v_low16: std::arch::x86_64::__m256i,
+    v_tag: std::arch::x86_64::__m256i,
+) -> bool {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_cmpeq_epi64, _mm256_or_si256, _mm256_set_epi64x,
+        _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256,
+    };
+
+    let mut v_acc = _mm256_setzero_si256();
+    let mut offset = 0usize;
+    while offset < BLOCK_SLOTS {
+        let v_prev = _mm256_set_epi64x(
+            words[offset + 3].load(Ordering::Relaxed) as i64,
+            words[offset + 2].load(Ordering::Relaxed) as i64,
+            words[offset + 1].load(Ordering::Relaxed) as i64,
+            words[offset].load(Ordering::Relaxed) as i64,
+        );
+        std::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: `offset + 3 < BLOCK_SLOTS`, inside the caller's readable block.
+        let (s0, s1, s2, s3) = unsafe {
+            (
+                &*slots.add(offset),
+                &*slots.add(offset + 1),
+                &*slots.add(offset + 2),
+                &*slots.add(offset + 3),
+            )
+        };
+        let v_w0 = _mm256_set_epi64x(
+            s3[0].load(Ordering::Relaxed) as i64,
+            s2[0].load(Ordering::Relaxed) as i64,
+            s1[0].load(Ordering::Relaxed) as i64,
+            s0[0].load(Ordering::Relaxed) as i64,
+        );
+        let v_w1 = _mm256_set_epi64x(
+            s3[1].load(Ordering::Relaxed) as i64,
+            s2[1].load(Ordering::Relaxed) as i64,
+            s1[1].load(Ordering::Relaxed) as i64,
+            s0[1].load(Ordering::Relaxed) as i64,
+        );
+        let v_eq_magic = _mm256_cmpeq_epi64(v_w0, v_magic);
+        let v_eq_tag = _mm256_cmpeq_epi64(_mm256_and_si256(v_w0, v_low16), v_tag);
+        let v_mask = _mm256_or_si256(v_eq_magic, v_eq_tag);
+        let v_diff = _mm256_xor_si256(_mm256_and_si256(v_w1, v_mask), v_prev);
+        v_acc = _mm256_or_si256(v_acc, v_diff);
+        offset += UNROLL_SLOTS;
+    }
+    _mm256_testz_si256(v_acc, v_acc) == 0
+}
+
+/// Standalone wrapper around [`block_differs_full_avx2_with_consts`] for unit tests.
+///
+/// # Safety
+///
+/// Same preconditions as [`block_differs_full_avx2_with_consts`].
+#[cfg(all(test, target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn block_differs_full_avx2(
+    slots: *const [AtomicU64; 4],
+    words: &[AtomicU64; BLOCK_SLOTS],
+) -> bool {
+    use super::encoding::XBOX_DESC_TOKEN_MAGIC;
+    use super::view_token::TAG;
+    use std::arch::x86_64::_mm256_set1_epi64x;
+
+    let v_magic = _mm256_set1_epi64x(XBOX_DESC_TOKEN_MAGIC as i64);
+    let v_low16 = _mm256_set1_epi64x(0xFFFF);
+    let v_tag = _mm256_set1_epi64x(TAG as i64);
+    // SAFETY: Caller guarantees AVX2 support and valid `slots`.
+    unsafe { block_differs_full_avx2_with_consts(slots, words, v_magic, v_low16, v_tag) }
+}
+
+/// Scan all full [`BLOCK_SLOTS`]-slot blocks in a chunk under one `target_feature("avx2")`
+/// boundary so constants stay hoisted and there are no per-block call or `vzeroupper`
+/// transitions.
+///
+/// # Safety
+///
+/// - Caller must verify AVX2 support at runtime (`std::arch::is_x86_feature_detected!("avx2")`).
+/// - `slots` must cover `block_count * BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]`
+///   slots, matching `words.chunks_exact(BLOCK_SLOTS)`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_blocks_avx2(
+    range: &Range,
+    last_synced: &[AtomicU64],
+    words: &[AtomicU64],
+    found: &mut Found,
+) {
+    use super::encoding::XBOX_DESC_TOKEN_MAGIC;
+    use super::view_token::TAG;
+    use std::arch::x86_64::_mm256_set1_epi64x;
+
+    let v_magic = _mm256_set1_epi64x(XBOX_DESC_TOKEN_MAGIC as i64);
+    let v_low16 = _mm256_set1_epi64x(0xFFFF);
+    let v_tag = _mm256_set1_epi64x(TAG as i64);
+    for (block, chunk) in words.chunks_exact(BLOCK_SLOTS).enumerate() {
+        let offset = block * BLOCK_SLOTS;
+        let block_words: &[AtomicU64; BLOCK_SLOTS] = chunk.try_into().expect("exact block");
+        // SAFETY: Caller guarantees `range.slots` covers all full blocks in `words` and AVX2 is
+        // available.
+        let differs = unsafe {
+            block_differs_full_avx2_with_consts(
+                range.slots.add(offset),
+                block_words,
+                v_magic,
+                v_low16,
+                v_tag,
+            )
+        };
+        if differs {
+            found.changed_blocks += 1;
+            // SAFETY: `offset..offset + BLOCK_SLOTS` lies inside `range.slots`.
+            let block_slots = unsafe { range.slots.add(offset) };
+            DescriptorRegistry::collect_slot_changes(
+                block_slots,
+                range.base + offset as u32,
+                BLOCK_SLOTS as u32,
+                last_synced,
+                range.clear_untracked_owned,
+                &mut found.changed,
+                &mut found.cleared,
+            );
+        }
+    }
+}
+
+/// Branchless scan of a full [`BLOCK_SLOTS`]-slot block (test entrypoint dispatching AVX2/scalar).
+///
+/// # Safety
+///
+/// `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
+/// duration of this call.
+#[cfg(test)]
+#[inline]
+unsafe fn block_differs_full(
+    slots: *const [AtomicU64; 4],
+    words: &[AtomicU64; BLOCK_SLOTS],
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above and caller guarantees `slots` is valid.
+        return unsafe { block_differs_full_avx2(slots, words) };
+    }
+    // SAFETY: Caller guarantees `slots` is valid for `BLOCK_SLOTS`.
+    unsafe { block_differs_full_scalar(slots, words) }
 }
 
 /// Branchless scan of a partial trailing block (`words.len() < BLOCK_SLOTS`).
@@ -161,18 +324,30 @@ unsafe fn block_differs_tail(slots: *const [AtomicU64; 4], words: &[AtomicU64]) 
     let tail = groups.remainder();
     for (g, group) in groups.enumerate() {
         let offset = g * UNROLL_SLOTS;
+        let p0 = group[0].load(Ordering::Relaxed);
+        let p1 = group[1].load(Ordering::Relaxed);
+        let p2 = group[2].load(Ordering::Relaxed);
+        let p3 = group[3].load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
         // SAFETY: `offset + 3 < words.len()`, inside the caller's readable range.
         unsafe {
-            d0 |= slot_diff(&*slots.add(offset), &group[0]);
-            d1 |= slot_diff(&*slots.add(offset + 1), &group[1]);
-            d2 |= slot_diff(&*slots.add(offset + 2), &group[2]);
-            d3 |= slot_diff(&*slots.add(offset + 3), &group[3]);
+            d0 |= slot_diff_acquired(&*slots.add(offset), p0);
+            d1 |= slot_diff_acquired(&*slots.add(offset + 1), p1);
+            d2 |= slot_diff_acquired(&*slots.add(offset + 2), p2);
+            d3 |= slot_diff_acquired(&*slots.add(offset + 3), p3);
         }
     }
-    let tail_offset = words.len() - tail.len();
-    for (i, prev) in tail.iter().enumerate() {
-        // SAFETY: `tail_offset + i < words.len()`, inside the caller's readable range.
-        d0 |= slot_diff(unsafe { &*slots.add(tail_offset + i) }, prev);
+    if !tail.is_empty() {
+        let mut prev_tail = [0u64; UNROLL_SLOTS];
+        for (dst, src) in prev_tail.iter_mut().zip(tail.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let tail_offset = words.len() - tail.len();
+        for (i, &word) in prev_tail[..tail.len()].iter().enumerate() {
+            // SAFETY: `tail_offset + i < words.len()`, inside the caller's readable range.
+            d0 |= slot_diff_acquired(unsafe { &*slots.add(tail_offset + i) }, word);
+        }
     }
     (d0 | d1 | d2 | d3) != 0
 }
@@ -207,22 +382,16 @@ impl Range {
         // SAFETY: Built from a live slice in `scan_slots`, which outlives this call.
         let last_synced =
             unsafe { std::slice::from_raw_parts(self.last_synced, self.last_synced_len) };
-        let (changed, cleared) = (&mut found.changed, &mut found.cleared);
-        let mut rules = |first: u32, count: u32| {
-            // SAFETY: `first..first + count` lies inside this range's slots.
-            let slots = unsafe { self.slots.add((first - self.base) as usize) };
+        if last_synced.is_empty() {
             DescriptorRegistry::collect_slot_changes(
-                slots,
-                first,
-                count,
+                self.slots,
+                self.base,
+                self.count,
                 last_synced,
                 self.clear_untracked_owned,
-                changed,
-                cleared,
+                &mut found.changed,
+                &mut found.cleared,
             );
-        };
-        if last_synced.is_empty() {
-            rules(self.base, self.count);
             return;
         }
         // The per-slot rules stop at the first slot without a `last_synced` word.
@@ -235,36 +404,50 @@ impl Range {
         };
         let chunks = words.chunks_exact(BLOCK_SLOTS);
         let rem = chunks.remainder();
-        #[cfg(target_arch = "x86_64")]
-        let total_blocks = chunks.len();
-        for (block, chunk) in chunks.enumerate() {
-            let offset = block * BLOCK_SLOTS;
-            #[cfg(target_arch = "x86_64")]
-            {
-                // Prime the leading slots and `last_synced` lines of the next block so DRAM latency
-                // overlaps the current block (covering the slots ahead of `block_differs_full`'s
-                // in-block prefetch distance).
-                const PREFETCH_BLOCKS: usize = 1;
-                if block + PREFETCH_BLOCKS < total_blocks {
-                    let pf_offset = (block + PREFETCH_BLOCKS) * BLOCK_SLOTS;
-                    // SAFETY: `pf_offset + BLOCK_SLOTS <= total_blocks * BLOCK_SLOTS <= tracked
-                    // <= count`, so every prefetched offset (up to `pf_offset + 14`) lies strictly
-                    // inside the caller-verified readable slice and `words`.
-                    unsafe {
-                        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                        for step in (0..16).step_by(2) {
-                            _mm_prefetch::<_MM_HINT_T0>(self.slots.add(pf_offset + step).cast());
-                        }
-                        _mm_prefetch::<_MM_HINT_T0>(words.as_ptr().add(pf_offset).cast());
-                        _mm_prefetch::<_MM_HINT_T0>(words.as_ptr().add(pf_offset + 8).cast());
-                    }
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above and `tracked <= count`, so every full block in
+            // `words` lies strictly inside `self.slots`.
+            unsafe { scan_blocks_avx2(self, last_synced, words, found) };
+        } else {
+            for (block, chunk) in chunks.enumerate() {
+                let offset = block * BLOCK_SLOTS;
+                let block_words: &[AtomicU64; BLOCK_SLOTS] = chunk.try_into().expect("exact block");
+                // SAFETY: `offset + BLOCK_SLOTS <= tracked <= count`, so the block is readable.
+                if unsafe { block_differs_full_scalar(self.slots.add(offset), block_words) } {
+                    found.changed_blocks += 1;
+                    // SAFETY: `offset..offset + BLOCK_SLOTS` lies inside `self.slots`.
+                    let block_slots = unsafe { self.slots.add(offset) };
+                    DescriptorRegistry::collect_slot_changes(
+                        block_slots,
+                        self.base + offset as u32,
+                        BLOCK_SLOTS as u32,
+                        last_synced,
+                        self.clear_untracked_owned,
+                        &mut found.changed,
+                        &mut found.cleared,
+                    );
                 }
             }
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        for (block, chunk) in chunks.enumerate() {
+            let offset = block * BLOCK_SLOTS;
             let block_words: &[AtomicU64; BLOCK_SLOTS] = chunk.try_into().expect("exact block");
             // SAFETY: `offset + BLOCK_SLOTS <= tracked <= count`, so the block is readable.
-            if unsafe { block_differs_full(self.slots.add(offset), block_words) } {
+            if unsafe { block_differs_full_scalar(self.slots.add(offset), block_words) } {
                 found.changed_blocks += 1;
-                rules(self.base + offset as u32, BLOCK_SLOTS as u32);
+                // SAFETY: `offset..offset + BLOCK_SLOTS` lies inside `self.slots`.
+                let block_slots = unsafe { self.slots.add(offset) };
+                DescriptorRegistry::collect_slot_changes(
+                    block_slots,
+                    self.base + offset as u32,
+                    BLOCK_SLOTS as u32,
+                    last_synced,
+                    self.clear_untracked_owned,
+                    &mut found.changed,
+                    &mut found.cleared,
+                );
             }
         }
         if !rem.is_empty() {
@@ -272,7 +455,17 @@ impl Range {
             // SAFETY: `offset + rem.len() == tracked <= count`, so the tail is readable.
             if unsafe { block_differs_tail(self.slots.add(offset), rem) } {
                 found.changed_blocks += 1;
-                rules(self.base + offset as u32, rem.len() as u32);
+                // SAFETY: `offset..offset + rem.len()` lies inside `self.slots`.
+                let tail_slots = unsafe { self.slots.add(offset) };
+                DescriptorRegistry::collect_slot_changes(
+                    tail_slots,
+                    self.base + offset as u32,
+                    rem.len() as u32,
+                    last_synced,
+                    self.clear_untracked_owned,
+                    &mut found.changed,
+                    &mut found.cleared,
+                );
             }
         }
     }
@@ -1271,6 +1464,15 @@ mod tests {
             // SAFETY: `slots` is valid for `BLOCK_SLOTS`.
             let actual = unsafe { block_differs_full(slots, prev) };
             assert_eq!(actual, expected, "mismatch on {label}");
+            // SAFETY: `slots` is valid for `BLOCK_SLOTS`.
+            let scalar = unsafe { block_differs_full_scalar(slots, prev) };
+            assert_eq!(scalar, expected, "scalar mismatch on {label}");
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 support verified above and `slots` is valid for `BLOCK_SLOTS`.
+                let avx2 = unsafe { block_differs_full_avx2(slots, prev) };
+                assert_eq!(avx2, expected, "avx2 mismatch on {label}");
+            }
             expected
         };
 
