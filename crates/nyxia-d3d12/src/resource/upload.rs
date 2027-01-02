@@ -1351,13 +1351,42 @@ impl Drop for GuestVaSync {
 /// [`BATCH_STAGING_CHUNK_BYTES`] of guest content, whichever comes first.
 pub(crate) const FIRST_UPLOAD_BATCH_TEXTURES: usize = 64;
 
+enum FirstUploadKind {
+    /// New inline texture (not yet registered on `UploadTracker`).
+    Inline {
+        /// Not a render target, depth target or UAV: scanned again while it can still fill.
+        non_writable: bool,
+        linear: bool,
+    },
+    /// New placed Xbox UMA texture (already registered on `UploadTracker` via `ResourceInner`).
+    Placed {
+        /// Not a render target, depth target or UAV: record zero/unreadable subresources as
+        /// pending.
+        track_pending: bool,
+    },
+    /// Listed at a descriptor reference or watch turn, after the texture was first queued.
+    Late,
+}
+
 struct FirstUpload {
     backing: Arc<XboxTextureGuestBacking>,
-    /// Not a render target, depth target or UAV: scanned again while it can still fill.
-    non_writable: bool,
-    linear: bool,
-    /// Listed at a descriptor reference, after the texture was first queued.
-    late: bool,
+    kind: FirstUploadKind,
+}
+
+impl FirstUpload {
+    #[inline]
+    fn is_late(&self) -> bool {
+        matches!(self.kind, FirstUploadKind::Late)
+    }
+
+    #[inline]
+    fn track_pending(&self) -> bool {
+        match self.kind {
+            FirstUploadKind::Inline { non_writable, .. } => non_writable,
+            FirstUploadKind::Placed { track_pending } => track_pending,
+            FirstUploadKind::Late => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2267,9 +2296,34 @@ impl UploadTracker {
         }
         let full = self.list_upload(FirstUpload {
             backing: Arc::clone(backing),
-            non_writable,
-            linear,
-            late: false,
+            kind: FirstUploadKind::Inline {
+                non_writable,
+                linear,
+            },
+        });
+        if full {
+            self.flush_first_uploads(host);
+        }
+    }
+
+    /// Put a new placed Xbox UMA texture on the first-upload list. Unlike
+    /// [`Self::queue_first_upload`], the texture is already registered on `UploadTracker` via its
+    /// owning `ResourceInner`, so flushing prepares and submits it in the shared upload batch
+    /// without double-registering it as an inline texture or inserting it into the inline
+    /// `va_index` slots.
+    pub(crate) fn queue_placed_first_upload(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        backing: &Arc<XboxTextureGuestBacking>,
+        track_pending: bool,
+    ) {
+        backing.note_creation_readability();
+        if !track_pending {
+            backing.mark_gpu_writable();
+        }
+        let full = self.list_upload(FirstUpload {
+            backing: Arc::clone(backing),
+            kind: FirstUploadKind::Placed { track_pending },
         });
         if full {
             self.flush_first_uploads(host);
@@ -2345,9 +2399,7 @@ impl UploadTracker {
     fn late_upload(backing: &Arc<XboxTextureGuestBacking>) -> FirstUpload {
         FirstUpload {
             backing: Arc::clone(backing),
-            non_writable: false,
-            linear: false,
-            late: true,
+            kind: FirstUploadKind::Late,
         }
     }
 
@@ -2391,11 +2443,11 @@ impl UploadTracker {
         let mut listed: HashSet<_> = list
             .entries
             .iter()
-            .filter(|entry| !entry.late)
+            .filter(|entry| !entry.is_late())
             .map(|entry| Arc::as_ptr(&entry.backing))
             .collect();
         list.entries
-            .retain(|entry| !entry.late || listed.insert(Arc::as_ptr(&entry.backing)));
+            .retain(|entry| !entry.is_late() || listed.insert(Arc::as_ptr(&entry.backing)));
         if list.entries.is_empty() {
             return (None, KeptBack::new());
         }
@@ -2411,8 +2463,8 @@ impl UploadTracker {
                 (
                     Arc::clone(&entry.backing),
                     Arc::clone(host),
-                    entry.non_writable,
-                    entry.late,
+                    entry.track_pending(),
+                    entry.is_late(),
                 )
             })
             .collect();
@@ -2463,22 +2515,38 @@ impl UploadTracker {
         for entry in list.entries {
             let backing = &entry.backing;
             backing.first_upload_done();
-            self.watch(backing);
-            if !entry.late && !backing.is_destroyed() && !backing.gpu_writable() {
-                self.va_index
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert_inline_texture(backing);
+            if !backing.is_destroyed() && !backing.ever_mapped.load(Ordering::Acquire) {
+                self.watch(backing);
             }
-            if entry.late && backing.may_wait() && backing.has_pending_unpopulated() {
-                self.register_inline_xbox_texture(host, backing);
-            }
-            if entry.non_writable
-                && !backing.is_destroyed()
-                && (entry.linear
-                    || (backing.layout.is_tiled() && backing.has_pending_unpopulated()))
-            {
-                self.register_inline_xbox_texture(host, backing);
+            match entry.kind {
+                FirstUploadKind::Inline {
+                    non_writable,
+                    linear,
+                } => {
+                    if !backing.is_destroyed() && !backing.gpu_writable() {
+                        self.va_index
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert_inline_texture(backing);
+                    }
+                    if non_writable
+                        && !backing.is_destroyed()
+                        && (linear
+                            || (backing.layout.is_tiled() && backing.has_pending_unpopulated()))
+                    {
+                        self.register_inline_xbox_texture(host, backing);
+                    }
+                }
+                FirstUploadKind::Placed { .. } => {
+                    // Already registered on `UploadTracker` and `va_index` via `ResourceInner`.
+                    // `prepare_first_upload` notifies reclassification if pending subresources
+                    // were discovered.
+                }
+                FirstUploadKind::Late => {
+                    if backing.may_wait() && backing.has_pending_unpopulated() {
+                        self.register_inline_xbox_texture(host, backing);
+                    }
+                }
             }
         }
         // Only now: the lines above took each off the list's books.

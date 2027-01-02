@@ -472,6 +472,7 @@ fn a_slot_that_holds_its_view_again_brings_a_texture_back() {
 fn a_destroyed_or_mapped_texture_leaves_the_list_at_once() {
     let guest = Guest::new(layout().total_size, layout().total_size);
     let placed = place(&guest);
+    placed.submit();
     let tracker = &placed.dev.state.upload_tracker;
     assert_eq!(tracker.turn_queues(), (1, 0));
     placed.backing.mark_destroyed();
@@ -480,6 +481,7 @@ fn a_destroyed_or_mapped_texture_leaves_the_list_at_once() {
     // A mapped one is compared by what the title writes through the mapping.
     let guest = Guest::new(layout().total_size, layout().total_size);
     let placed = place(&guest);
+    placed.submit();
     let tracker = &placed.dev.state.upload_tracker;
     let resource = &placed._resource;
     let mut mapped: *mut c_void = std::ptr::null_mut();
@@ -488,6 +490,137 @@ fn a_destroyed_or_mapped_texture_leaves_the_list_at_once() {
         unsafe { ((*resource.vtbl).map)(resource.as_void_ptr(), 0, std::ptr::null(), &mut mapped) };
     assert_eq!(result, S_OK);
     assert_eq!(tracker.turn_queues(), (0, 0));
+}
+
+#[test]
+fn placed_resource_x_batches_initial_uploads_and_skips_rt_ds_and_destroyed() {
+    let tex_bytes = layout().total_size;
+    let guests: Vec<Guest> = (0..6)
+        .map(|i| {
+            let mut g = Guest::new(tex_bytes, tex_bytes);
+            if i == 2 {
+                // Pending tiled texture (all zero bytes).
+                g.bytes.fill(0);
+            }
+            g
+        })
+        .collect();
+    let query: VirtualAllocationQueryCallback = {
+        let queries: Vec<_> = guests.iter().map(|g| Arc::clone(&g.query)).collect();
+        Arc::new(move |addr| queries.iter().find_map(|q| q(addr)))
+    };
+    let mock = Arc::new(MockHost::new());
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&mock) as Arc<dyn HostGpu>,
+        None,
+        Some(query),
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let create = |guest: &Guest, flags: u32, initial_layout: u32| -> ComPtr<ID3D12Resource> {
+        let mut desc = streamed_desc();
+        desc.flags = flags;
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            dev_xbox_create_placed_resource_x(
+                dev.as_void_ptr(),
+                guest.bytes.as_ptr() as usize,
+                std::ptr::from_ref(&desc) as usize,
+                initial_layout as usize,
+                0,
+                &IID_ID3D12RESOURCE as *const GUID as usize,
+                &mut out as *mut *mut c_void as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        unsafe { ComPtr::from_raw_owned(out.cast::<ID3D12Resource>()) }
+    };
+
+    let before = mock.submissions();
+    let res0 = create(
+        &guests[0],
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_BARRIER_LAYOUT_COMMON,
+    );
+    let res1 = create(
+        &guests[1],
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_BARRIER_LAYOUT_COMMON,
+    );
+    let res_zero = create(
+        &guests[2],
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_BARRIER_LAYOUT_COMMON,
+    );
+    let res_dropped = create(
+        &guests[3],
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_BARRIER_LAYOUT_COMMON,
+    );
+    let res_rt = create(
+        &guests[4],
+        crate::types::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_BARRIER_LAYOUT_COMMON,
+    );
+    let res_ds = create(
+        &guests[5],
+        crate::types::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_BARRIER_LAYOUT_COMMON,
+    );
+    // Initial uploads are deferred onto `first_uploads`, never submitted per-texture at creation.
+    assert_eq!(mock.submissions(), before);
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 0);
+    assert!(
+        res0.state
+            .inner
+            .xbox_texture_backing
+            .as_ref()
+            .unwrap()
+            .first_upload_queued()
+    );
+    assert!(
+        res_rt
+            .state
+            .inner
+            .xbox_texture_backing
+            .as_ref()
+            .is_none_or(|b| !b.first_upload_queued() && !b.has_pending_unpopulated())
+    );
+    assert!(
+        res_ds
+            .state
+            .inner
+            .xbox_texture_backing
+            .as_ref()
+            .is_none_or(|b| !b.first_upload_queued() && !b.has_pending_unpopulated())
+    );
+
+    // Destroy one queued placed texture before flush: it must skip cleanly.
+    drop(res_dropped);
+
+    dev.state.upload_tracker.flush_all_mapped().unwrap();
+    // Both live non-zero placed textures share ONE batched submission.
+    assert_eq!(mock.submissions(), before + 1);
+    assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 0);
+    let zero_backing = res_zero.state.inner.xbox_texture_backing.as_ref().unwrap();
+    assert!(zero_backing.has_pending_unpopulated());
+    assert_eq!(dev.state.upload_tracker.bucket_counts().pending_hot, 1);
+    let rt_backing = res_rt.state.inner.xbox_texture_backing.as_ref();
+    assert!(rt_backing.is_none_or(|b| !b.first_upload_queued() && !b.has_pending_unpopulated()));
+    let ds_backing = res_ds.state.inner.xbox_texture_backing.as_ref();
+    assert!(ds_backing.is_none_or(|b| !b.first_upload_queued() && !b.has_pending_unpopulated()));
+
+    // Subsequent flush issues zero extra submissions for the uploaded/static textures.
+    dev.state.upload_tracker.flush_all_mapped().unwrap();
+    assert_eq!(mock.submissions(), before + 1);
+
+    drop((res0, res1, res_zero, res_rt, res_ds));
 }
 
 #[test]

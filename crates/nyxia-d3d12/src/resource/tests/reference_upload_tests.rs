@@ -470,10 +470,122 @@ fn a_refused_placed_texture_is_tried_once_in_a_submission() {
     assert_eq!(resource.state.inner.map(0, &mut ptr), 0);
     scene
         .tracker
-        .queue_first_upload(&scene.host, &backing, true, false);
+        .queue_placed_first_upload(&scene.host, &backing, true);
 
     scene.tracker.flush_all_mapped().unwrap();
     assert_eq!(scene.telemetry.snapshot().reupload_failed, 1);
+}
+
+#[test]
+fn placed_first_uploads_batch_without_inline_registration() {
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(&host, None));
+    let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+
+    let mut placed_resources = Vec::new();
+    let mut guests = Vec::new();
+    let mut tex_ids = Vec::new();
+    for kind in [Kind::Linear, Kind::Hashed, Kind::Linear] {
+        let rd = description(kind, 64);
+        let layout = compute_xbox_texture_layout(&rd).expect("layout");
+        let guest = vec![0x3Cu8; layout.total_size];
+        let Texture { backing, id, .. } = texture_of(
+            &host,
+            tracker.staging_reaper(),
+            &telemetry,
+            kind,
+            rd,
+            &guest,
+        );
+        let resource = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            guest.as_ptr() as u64,
+            &tracker,
+            Arc::clone(&backing),
+            Box::new(|| {}),
+        );
+        tracker.queue_placed_first_upload(&host, &backing, true);
+        tex_ids.push(id);
+        placed_resources.push(resource);
+        guests.push(guest);
+    }
+
+    assert_eq!(state.lock().unwrap().submit_count, 0);
+    assert_eq!(tracker.tracked_inline_count(), 0);
+    let va_len_before = tracker.va_index_len();
+
+    tracker.flush_all_mapped().unwrap();
+
+    // All three placed textures share a single batched submission and are never registered inline.
+    let st = state.lock().unwrap();
+    assert_eq!(st.submit_count, 1);
+    assert_eq!(st.submit_log.len(), 1);
+    for id in &tex_ids {
+        assert!(
+            st.texture_copies.iter().any(|(_, tex)| tex == id),
+            "missing batched copy for {id:?}"
+        );
+    }
+    drop(st);
+    assert_eq!(tracker.tracked_inline_count(), 0);
+    assert_eq!(tracker.va_index_len(), va_len_before);
+    drop((placed_resources, guests));
+}
+
+#[test]
+fn gpu_writable_placed_first_upload_gives_up_on_refusal() {
+    let scene = scene_without_staging(Kind::Linear, 0);
+    let mut rd = description(Kind::Linear, 64);
+    rd.flags = crate::types::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let layout = compute_xbox_texture_layout(&rd).expect("layout");
+    let guest = vec![0x5Au8; layout.total_size];
+    let Texture { backing, id, .. } = texture_of(
+        &scene.host,
+        scene.tracker.staging_reaper(),
+        &scene.telemetry,
+        Kind::Linear,
+        rd,
+        &guest,
+    );
+    let resource = new_resource_with_xbox_texture_backing(
+        Arc::clone(&scene.host),
+        ResourceHandle::Texture {
+            id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        rd,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        guest.as_ptr() as u64,
+        &scene.tracker,
+        Arc::clone(&backing),
+        Box::new(|| {}),
+    );
+    scene
+        .tracker
+        .queue_placed_first_upload(&scene.host, &backing, false);
+    assert!(backing.gpu_writable());
+
+    // Refused on out-of-memory: counts one failure, gives up first upload, does NOT retry.
+    scene.tracker.flush_all_mapped().unwrap();
+    assert_eq!(scene.telemetry.snapshot().reupload_failed, 1);
+
+    scene.state.lock().unwrap().out_of_memory = false;
+    scene.tracker.flush_all_mapped().unwrap();
+    assert_eq!(scene.state.lock().unwrap().submit_count, 0);
+    assert!(scene.state.lock().unwrap().texture_copies.is_empty());
+    assert_eq!(scene.tracker.tracked_inline_count(), 0);
+    drop((resource, guest));
 }
 
 #[test]
