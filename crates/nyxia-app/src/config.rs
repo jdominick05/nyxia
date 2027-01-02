@@ -463,20 +463,20 @@ impl Drop for WarningCaptureGuard {
 
 /// Console model reported to guest titles on the next launch, persisted in `nyxia-config.json`.
 ///
-/// Defaults to [`Self::SeriesX`] to preserve prior fixed answers. Unknown values in a config
-/// file fall back to [`Self::SeriesX`] with a warning instead of discarding the rest of the file.
+/// Defaults to [`Self::SeriesS`]. Unknown values in a config file fall back to [`Self::SeriesS`]
+/// with a warning instead of discarding the rest of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum ConsoleModelSetting {
-    /// Xbox Series X (default).
+    /// Xbox Series S (default).
     #[default]
-    SeriesX,
-    /// Xbox Series S.
     SeriesS,
+    /// Xbox Series X.
+    SeriesX,
 }
 
 impl ConsoleModelSetting {
     /// All supported console models in Settings UI display order.
-    pub const ALL: [Self; 2] = [Self::SeriesX, Self::SeriesS];
+    pub const ALL: [Self; 2] = [Self::SeriesS, Self::SeriesX];
 
     /// Short human-readable label shown in Settings.
     #[must_use]
@@ -513,7 +513,7 @@ impl<'de> Deserialize<'de> for ConsoleModelSetting {
             Some(model) => Ok(model),
             None => {
                 push_config_warning(
-                    "Unknown console_model in nyxia-config.json; falling back to Xbox Series X."
+                    "Unknown console_model in nyxia-config.json; falling back to Xbox Series S."
                         .to_string(),
                 );
                 Ok(Self::default())
@@ -607,7 +607,7 @@ pub struct NyxiaConfig {
     /// Discord Rich Presence mode (`ShowTitle`, `NyxiaOnly`, or `Off`).
     #[serde(default)]
     pub discord_presence: DiscordPresenceMode,
-    /// Console model reported to titles on the next launch (`SeriesX` or `SeriesS`).
+    /// Console model reported to titles on the next launch (`SeriesS` or `SeriesX`).
     #[serde(default)]
     pub console_model: ConsoleModelSetting,
 }
@@ -886,7 +886,7 @@ mod tests {
                 active_slot_id: "slot-1".to_string(),
             },
             discord_presence: DiscordPresenceMode::NyxiaOnly,
-            console_model: ConsoleModelSetting::SeriesS,
+            console_model: ConsoleModelSetting::SeriesX,
         };
         save_config(&path, &cfg).expect("save config");
         let (loaded, status) = load_config(&path);
@@ -1149,10 +1149,23 @@ mod tests {
     }
 
     #[test]
-    fn console_model_defaults_to_series_x_and_round_trips_save_load() {
+    fn console_model_defaults_to_series_s_and_round_trips_save_load() {
+        assert_eq!(ConsoleModelSetting::default(), ConsoleModelSetting::SeriesS);
+        assert_eq!(
+            ConsoleModelSetting::ALL,
+            [ConsoleModelSetting::SeriesS, ConsoleModelSetting::SeriesX]
+        );
+        assert_eq!(
+            NyxiaConfig::default().console_model,
+            ConsoleModelSetting::SeriesS
+        );
+        assert_eq!(
+            NyxiaConfig::default().console_model.to_hle(),
+            nyxia_hle::console_model::ConsoleModel::SeriesS
+        );
         let (missing, missing_warnings) =
             parse_config_json_with_warnings(r#"{"version":1}"#).expect("parse legacy config");
-        assert_eq!(missing.console_model, ConsoleModelSetting::SeriesX);
+        assert_eq!(missing.console_model, ConsoleModelSetting::SeriesS);
         assert!(
             missing_warnings.is_empty(),
             "missing console_model key must not warn: {missing_warnings:?}"
@@ -1186,13 +1199,18 @@ mod tests {
         .expect("write config with unknown console_model");
         let (loaded, status, warnings) = load_config_with_warnings(&path);
         assert_eq!(status, ConfigStorageStatus::PortableLoaded(path.clone()));
-        assert_eq!(loaded.console_model, ConsoleModelSetting::SeriesX);
+        assert_eq!(loaded.console_model, ConsoleModelSetting::SeriesS);
         assert_eq!(loaded.selected_device, 3);
         assert_eq!(loaded.default_chunk_kib, 256);
         assert_eq!(warnings.len(), 1, "expected one warning, got {warnings:?}");
         assert!(
             warnings[0].contains("console_model"),
             "warning must name console_model: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("Xbox Series S"),
+            "warning must name Xbox Series S: {}",
             warnings[0]
         );
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -1204,7 +1222,7 @@ mod tests {
         ] {
             let (cfg, parse_warnings) =
                 parse_config_json_with_warnings(bad_json).expect("parse fallback config");
-            assert_eq!(cfg.console_model, ConsoleModelSetting::SeriesX);
+            assert_eq!(cfg.console_model, ConsoleModelSetting::SeriesS);
             assert_eq!(cfg.selected_device, 2);
             assert_eq!(parse_warnings.len(), 1, "expected warning for {bad_json}");
         }

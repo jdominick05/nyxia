@@ -234,7 +234,7 @@ fn a_click_on_the_settings_page_chooses_the_console_model() {
 
     let mut app = NyxiaApp::new_showcase(Tab::Settings, ThemeId::EmeraldDark);
     app.settings_section = super::SettingsSection::Graphics;
-    assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesX);
+    assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesS);
 
     let ctx = egui::Context::default();
     let mut time = 0.0;
@@ -256,18 +256,32 @@ fn a_click_on_the_settings_page_chooses_the_console_model() {
         out.shapes
     };
     pass(&mut app, Vec::new());
-    let at = pass(&mut app, Vec::new())
+    let shapes = pass(&mut app, Vec::new());
+    let series_s_at = shapes
         .iter()
         .find_map(|clipped| center_of(&clipped.shape, "Xbox Series S"))
-        .expect("the choice is on the page");
-    let button = |pressed| egui::Event::PointerButton {
-        pos: at,
+        .expect("Xbox Series S choice is on the page");
+    let series_x_at = shapes
+        .iter()
+        .find_map(|clipped| center_of(&clipped.shape, "Xbox Series X"))
+        .expect("Xbox Series X choice is on the page");
+    assert!(
+        series_s_at.x < series_x_at.x,
+        "Xbox Series S should appear first in the console model toggle"
+    );
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
         button: egui::PointerButton::Primary,
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    pass(&mut app, vec![egui::Event::PointerMoved(at)]);
-    pass(&mut app, vec![button(true)]);
-    pass(&mut app, vec![button(false)]);
+    pass(&mut app, vec![egui::Event::PointerMoved(series_x_at)]);
+    pass(&mut app, vec![button(series_x_at, true)]);
+    pass(&mut app, vec![button(series_x_at, false)]);
+    assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesX);
+
+    pass(&mut app, vec![egui::Event::PointerMoved(series_s_at)]);
+    pass(&mut app, vec![button(series_s_at, true)]);
+    pass(&mut app, vec![button(series_s_at, false)]);
     assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesS);
 }
