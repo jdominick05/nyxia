@@ -376,3 +376,198 @@ fn an_upload_that_fails_is_counted_and_fails_no_submission() {
     assert_eq!(f.telemetry.snapshot().reupload_failed, 2);
     assert_eq!(f.mock.submissions(), submits);
 }
+
+struct CountingPin;
+
+impl crate::exports::GuestMemoryPin for CountingPin {}
+
+struct CountingPinner {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingPinner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn take(&self) -> usize {
+        self.calls.swap(0, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+impl crate::exports::GuestMemoryPinner for CountingPinner {
+    fn pin_readable(
+        &self,
+        _addr: usize,
+        _size: usize,
+    ) -> Option<Box<dyn crate::exports::GuestMemoryPin>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Some(Box::new(CountingPin))
+    }
+}
+
+fn non_hashing_texture(
+    linear: bool,
+    pinner: Arc<dyn crate::exports::GuestMemoryPinner>,
+) -> Fixture {
+    let mock = Arc::new(MockHost::new());
+    let host: Arc<dyn HostGpu> = mock.clone();
+    let layout = compute_xbox_texture_layout(&D3D12_RESOURCE_DESC {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: 128,
+        height: 128,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        sample_desc: DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: if linear { 0x100 } else { 0x109 },
+        flags: D3D12_RESOURCE_FLAG_NONE,
+    })
+    .expect("texture layout");
+    let guest = vec![1u8; layout.total_size];
+    let (base, len) = (guest.as_ptr() as usize, guest.len());
+    let readable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let committed = Arc::clone(&readable);
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        (addr >= base && addr < base + len).then(|| GuestVirtualAllocation {
+            allocation_base: base,
+            allocation_size: len,
+            region_base: base,
+            region_size: len,
+            committed: committed.load(std::sync::atomic::Ordering::SeqCst),
+            protection: 0x04, // PAGE_READWRITE
+            is_physical: false,
+        })
+    });
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            128,
+            128,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                copy_dest: true,
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+    let backing = XboxTextureGuestBacking::new_with_reaper(
+        base,
+        layout,
+        query,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        ResourceState::Common,
+        Arc::new(XboxTextureStagingReaper::new_standalone()),
+    )
+    .with_memory_pinner(Some(pinner))
+    .with_telemetry(Arc::clone(&telemetry));
+    if !linear {
+        backing
+            .ever_mapped
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    let backing = Arc::new(backing);
+    Fixture {
+        mock,
+        host,
+        guest,
+        backing,
+        telemetry,
+        readable,
+    }
+}
+
+#[test]
+fn non_hashing_textures_deduplicate_per_window_and_recheck_writes_at_submission() {
+    for linear in [true, false] {
+        let pinner = CountingPinner::new();
+        let mut f = non_hashing_texture(linear, pinner.clone());
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&f.host, None);
+        assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
+        let submits = f.mock.submissions();
+        let _ = pinner.take();
+
+        // First reference in the window scans once (clean), incrementing clean_submit_streak once.
+        let streak_before = f.backing.clean_submit_streak();
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        assert_eq!(pinner.take(), 1, "linear={linear}");
+        assert_eq!(
+            f.backing.clean_submit_streak(),
+            streak_before + 1,
+            "linear={linear}"
+        );
+        assert_eq!(f.telemetry.snapshot().reupload_deferred, 0);
+
+        // Title writes between references in the same submission window.
+        // Repeated references must NOT re-pin or re-scan, must defer exactly once, and must not
+        // inflate clean_submit_streak.
+        f.guest[0] = 2;
+        for _ in 0..4 {
+            assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        }
+        assert_eq!(pinner.take(), 0, "linear={linear}");
+        assert_eq!(
+            f.backing.clean_submit_streak(),
+            streak_before + 1,
+            "linear={linear}"
+        );
+        assert_eq!(f.telemetry.snapshot().reupload_deferred, 1);
+        assert_eq!(f.mock.submissions(), submits);
+
+        // Next submission runs rechecks and uploads the write before returning.
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(f.mock.submissions(), submits + 1, "linear={linear}");
+        assert_eq!(f.backing.upload_dirty_subresources(&f.host).unwrap(), 0);
+
+        // Next window starts fresh: nothing left over, and a new change is detected immediately.
+        let _ = pinner.take();
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(f.mock.submissions(), submits + 1, "linear={linear}");
+        f.guest[0] = 3;
+        assert!(tracker.upload_on_reference(&f.host, &f.backing) > 0);
+        assert_eq!(pinner.take(), 1, "linear={linear}");
+    }
+}
+
+#[test]
+fn dstorage_dirty_bypasses_per_window_dedup_for_non_hashing_textures() {
+    for linear in [true, false] {
+        let pinner = CountingPinner::new();
+        let mut f = non_hashing_texture(linear, pinner.clone());
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&f.host, None);
+        assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
+        let submits = f.mock.submissions();
+        let _ = pinner.take();
+
+        // First reference in the window checks once and stays clean.
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        assert_eq!(pinner.take(), 1, "linear={linear}");
+        assert!(!f.backing.first_upload_queued());
+
+        // DirectStorage marks the backing dirty within the SAME submission window.
+        f.guest[0] = 9;
+        f.backing.mark_dstorage_dirty();
+
+        // Subsequent reference must NOT defer to rechecks or run a descriptor-thread pin/memcmp;
+        // it lists the texture on first_uploads immediately.
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        assert_eq!(pinner.take(), 0, "linear={linear}");
+        assert!(f.backing.first_upload_queued(), "linear={linear}");
+        assert_eq!(f.telemetry.snapshot().reupload_deferred, 0);
+
+        // Flushing uploads the DirectStorage write and clears dstorage_dirty.
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(f.mock.submissions(), submits + 1, "linear={linear}");
+        assert!(!f.backing.is_dstorage_dirty(), "linear={linear}");
+        assert_eq!(f.backing.upload_dirty_subresources(&f.host).unwrap(), 0);
+    }
+}
