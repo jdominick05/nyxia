@@ -53,6 +53,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 zstd = "0.13"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-gfx10-spv = { git = "https://github.com/jdominick05/gantry", rev = "5c6785dfbbd3dfced9548fbf75a9a6fcaff6d33b" }
-gantry-host-api = { git = "https://github.com/jdominick05/gantry", rev = "5c6785dfbbd3dfced9548fbf75a9a6fcaff6d33b" }
-gantry-host = { git = "https://github.com/jdominick05/gantry", rev = "5c6785dfbbd3dfced9548fbf75a9a6fcaff6d33b" }
+gfx10-spv = { git = "https://github.com/jdominick05/gantry", rev = "01665eaa28bd5fc7c7c75ad7e6848cdb7e2c3be1" }
+gantry-host-api = { git = "https://github.com/jdominick05/gantry", rev = "01665eaa28bd5fc7c7c75ad7e6848cdb7e2c3be1" }
+gantry-host = { git = "https://github.com/jdominick05/gantry", rev = "01665eaa28bd5fc7c7c75ad7e6848cdb7e2c3be1" }
