@@ -3232,3 +3232,441 @@ fn sync_copy_source_single_and_token_validation_and_side_table_guards() {
         (true, Some(tok_buf))
     );
 }
+
+#[test]
+fn sync_runs_scratch_reuses_buffers_handles_reentrancy_panics_and_caps_capacity() {
+    use super::registry::{
+        ClearedTokenCandidate, MAX_RETAINED_SYNC_SCRATCH, ResolvedMirrorEntry, SyncRunsScratchGuard,
+    };
+
+    // Isolate thread-local state on a fresh thread so parallel tests cannot interfere.
+    std::thread::spawn(|| {
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+        let (changed_ptr, cleared_ptr, resolved_ptr, changed_cap, cleared_cap, resolved_cap);
+        {
+            let mut guard = SyncRunsScratchGuard::acquire();
+            let s = guard.get_mut();
+            s.found.changed.reserve_exact(128);
+            s.found.cleared.reserve_exact(128);
+            s.resolved.reserve_exact(128);
+            s.found.cleared.push(ClearedTokenCandidate {
+                slot: 1,
+                prev_w1: 2,
+                judged_w1: 3,
+            });
+            s.found.changed_blocks = 7;
+            s.resolved.push(ResolvedMirrorEntry {
+                slot: 1,
+                prev_w1: 0,
+                packed_w1: 9,
+                desc: null,
+                uav_subresource: None,
+                buffer_view_meta: None,
+            });
+            changed_ptr = s.found.changed.as_ptr();
+            cleared_ptr = s.found.cleared.as_ptr();
+            resolved_ptr = s.resolved.as_ptr();
+            changed_cap = s.found.changed.capacity();
+            cleared_cap = s.found.cleared.capacity();
+            resolved_cap = s.resolved.capacity();
+        }
+
+        // Subsequent acquire reuses the exact same backing allocations, cleared.
+        {
+            let mut outer = SyncRunsScratchGuard::acquire();
+            let s = outer.get_mut();
+            assert!(s.found.changed.is_empty());
+            assert!(s.found.cleared.is_empty());
+            assert_eq!(s.found.changed_blocks, 0);
+            assert!(s.resolved.is_empty());
+            assert_eq!(s.found.changed.as_ptr(), changed_ptr);
+            assert_eq!(s.found.cleared.as_ptr(), cleared_ptr);
+            assert_eq!(s.resolved.as_ptr(), resolved_ptr);
+            assert_eq!(s.found.changed.capacity(), changed_cap);
+            assert_eq!(s.found.cleared.capacity(), cleared_cap);
+            assert_eq!(s.resolved.capacity(), resolved_cap);
+
+            // Re-entrant acquire succeeds without panicking and returns a distinct buffer.
+            let mut inner = SyncRunsScratchGuard::acquire();
+            inner.get_mut().resolved.reserve_exact(32);
+            assert_ne!(inner.get_mut().resolved.as_ptr(), resolved_ptr);
+        }
+
+        // Panic while holding oversized scratch must clear, trim to cap, and restore safely.
+        let panicked = std::panic::catch_unwind(|| {
+            let mut guard = SyncRunsScratchGuard::acquire();
+            let s = guard.get_mut();
+            s.found.changed.reserve(MAX_RETAINED_SYNC_SCRATCH + 4096);
+            s.found.cleared.reserve(MAX_RETAINED_SYNC_SCRATCH + 4096);
+            s.resolved.reserve(MAX_RETAINED_SYNC_SCRATCH + 4096);
+            s.found.changed_blocks = 42;
+            panic!("synthetic unwind");
+        });
+        assert!(panicked.is_err());
+
+        let mut after = SyncRunsScratchGuard::acquire();
+        let s = after.get_mut();
+        assert!(s.found.changed.is_empty());
+        assert!(s.found.cleared.is_empty());
+        assert_eq!(s.found.changed_blocks, 0);
+        assert!(s.resolved.is_empty());
+        assert!(s.found.changed.capacity() <= MAX_RETAINED_SYNC_SCRATCH);
+        assert!(s.found.cleared.capacity() <= MAX_RETAINED_SYNC_SCRATCH);
+        assert!(s.resolved.capacity() <= MAX_RETAINED_SYNC_SCRATCH);
+    })
+    .join()
+    .expect("scratch test thread");
+}
+
+#[test]
+fn sync_heap_runs_reuses_scratch_across_repeated_submits_and_clear_only_syncs() {
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, TextureDesc, TextureUsage, TextureViewDesc,
+    };
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let host_heap = host
+        .create_descriptor_heap(&gantry_host_api::descriptor::DescriptorHeapDesc {
+            kind: gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+            count: 32,
+            shader_visible: true,
+        })
+        .expect("host heap");
+    let (storage, slots) = try_alloc_descriptor_heap_storage(32).expect("storage");
+    let entry = Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 32,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        host_heap: Some(Arc::new(
+            crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(&host), host_heap),
+        )),
+        slots: RwLock::new(slots),
+        texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
+        uav_subresources: Default::default(),
+        buffer_view_meta: Default::default(),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
+        last_synced: vec![0u64; 32].into(),
+        cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+        com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
+    });
+    let reg = DescriptorRegistry::new();
+    let tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .expect("tex");
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+        .expect("view");
+    let buf = host
+        .create_buffer(&BufferDesc::new(1024, BufferUsage::CONSTANT))
+        .expect("buf");
+    let bda = host.buffer_address(buf).expect("bda");
+    let live_buf = BufferView::raw(bda, 64);
+    let tok_tex = reg
+        .intern_xbox_token(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            Descriptor::Texture(view),
+            None,
+        )
+        .expect("tex tok");
+    let tok_buf = reg
+        .intern_xbox_token_with_meta(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            Descriptor::Buffer(live_buf),
+            None,
+            None,
+        )
+        .expect("buf tok");
+    let null = Descriptor::Buffer(BufferView::raw(0, 0));
+
+    let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing else {
+        unreachable!();
+    };
+    let mut left = Vec::new();
+
+    // 1. Initial populate: mixed table texture token + inline buffer view token.
+    backing.get(0).unwrap().write_words(tok_tex);
+    backing.get(1).unwrap().write_words(tok_buf);
+    backing.get(5).unwrap().write_words(tok_tex);
+    assert!(reg.sync_heap_runs(&*host, &entry, &[0..16], "heap_scan", &mut left, None, None));
+    assert_eq!(
+        entry.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Shader(Descriptor::Texture(view))
+    );
+    assert_eq!(
+        entry.slots.read().unwrap()[1],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(live_buf))
+    );
+    assert_eq!(
+        entry.slots.read().unwrap()[5],
+        CpuDescriptorSlot::Shader(Descriptor::Texture(view))
+    );
+
+    // 2. Unchanged resync is a clean no-op.
+    assert!(reg.sync_heap_runs(&*host, &entry, &[0..16], "heap_scan", &mut left, None, None));
+
+    // 3. Clear-only sync (changed is empty, cleared is non-empty).
+    backing.get(5).unwrap().write_words([0; 4]);
+    assert!(reg.sync_heap_runs(&*host, &entry, &[0..16], "heap_scan", &mut left, None, None));
+    assert_eq!(
+        entry.slots.read().unwrap()[5],
+        CpuDescriptorSlot::Shader(null)
+    );
+    assert_eq!(entry.last_synced.get(5), Some(0));
+
+    // 4. Mark buffer range dead and overwrite slot 1 with a previously interned token at dead BDA,
+    //    then resync.
+    let dead_buf = BufferView::raw(bda + 256, 64);
+    let tok_dead = reg
+        .intern_xbox_token_with_meta(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            Descriptor::Buffer(dead_buf),
+            None,
+            None,
+        )
+        .expect("dead tok");
+    reg.invalidate_buffer_views(&[(bda + 256, 128)]);
+    backing.get(1).unwrap().write_words(tok_dead);
+    backing.get(8).unwrap().write_words(tok_buf);
+    backing.get(9).unwrap().write_words(tok_buf);
+    assert!(reg.sync_heap_runs(&*host, &entry, &[0..16], "heap_scan", &mut left, None, None));
+    assert_eq!(
+        entry.slots.read().unwrap()[1],
+        CpuDescriptorSlot::Shader(null)
+    );
+    assert_eq!(
+        entry.slots.read().unwrap()[8],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(live_buf))
+    );
+    assert_eq!(
+        entry.slots.read().unwrap()[9],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(live_buf))
+    );
+}
+
+#[test]
+fn changed_pages_and_pair_match_reference_across_sorted_unsorted_and_overlapping_streams() {
+    use std::collections::HashSet;
+
+    fn reference(
+        seen: &mut (u64, HashSet<usize>),
+        address: usize,
+        slots: &[u32],
+        frame: u64,
+    ) -> (u64, u64) {
+        const PAGE: usize = 4096;
+        let base_page = address / PAGE;
+        let mut unique: Vec<usize> = slots
+            .iter()
+            .map(|&slot| (address + slot as usize * DESCRIPTOR_HANDLE_INCREMENT) / PAGE - base_page)
+            .collect();
+        unique.sort_unstable();
+        unique.dedup();
+        if seen.0 != frame {
+            seen.0 = frame;
+            seen.1.clear();
+        }
+        let mut first = 0u64;
+        for &page in &unique {
+            if seen.1.insert(page) {
+                first += 1;
+            }
+        }
+        (unique.len() as u64, first)
+    }
+
+    let single_page: Vec<u32> = (0..128u32).collect();
+    let multi_sorted: Vec<u32> = (0..512u32).step_by(3).collect();
+    let unsorted: Vec<u32> = vec![300, 5, 5, 127, 128, 256, 2, 129, 300, 1024, 64, 63];
+    let pair_a: Vec<u32> = vec![0, 1, 2, 127, 128, 200, 260, 512];
+    let pair_b: Vec<u32> = vec![2, 64, 127, 129, 255, 256, 512, 640];
+
+    for address in [0usize, 4096 * 7 + 2048] {
+        let entry = test_entry(2048);
+        let mut ref_state = (0u64, HashSet::new());
+
+        for (label, frame, slots) in [
+            ("empty", 1u64, &[][..]),
+            ("single_page_128", 1, &single_page[..]),
+            ("single_page_repeat", 1, &single_page[..]),
+            ("multi_sorted", 1, &multi_sorted[..]),
+            ("unsorted", 1, &unsorted[..]),
+            ("unsorted_next_frame", 2, &unsorted[..]),
+            ("single_page_next_frame", 2, &single_page[..]),
+        ] {
+            let expected = reference(&mut ref_state, address, slots, frame);
+            let actual =
+                super::tracked::changed_pages(&entry, address, slots.iter().copied(), frame);
+            assert_eq!(actual, expected, "{label} addr={address:#x} frame={frame}");
+        }
+
+        // Overlapping sorted streams via `changed_pages_pair`.
+        let mut combined = pair_a.clone();
+        combined.extend_from_slice(&pair_b);
+        for frame in [3u64, 3, 4] {
+            let expected = reference(&mut ref_state, address, &combined, frame);
+            let actual = super::tracked::changed_pages_pair(
+                &entry,
+                address,
+                pair_a.iter().copied(),
+                pair_b.iter().copied(),
+                frame,
+            );
+            assert_eq!(
+                actual, expected,
+                "changed_pages_pair addr={address:#x} frame={frame}"
+            );
+        }
+    }
+}
+
+#[test]
+fn readable_slot_runs_inline_empty_single_and_multi_run_equivalence() {
+    use super::registry::ReadableSlotRuns;
+    use crate::exports::GuestMemoryPin;
+
+    struct CountPin(Arc<AtomicUsize>);
+    impl GuestMemoryPin for CountPin {}
+    impl Drop for CountPin {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // Empty case.
+    let empty = ReadableSlotRuns::Empty;
+    assert!(matches!(empty, ReadableSlotRuns::Empty));
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.into_iter().count(), 0);
+
+    // Single-run case stays inline (`One`).
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut single = ReadableSlotRuns::Empty;
+    single.push((0x1000, 0, 8, Some(Box::new(CountPin(Arc::clone(&dropped))))));
+    assert!(matches!(single, ReadableSlotRuns::One(_)));
+    assert_eq!(single.len(), 1);
+    assert_eq!((single[0].0, single[0].1, single[0].2), (0x1000, 0, 8));
+    let collected: Vec<_> = single.into_iter().map(|(a, s, c, _)| (a, s, c)).collect();
+    assert_eq!(collected, vec![(0x1000, 0, 8)]);
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+    // Multi-run case promotes to `Many` and drops all pins.
+    let dropped_multi = Arc::new(AtomicUsize::new(0));
+    let mut multi = ReadableSlotRuns::Empty;
+    multi.push((
+        0x1000,
+        0,
+        4,
+        Some(Box::new(CountPin(Arc::clone(&dropped_multi)))),
+    ));
+    multi.push((
+        0x2000,
+        128,
+        2,
+        Some(Box::new(CountPin(Arc::clone(&dropped_multi)))),
+    ));
+    multi.push((
+        0x3000,
+        256,
+        6,
+        Some(Box::new(CountPin(Arc::clone(&dropped_multi)))),
+    ));
+    assert!(matches!(multi, ReadableSlotRuns::Many(_)));
+    assert_eq!(multi.len(), 3);
+    assert_eq!(
+        multi
+            .as_slice()
+            .iter()
+            .map(|&(a, s, c, _)| (a, s, c))
+            .collect::<Vec<_>>(),
+        vec![(0x1000, 0, 4), (0x2000, 128, 2), (0x3000, 256, 6)]
+    );
+    let collected_multi: Vec<_> = multi.into_iter().map(|(a, s, c, _)| (a, s, c)).collect();
+    assert_eq!(
+        collected_multi,
+        vec![(0x1000, 0, 4), (0x2000, 128, 2), (0x3000, 256, 6)]
+    );
+    assert_eq!(dropped_multi.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn dead_buffer_ranges_interval_cache_matches_contains_address() {
+    use super::registry::{DeadBufferRanges, is_dead_buffer_cached};
+
+    let mut dead = DeadBufferRanges::default();
+    dead.insert_range(0x2000, 0x1000); // [0x2000, 0x3000)
+    dead.insert_range(0x8000, 0x0400); // [0x8000, 0x8400)
+    dead.insert_range(0x1_0000, 0x2000); // [0x1_0000, 0x1_2000)
+
+    let (min_addr, max_end) = dead.bounding_span().expect("span");
+    let dead_ctx = Some((&dead, min_addr, max_end));
+    let mut cached = None;
+
+    let probes = [
+        0u64,
+        0x1FFF,
+        0x2000,
+        0x2500,
+        0x2FFF,
+        0x3000,
+        0x4000,
+        0x7FFF,
+        0x8000,
+        0x8200,
+        0x83FF,
+        0x8400,
+        0x9000,
+        0xFFFF,
+        0x1_0000,
+        0x1_1FFF,
+        0x1_2000,
+        u64::MAX,
+    ];
+    for &addr in &probes {
+        let expected = dead.contains_address(addr);
+        assert_eq!(
+            is_dead_buffer_cached(dead_ctx, &mut cached, addr),
+            expected,
+            "addr={addr:#x}"
+        );
+        let (lo, hi, is_dead) = dead.lookup_address_interval(addr);
+        assert_eq!(is_dead, expected, "interval is_dead addr={addr:#x}");
+        if addr < u64::MAX {
+            assert!(
+                lo <= addr && addr < hi,
+                "addr={addr:#x} not in [{lo:#x}, {hi:#x})"
+            );
+        }
+    }
+
+    // Sequential live addresses inside a gap between dead intervals hit the same cached interval.
+    let mut gap_cache = None;
+    assert!(!is_dead_buffer_cached(dead_ctx, &mut gap_cache, 0x3000));
+    assert_eq!(gap_cache, Some((0x3000, 0x8000, false)));
+    assert!(!is_dead_buffer_cached(dead_ctx, &mut gap_cache, 0x5555));
+    assert_eq!(gap_cache, Some((0x3000, 0x8000, false)));
+    assert!(is_dead_buffer_cached(dead_ctx, &mut gap_cache, 0x8100));
+    assert_eq!(gap_cache, Some((0x8000, 0x8400, true)));
+    assert!(is_dead_buffer_cached(dead_ctx, &mut gap_cache, 0x83FF));
+    assert_eq!(gap_cache, Some((0x8000, 0x8400, true)));
+
+    // Empty dead_ctx always returns false without mutating cache.
+    let mut none_cache = None;
+    assert!(!is_dead_buffer_cached(None, &mut none_cache, 0x2500));
+    assert_eq!(none_cache, None);
+}

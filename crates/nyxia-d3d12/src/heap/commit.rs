@@ -1127,11 +1127,11 @@ impl Target<'_> {
 
     pub(super) fn commit_all(
         self,
-        mut resolved: Vec<ResolvedMirrorEntry>,
-        mut cleared: Vec<ClearedTokenCandidate>,
+        resolved: &mut Vec<ResolvedMirrorEntry>,
+        cleared: &mut Vec<ClearedTokenCandidate>,
         cost: &mut DescriptorMirrorCost,
     ) -> Committed {
-        self.commit_slices(&mut resolved, &mut cleared, cost)
+        self.commit_slices(resolved, cleared, cost)
     }
 
     fn commit_piece(
@@ -2010,7 +2010,7 @@ mod tests {
             .expect("buf");
         let bda = host.buffer_address(buf).expect("bda");
 
-        let resolved: Vec<ResolvedMirrorEntry> = (0..(PIECE_SLOTS + 32) as u32)
+        let mut resolved: Vec<ResolvedMirrorEntry> = (0..(PIECE_SLOTS + 32) as u32)
             .map(|slot| ResolvedMirrorEntry {
                 slot,
                 prev_w1: 0,
@@ -2020,7 +2020,7 @@ mod tests {
                 buffer_view_meta: Some(make_buf_meta(bda, 16, false)),
             })
             .collect();
-        let cleared: Vec<ClearedTokenCandidate> = ((PIECE_SLOTS + 32) as u32..total)
+        let mut cleared: Vec<ClearedTokenCandidate> = ((PIECE_SLOTS + 32) as u32..total)
             .map(|slot| {
                 entry.set_last_synced_word(slot, 999);
                 ClearedTokenCandidate {
@@ -2047,7 +2047,7 @@ mod tests {
             timing: false,
         };
         let mut cost = DescriptorMirrorCost::default();
-        let committed = target.commit_all(resolved, cleared, &mut cost);
+        let committed = target.commit_all(&mut resolved, &mut cleared, &mut cost);
         assert!(committed.undisturbed);
         assert_eq!(committed.mirrored, (PIECE_SLOTS + 32) as u64);
         assert_eq!(committed.cleared, 32);
@@ -2092,7 +2092,7 @@ mod tests {
             entry.set_buffer_view_meta(slot, Some(make_buf_meta(bda, 16, false)));
             entry.set_last_synced_word(slot, 55);
         }
-        let resolved: Vec<ResolvedMirrorEntry> = (0..resolved_count as u32)
+        let mut resolved: Vec<ResolvedMirrorEntry> = (0..resolved_count as u32)
             .map(|slot| {
                 let is_bad = bad_slots.contains(&slot);
                 ResolvedMirrorEntry {
@@ -2105,7 +2105,7 @@ mod tests {
                 }
             })
             .collect();
-        let cleared: Vec<ClearedTokenCandidate> = (resolved_count as u32..total)
+        let mut cleared: Vec<ClearedTokenCandidate> = (resolved_count as u32..total)
             .map(|slot| {
                 entry.set_slot_tracked(slot, CpuDescriptorSlot::Shader(good));
                 entry.set_buffer_view_meta(slot, Some(make_buf_meta(bda, 16, false)));
@@ -2127,7 +2127,7 @@ mod tests {
             timing: false,
         };
         let mut cost = DescriptorMirrorCost::default();
-        let committed = target.commit_all(resolved, cleared, &mut cost);
+        let committed = target.commit_all(&mut resolved, &mut cleared, &mut cost);
         assert!(!committed.undisturbed);
         assert_eq!(
             committed.mirrored,
@@ -2812,7 +2812,7 @@ mod tests {
         let good = Descriptor::Buffer(BufferView::raw(bda, 16));
 
         // Interleaved resolved and cleared slots: [0, 1, 2, 3] and [8, 9].
-        let resolved = vec![
+        let mut resolved = vec![
             ResolvedMirrorEntry {
                 slot: 0,
                 prev_w1: 0,
@@ -2843,7 +2843,7 @@ mod tests {
             entry.set_buffer_view_meta(slot, Some(make_buf_meta(bda, 16, false)));
             entry.set_last_synced_word(slot, 99);
         }
-        let cleared = vec![
+        let mut cleared = vec![
             ClearedTokenCandidate {
                 slot: 1,
                 prev_w1: 99,
@@ -2869,7 +2869,7 @@ mod tests {
             timing: false,
         };
         let mut cost = DescriptorMirrorCost::default();
-        let committed = target.commit_all(resolved, cleared, &mut cost);
+        let committed = target.commit_all(&mut resolved, &mut cleared, &mut cost);
         assert!(committed.undisturbed);
         assert_eq!(committed.mirrored, 3);
         assert_eq!(committed.cleared, 3);
@@ -2914,7 +2914,7 @@ mod tests {
         entry.set_buffer_view_meta(bad_slot, Some(make_buf_meta(bda, 16, false)));
         entry.set_last_synced_word(bad_slot, 55);
 
-        let resolved: Vec<ResolvedMirrorEntry> = (0..resolved_count as u32)
+        let mut resolved: Vec<ResolvedMirrorEntry> = (0..resolved_count as u32)
             .map(|slot| ResolvedMirrorEntry {
                 slot,
                 prev_w1: if slot == bad_slot { 55 } else { 0 },
@@ -2924,7 +2924,7 @@ mod tests {
                 buffer_view_meta: Some(make_buf_meta(bda, 16, false)),
             })
             .collect();
-        let cleared: Vec<ClearedTokenCandidate> = (resolved_count as u32..total)
+        let mut cleared: Vec<ClearedTokenCandidate> = (resolved_count as u32..total)
             .map(|slot| {
                 entry.set_slot_tracked(slot, CpuDescriptorSlot::Shader(good));
                 entry.set_buffer_view_meta(slot, Some(make_buf_meta(bda, 16, false)));
@@ -2946,7 +2946,7 @@ mod tests {
             timing: false,
         };
         let mut cost = DescriptorMirrorCost::default();
-        let committed = target.commit_all(resolved, cleared, &mut cost);
+        let committed = target.commit_all(&mut resolved, &mut cleared, &mut cost);
         assert!(!committed.undisturbed);
         assert_eq!(committed.mirrored, (resolved_count - 1) as u64);
         assert_eq!(committed.cleared, (cleared_count + 1) as u64);
@@ -3682,7 +3682,9 @@ mod tests {
             timing: false,
         };
         let mut cost = DescriptorMirrorCost::default();
-        let empty = target.commit_all(Vec::new(), Vec::new(), &mut cost);
+        let mut empty_resolved = Vec::new();
+        let mut empty_cleared = Vec::new();
+        let empty = target.commit_all(&mut empty_resolved, &mut empty_cleared, &mut cost);
         assert!(empty.undisturbed);
         assert_eq!(empty.mirrored, 0);
         assert_eq!(empty.cleared, 0);

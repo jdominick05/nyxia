@@ -597,9 +597,24 @@ fn scan_parallel(
         },
         |_| None,
     );
-    let outcomes: Vec<(Found, Option<u64>)> = outcomes.into_iter().collect::<Option<_>>()?;
+    if outcomes.iter().any(Option::is_none) {
+        return None;
+    }
+    let mut total_changed = 0usize;
+    let mut total_cleared = 0usize;
+    for outcome in &outcomes {
+        if let Some((part, _)) = outcome {
+            total_changed += part.changed.len();
+            total_cleared += part.cleared.len();
+        }
+    }
+    found.changed.reserve(total_changed);
+    found.cleared.reserve(total_cleared);
     let mut cycles = 0u64;
-    for (part, part_cycles) in outcomes {
+    for outcome in outcomes {
+        let Some((part, part_cycles)) = outcome else {
+            return None;
+        };
         found.changed.extend(part.changed);
         found.cleared.extend(part.cleared);
         found.changed_blocks += part.changed_blocks;
