@@ -2,8 +2,11 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
+
+use rustc_hash::{FxHashMap, FxHasher};
 
 use gantry_host_api::descriptor::{
     AddressMode, BorderColor, CompareOp, DescriptorKind, Filter, SamplerDesc, SamplerDescEx,
@@ -51,7 +54,7 @@ struct NyrsDeserMeta {
 }
 
 /// Owned root parameter metadata kept on [`RootSignatureState`] for command-list validation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RootParamMeta {
     /// Inline 32-bit constants.
     Constants {
@@ -763,9 +766,97 @@ pub struct RootSignatureState {
     pub id: RootSignatureId,
     /// Parameter metadata.
     pub parameters: Vec<RootParamMeta>,
+    /// Canonically interned `parameters` for O(1) `Arc::ptr_eq` comparisons.
+    pub(crate) interned_parameters: Arc<Vec<RootParamMeta>>,
     /// Static sampler metadata.
     pub static_samplers: Vec<StaticSampler>,
     com_this: AtomicUsize,
+}
+
+const ROOT_PARAM_META_PRUNE_THRESHOLD: usize = 64;
+
+#[derive(Default)]
+struct RootParamMetaInternerInner {
+    buckets: FxHashMap<u64, Vec<Weak<Vec<RootParamMeta>>>>,
+    inserts_since_prune: usize,
+}
+
+impl RootParamMetaInternerInner {
+    fn prune_dead(&mut self) {
+        self.buckets.retain(|_, entries| {
+            entries.retain(|weak| weak.strong_count() > 0);
+            !entries.is_empty()
+        });
+        self.inserts_since_prune = 0;
+    }
+}
+
+#[derive(Default)]
+struct RootParamMetaInterner {
+    inner: RwLock<RootParamMetaInternerInner>,
+}
+
+fn hash_root_param_meta(params: &[RootParamMeta]) -> u64 {
+    let mut hasher = FxHasher::default();
+    params.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl RootParamMetaInterner {
+    fn intern_with_hash(&self, hash: u64, params: Vec<RootParamMeta>) -> Arc<Vec<RootParamMeta>> {
+        {
+            let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(entries) = guard.buckets.get(&hash) {
+                for weak in entries {
+                    if let Some(existing) = weak.upgrade()
+                        && existing.as_slice() == params.as_slice()
+                    {
+                        return existing;
+                    }
+                }
+            }
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        let entries = guard.buckets.entry(hash).or_default();
+        let mut found = None;
+        entries.retain(|weak| match weak.upgrade() {
+            Some(existing) => {
+                if found.is_none() && existing.as_slice() == params.as_slice() {
+                    found = Some(existing);
+                }
+                true
+            }
+            None => false,
+        });
+        if let Some(existing) = found {
+            return existing;
+        }
+        let arc = Arc::new(params);
+        entries.push(Arc::downgrade(&arc));
+        guard.inserts_since_prune += 1;
+        if guard.inserts_since_prune >= ROOT_PARAM_META_PRUNE_THRESHOLD {
+            guard.prune_dead();
+        }
+        arc
+    }
+
+    fn intern(&self, params: Vec<RootParamMeta>) -> Arc<Vec<RootParamMeta>> {
+        let hash = hash_root_param_meta(&params);
+        self.intern_with_hash(hash, params)
+    }
+}
+
+static ROOT_PARAM_META_INTERNER: OnceLock<RootParamMetaInterner> = OnceLock::new();
+
+/// Intern a `Vec<RootParamMeta>` into a canonical shared [`Arc`] so structurally identical root
+/// layouts share a single pointer for O(1) `Arc::ptr_eq` comparisons.
+///
+/// Entries are held weakly and pruned opportunistically on collisions and periodically across the
+/// table so dropped layouts never leak memory.
+pub(crate) fn intern_root_param_meta(params: Vec<RootParamMeta>) -> Arc<Vec<RootParamMeta>> {
+    ROOT_PARAM_META_INTERNER
+        .get_or_init(RootParamMetaInterner::default)
+        .intern(params)
 }
 
 impl Drop for RootSignatureState {
@@ -844,12 +935,14 @@ pub fn new_root_signature(
     parameters: Vec<RootParamMeta>,
     static_samplers: Vec<StaticSampler>,
 ) -> ComPtr<ID3D12RootSignature> {
+    let interned_parameters = intern_root_param_meta(parameters.clone());
     let rs = ComObject::new(
         &ROOT_SIG_VTBL,
         RootSignatureState {
             host,
             id,
             parameters,
+            interned_parameters,
             static_samplers,
             com_this: AtomicUsize::new(0),
         },
@@ -2617,5 +2710,102 @@ mod tests {
             hasher_encode.finalize().as_bytes()
         );
         assert!(!digests.contains(hasher_stream.finalize().as_bytes()));
+    }
+
+    #[test]
+    fn intern_root_param_meta_shares_equal_layouts_and_separates_unequal() {
+        let make_layout = |reg: u32, count: u32| {
+            vec![
+                RootParamMeta::Constants {
+                    shader_register: reg,
+                    register_space: 0,
+                    dword_count: 4,
+                },
+                RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 1,
+                    ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, count)],
+                },
+                RootParamMeta::ResourceHeap,
+            ]
+        };
+
+        let a = intern_root_param_meta(make_layout(0, 8));
+        let b = intern_root_param_meta(make_layout(0, 8));
+        assert!(Arc::ptr_eq(&a, &b));
+
+        let c = intern_root_param_meta(make_layout(1, 8));
+        assert!(!Arc::ptr_eq(&a, &c));
+
+        let d = intern_root_param_meta(make_layout(0, 16));
+        assert!(!Arc::ptr_eq(&a, &d));
+
+        let weak = Arc::downgrade(&a);
+        drop(a);
+        drop(b);
+        assert!(weak.upgrade().is_none());
+
+        // Re-interning after drop produces a live canonical entry again.
+        let e = intern_root_param_meta(make_layout(0, 8));
+        let f = intern_root_param_meta(make_layout(0, 8));
+        assert!(Arc::ptr_eq(&e, &f));
+        assert_eq!(e.as_slice(), make_layout(0, 8).as_slice());
+    }
+
+    #[test]
+    fn root_param_meta_interner_handles_hash_collisions_and_prunes_dead_weaks() {
+        let interner = RootParamMetaInterner::default();
+        let p0 = vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }];
+        let p1 = vec![RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        }];
+
+        // Force both distinct layouts into the exact same bucket.
+        let a = interner.intern_with_hash(42, p0.clone());
+        let b = interner.intern_with_hash(42, p1.clone());
+        let a2 = interner.intern_with_hash(42, p0.clone());
+        let b2 = interner.intern_with_hash(42, p1.clone());
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &a2));
+        assert!(Arc::ptr_eq(&b, &b2));
+
+        // Drop `a` and re-insert `p1`: dead weak for `p0` is pruned from bucket 42.
+        drop(a);
+        drop(a2);
+        let c = interner.intern_with_hash(42, p0.clone());
+        assert!(!Arc::ptr_eq(&c, &b));
+        {
+            let guard = interner.inner.read().unwrap();
+            assert_eq!(guard.buckets.get(&42).map(Vec::len), Some(2));
+        }
+
+        // Drop everything and insert enough unique layouts to trigger periodic whole-table pruning
+        // (`a`, `b`, and `c` already accounted for 3 inserts).
+        drop(b);
+        drop(b2);
+        drop(c);
+        for i in 0..(ROOT_PARAM_META_PRUNE_THRESHOLD - 3) {
+            let live = interner.intern(vec![RootParamMeta::Uav {
+                shader_register: 1000 + i as u32,
+                register_space: 0,
+            }]);
+            drop(live);
+        }
+        {
+            let guard = interner.inner.read().unwrap();
+            assert!(
+                !guard.buckets.contains_key(&42),
+                "empty dead collision bucket must be pruned"
+            );
+            assert_eq!(
+                guard.buckets.len(),
+                1,
+                "only the triggering entry may remain right after prune"
+            );
+        }
     }
 }
