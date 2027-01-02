@@ -19136,7 +19136,7 @@ fn placed_buffer_recreation_clears_dead_bda_range() {
 
 #[cfg(windows)]
 #[test]
-fn create_placed_descriptor_heap_evicts_overlapping_placed_import_and_excludes_all_chunks() {
+fn create_placed_descriptor_heap_auto_only_preserves_placed_import_and_releases_guards() {
     use crate::com::IID_ID3D12DESCRIPTOR_HEAP;
     use crate::exports::{GuestMemoryPin, GuestVirtualAllocation};
     use crate::resource::{EvictableExternalHostImport, ExternalHostImportBacking};
@@ -19376,8 +19376,7 @@ fn create_placed_descriptor_heap_evicts_overlapping_placed_import_and_excludes_a
         false,
     );
 
-    // Chunk 1: pre-existing explicit evictable placed-buffer import (must be evicted so write
-    // tracking achieves 100% coverage across the placed descriptor heap).
+    // Chunk 1: pre-existing explicit placed-buffer import (must be preserved).
     let placed_buf = host
         .create_buffer(&BufferDesc::new(CHUNK as u64, BufferUsage::CONSTANT))
         .expect("placed buf");
@@ -19423,13 +19422,14 @@ fn create_placed_descriptor_heap_evicts_overlapping_placed_import_and_excludes_a
     assert_eq!(label, "placed-cbv-srv-uav");
     assert!(!heap_ptr.is_null());
 
-    // Both the auto slab and the overlapping evictable placed import were evicted, and all three
-    // chunks are excluded so write tracking watches 100% of the placed descriptor heap.
+    // Auto slab was evicted and free chunks (0 and 2) are excluded and write-tracked; explicit
+    // placed import stays live and unexcluded on its initial handle, and re-acquiring it via
+    // `resolve_or_import_slab_lease` does NOT hit `import_overlap`.
     assert!(slab_evicted.load(Ordering::SeqCst));
-    assert!(placed_evicted.load(Ordering::SeqCst));
+    assert!(!placed_evicted.load(Ordering::SeqCst));
     assert!(dev.state.active_host_imports.overlaps_excluded(base, CHUNK));
     assert!(
-        dev.state
+        !dev.state
             .active_host_imports
             .overlaps_excluded(base + CHUNK, CHUNK)
     );
@@ -19438,15 +19438,25 @@ fn create_placed_descriptor_heap_evicts_overlapping_placed_import_and_excludes_a
             .active_host_imports
             .overlaps_excluded(base + 2 * CHUNK, CHUNK)
     );
+    let tracked = nyxia_os::write_track::default_write_tracker()
+        .track(base, HEAP_BYTES)
+        .expect("track heap");
+    let _ = tracked.take().expect("live");
+    assert_eq!(tracked.unwatched_pages(), (0, CHUNK / 4096));
+    assert!(tracked.is_range_clean(0, 32));
+    assert!(!tracked.is_range_clean(CHUNK, 32));
+    assert!(tracked.is_range_clean(2 * CHUNK, 32));
+    drop(tracked);
+    let lease = dev
+        .state
+        .uma_importer
+        .resolve_or_import_slab_lease((base + CHUNK) as u64, 4096)
+        .expect("re-acquire live placed buffer without import_overlap");
+    assert_eq!(lease.buf_id, placed_buf);
 
     // Releasing the descriptor heap drops all attached no-import guards.
     assert_eq!(release_heap(heap_ptr), 0);
     assert!(!dev.state.active_host_imports.overlaps_excluded(base, CHUNK));
-    assert!(
-        !dev.state
-            .active_host_imports
-            .overlaps_excluded(base + CHUNK, CHUNK)
-    );
     assert!(
         !dev.state
             .active_host_imports
@@ -19459,7 +19469,7 @@ fn create_placed_descriptor_heap_evicts_overlapping_placed_import_and_excludes_a
 
 #[cfg(windows)]
 #[test]
-fn placed_descriptor_heap_evicts_placed_buffer_for_full_watch_and_tail_subrange_ops_succeed() {
+fn explicit_eviction_preserves_tail_subrange_ops_and_heap_creation_keeps_placed_buffer() {
     use crate::cmdlist::new_command_list;
     use crate::com::IID_ID3D12DESCRIPTOR_HEAP;
     use crate::command_signature::{
@@ -19780,8 +19790,8 @@ fn placed_descriptor_heap_evicts_placed_buffer_for_full_watch_and_tail_subrange_
         Box::new(|| {}),
     );
 
-    // Placed shader-visible descriptor heap over chunks 0..2 evicts the overlapping placed buffer
-    // import and gets 100% write-tracking coverage (`unwatched_pages == (0, 0)`).
+    // Placed shader-visible descriptor heap over chunks 0..2 must NOT evict the pre-existing
+    // explicit placed buffer import or exclude its overlapping chunks.
     let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
         ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         num_descriptors: (HEAP_BYTES / DESCRIPTOR_HANDLE_INCREMENT) as u32,
@@ -19801,7 +19811,30 @@ fn placed_descriptor_heap_evicts_placed_buffer_for_full_watch_and_tail_subrange_
         |_, _| true,
     );
     assert_eq!(hr, S_OK);
+    assert!(!placed_evicted.load(Ordering::SeqCst));
+    assert!(!dev.state.active_host_imports.overlaps_excluded(base, CHUNK));
+    assert!(
+        !dev.state
+            .active_host_imports
+            .overlaps_excluded(base + CHUNK, CHUNK)
+    );
+    assert!(matches!(
+        placed_res.state.inner.try_buffer_handle_fast(),
+        Some(Ok(h)) if h.buf_id == buf_id && h.host_offset == 0
+    ));
+
+    // Explicitly evict the placed buffer (e.g. a physical remap / VirtualFree eviction) and
+    // exclude chunks 0..2 so the post-eviction subrange resolution, barrier, CopyBufferRegion,
+    // ExecuteIndirect, and Map fallback paths are covered independently of heap creation.
+    let _ = dev.state.uma_importer.evict_overlapping_slabs_detailed(
+        &[(base as u64, (base + HEAP_BYTES) as u64)],
+        crate::cmdlist::EvictSlabScope::All,
+    );
     assert!(placed_evicted.load(Ordering::SeqCst));
+    let excl_guards = dev
+        .state
+        .active_host_imports
+        .exclude_non_overlapping_ranges(base, HEAP_BYTES);
     // Mirror a placed buffer exceeding the overlap fallback cap: full-range overlap fallback
     // creation refuses while non-overlapping tail subranges still acquire clamped UMA slabs.
     host_impl.fail_large_create.store(true, Ordering::Release);
@@ -19811,12 +19844,6 @@ fn placed_descriptor_heap_evicts_placed_buffer_for_full_watch_and_tail_subrange_
             .active_host_imports
             .overlaps_excluded(base + CHUNK, CHUNK)
     );
-    let tracked = nyxia_os::write_track::default_write_tracker()
-        .track(base, HEAP_BYTES)
-        .expect("track heap");
-    let _ = tracked.take().expect("live");
-    assert_eq!(tracked.unwatched_pages(), (0, 0));
-    drop(tracked);
     let heap_obj = unsafe { crate::heap::ID3D12DescriptorHeap::from_raw(heap_ptr) }.unwrap();
 
     // Tail subrange `[2*CHUNK .. 3*CHUNK)` re-acquires via a clamped UMA slab without overwriting
@@ -20033,6 +20060,7 @@ fn placed_descriptor_heap_evicts_placed_buffer_for_full_watch_and_tail_subrange_
     assert_eq!(map_hr, S_OK);
     assert_eq!(mapped, base as *mut std::ffi::c_void);
 
+    drop(excl_guards);
     assert_eq!(release_heap(heap_ptr), 0);
     drop(sig);
     drop(cl);
