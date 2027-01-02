@@ -22,21 +22,10 @@ use crate::types::{
 
 const SLOTS: u32 = 64;
 
-/// Optional extra fields reported by [`Told`] for `placed_buffer_only` and coverage tests.
-#[derive(Default)]
-struct ToldExtra {
-    placed_buffer_only: Vec<Range<usize>>,
-    unwatched_pages: (usize, usize),
-    pages: usize,
-}
-
 /// The byte ranges the next `take` reports, whether tracking is lost, and the pages each take
 /// says were written.
 #[derive(Clone, Default)]
-struct Told(
-    Arc<Mutex<(Vec<Range<usize>>, bool, usize)>>,
-    Arc<Mutex<ToldExtra>>,
-);
+struct Told(Arc<Mutex<(Vec<Range<usize>>, bool, usize)>>);
 
 impl Told {
     fn written(&self, slot: u32) {
@@ -46,20 +35,6 @@ impl Told {
             .unwrap()
             .0
             .push(at..at + DESCRIPTOR_HANDLE_INCREMENT);
-    }
-
-    fn set_ranges(&self, ranges: Vec<Range<usize>>) {
-        self.0.lock().unwrap().0 = ranges;
-    }
-
-    fn set_placed_buffer_only(&self, ranges: Vec<Range<usize>>) {
-        self.1.lock().unwrap().placed_buffer_only = ranges;
-    }
-
-    fn set_coverage(&self, unwatched_pages: (usize, usize), pages: usize) {
-        let mut extra = self.1.lock().unwrap();
-        extra.unwatched_pages = unwatched_pages;
-        extra.pages = pages;
     }
 }
 
@@ -73,11 +48,9 @@ impl TrackedWrites for Told {
     fn take(&self) -> Option<Taken> {
         let mut told = self.0.lock().unwrap();
         let written_pages = told.2;
-        let placed_buffer_only = self.1.lock().unwrap().placed_buffer_only.clone();
         (!told.1).then(|| Taken {
             ranges: std::mem::take(&mut told.0),
             written_pages,
-            placed_buffer_only,
         })
     }
 
@@ -87,11 +60,7 @@ impl TrackedWrites for Told {
     }
 
     fn unwatched_pages(&self) -> (usize, usize) {
-        self.1.lock().unwrap().unwatched_pages
-    }
-
-    fn pages(&self) -> usize {
-        self.1.lock().unwrap().pages
+        (0, 0)
     }
 }
 
@@ -105,31 +74,27 @@ struct Heap {
 
 impl Heap {
     fn new(mode: WriteTrackingMode) -> Self {
-        Self::with_slots(Some(mode), SLOTS)
+        Self::with(Some(mode))
     }
 
     /// A placed heap, with write tracking only where `mode` names one.
     fn with(mode: Option<WriteTrackingMode>) -> Self {
-        Self::with_slots(mode, SLOTS)
-    }
-
-    fn with_slots(mode: Option<WriteTrackingMode>, slot_count: u32) -> Self {
-        let (memory, slots) = try_alloc_descriptor_heap_storage(slot_count).expect("storage");
+        let (memory, slots) = try_alloc_descriptor_heap_storage(SLOTS).expect("storage");
         let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
         let host_heap = host
             .create_descriptor_heap(&DescriptorHeapDesc {
                 kind: DescriptorKind::Sampler,
-                count: slot_count,
+                count: SLOTS,
                 shader_visible: true,
             })
             .expect("host heap");
         let address = memory.as_ptr() as usize;
-        let byte_len = slot_count as usize * DESCRIPTOR_HANDLE_INCREMENT;
+        let byte_len = SLOTS as usize * DESCRIPTOR_HANDLE_INCREMENT;
         let entry = Arc::new(HeapEntry {
             order: crate::heap::SlotOrder::default(),
             desc: D3D12_DESCRIPTOR_HEAP_DESC {
                 ty: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-                num_descriptors: slot_count,
+                num_descriptors: SLOTS,
                 flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 node_mask: 0,
             },
@@ -143,7 +108,7 @@ impl Heap {
             uav_subresources: Default::default(),
             buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
-            last_synced: vec![0; slot_count as usize].into(),
+            last_synced: vec![0; SLOTS as usize].into(),
             cpu_backing: HeapCpuBacking::Placed(PlacementBacking { address, byte_len }),
             com_ptr: AtomicUsize::new(0),
             tracking: Default::default(),
@@ -1328,158 +1293,150 @@ fn auto_only_eviction_preserves_placed_import_and_excludes_free_subranges() {
     memory.free(region).expect("free");
 }
 
+#[cfg(windows)]
 #[test]
-fn on_mode_skips_token_free_placed_buffer_only_pages_and_rescans_when_needed() {
-    const PAGE: usize = 4096;
-    const PER_PAGE: u32 = SLOTS_PER_PAGE;
-    const TOTAL_PAGES: u32 = 4;
-    let heap = Heap::with_slots(Some(WriteTrackingMode::On), TOTAL_PAGES * PER_PAGE);
+fn unwatched_placed_buffer_pages_are_scanned_on_direct_write_without_note_stale() {
+    use crate::resource::ActiveHostImportRegistry;
 
-    // Seed a token on page 0 (watched) and page 2 (inside PlacedBuffer-only range).
-    // Pages 1 and 3 remain token-free (last_synced == 0).
-    let slot_p0 = 1;
-    let slot_p1 = PER_PAGE + 3;
-    let slot_p2_seed = 2 * PER_PAGE + 5;
-    let slot_p2_new = 2 * PER_PAGE + 6;
-    let slot_p3 = 3 * PER_PAGE + 7;
-    heap.store(slot_p0);
-    heap.store(slot_p2_seed);
-    heap.sync(); // Initial full scan mirrors seeded tokens and starts tracking.
-    assert!(heap.mirrored(slot_p0));
-    assert!(heap.mirrored(slot_p2_seed));
+    const VIEW: usize = nyxia_os::ALLOCATION_GRANULARITY;
+    const SIZE: usize = 2 * VIEW;
+    let slots_total = (SIZE / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+    let unwatched_slot: u32 = 17;
+    assert!((unwatched_slot as usize) * DESCRIPTOR_HANDLE_INCREMENT < VIEW);
 
-    // Mark pages 1..4 as PlacedBuffer-only excluded.
-    let pb_bytes = vec![PAGE..TOTAL_PAGES as usize * PAGE];
-    heap.told.set_placed_buffer_only(pb_bytes.clone());
-    heap.told
-        .set_coverage((0, (TOTAL_PAGES - 1) as usize), TOTAL_PAGES as usize);
-
-    // Store fresh tokens in pages 1, 2, and 3 without changing watched page 0.
-    heap.store(slot_p1);
-    heap.store(slot_p2_new);
-    heap.store(slot_p3);
-    heap.told.set_ranges(pb_bytes.clone());
-    heap.sync();
-    assert!(!heap.mirrored(slot_p1), "empty page 1 must be skipped");
-    assert!(
-        heap.mirrored(slot_p2_new),
-        "non-empty page 2 must still be scanned"
-    );
-    assert!(!heap.mirrored(slot_p3), "empty page 3 must be skipped");
-
-    // Repeated sync with unchanged placed_buffer_only reuses cache and still skips page 1 & 3.
-    heap.told.set_ranges(pb_bytes.clone());
-    heap.sync();
-    assert!(!heap.mirrored(slot_p1));
-    assert!(!heap.mirrored(slot_p3));
-
-    // note_stale inside page 1 forces that page to be scanned.
-    heap.entry.tracking.note_stale(slot_p1..slot_p1 + 1);
-    heap.told.set_ranges(pb_bytes.clone());
-    heap.sync();
-    assert!(heap.mirrored(slot_p1), "stale slot must force rescan");
-    assert!(!heap.mirrored(slot_p3), "untouched page 3 stays skipped");
-
-    // Dropping the PlacedBuffer on page 3 removes it from placed_buffer_only while keeping it in
-    // ranges (as write_track's `again` report does), so page 3 is scanned cleanly.
-    heap.told.set_placed_buffer_only(vec![PAGE..3 * PAGE]);
-    heap.told.set_ranges(pb_bytes);
-    heap.sync();
-    assert!(
-        heap.mirrored(slot_p3),
-        "freed PlacedBuffer page must be rescanned"
-    );
-
-    // Check mode keeps scanning/covering PlacedBuffer-only pages.
-    let check_heap = Heap::with_slots(Some(WriteTrackingMode::Check), TOTAL_PAGES * PER_PAGE);
-    check_heap.sync();
-    check_heap.told.set_placed_buffer_only(vec![PAGE..3 * PAGE]);
-    check_heap.told.set_ranges(vec![PAGE..3 * PAGE]);
-    check_heap.store(slot_p1);
-    check_heap.sync();
-    assert!(check_heap.mirrored(slot_p1));
-    assert_eq!(check_heap.registry.write_tracking_misses(), 0);
-}
-
-#[test]
-fn budget_stays_active_with_large_skipped_placed_buffer_tail() {
-    const PAGE: usize = 4096;
-    const TOTAL_PAGES: u32 = 10;
-    const WATCHED_PAGES: u32 = 2;
-    let heap = Heap::with_slots(Some(WriteTrackingMode::On), TOTAL_PAGES * SLOTS_PER_PAGE);
-    heap.registry.set_write_tracking_warmup(1);
-
-    // Warmup full read + start tracking.
-    heap.sync();
-    heap.sync();
-    assert_eq!(heap.registry.write_tracking_totals().0, 1);
-
-    // 2/10 watched = 20% raw coverage (< 80%), but all 8 tail pages are empty PlacedBuffer-only,
-    // so effective coverage is 2/2 = 100% (>= 80%), tolerating BURST_TOLERANCE - 1 spikes.
-    let tail = vec![WATCHED_PAGES as usize * PAGE..TOTAL_PAGES as usize * PAGE];
-    heap.told.set_placed_buffer_only(tail.clone());
-    heap.told.set_coverage(
-        (0, (TOTAL_PAGES - WATCHED_PAGES) as usize),
-        TOTAL_PAGES as usize,
-    );
-    heap.told.0.lock().unwrap().2 = 20_000;
-    for spike in 0..3 {
-        heap.told.set_ranges(tail.clone());
-        heap.sync();
-        assert_eq!(
-            heap.registry.write_tracking_totals().1,
+    nyxia_os::write_track::enable();
+    let memory = nyxia_os::default_memory();
+    let section = Arc::new(nyxia_os::PhysicalSection::allocate(SIZE).expect("section"));
+    let region = memory
+        .reserve_physical_at(None, SIZE, VIEW)
+        .expect("reserve");
+    memory
+        .map_physical_runs(
+            &region,
             0,
-            "spike {spike} must be tolerated when effective coverage is 100%"
+            SIZE,
+            &[nyxia_os::PhysicalMapping {
+                va_offset: 0,
+                len: SIZE,
+                section,
+                section_offset: 0,
+            }],
+        )
+        .expect("map");
+    let base = region.base();
+
+    // Hold the first view as a PlacedBuffer so write tracking keeps those pages unwatched and
+    // writable (reporting them in `Taken::ranges` without write faults).
+    let imports = ActiveHostImportRegistry::default();
+    let placed_guard = imports.try_reserve(base, VIEW).expect("reserve");
+    placed_guard.used_as(nyxia_os::write_track::DeviceUse::PlacedBuffer);
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let host_heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc {
+            kind: DescriptorKind::Sampler,
+            count: slots_total,
+            shader_visible: true,
+        })
+        .expect("host heap");
+    let entry = Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            num_descriptors: slots_total,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        host_heap: Some(Arc::new(OwnedDescriptorHeap::new_detached(
+            Arc::clone(&host),
+            host_heap,
+        ))),
+        slots: RwLock::new(vec![CpuDescriptorSlot::Empty; slots_total as usize]),
+        texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
+        uav_subresources: Default::default(),
+        buffer_view_meta: Default::default(),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
+        last_synced: vec![0; slots_total as usize].into(),
+        cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
+            address: base,
+            byte_len: SIZE,
+        }),
+        com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
+    });
+    let registry = DescriptorRegistry::new();
+    registry.set_memory_hooks(
+        Some(Arc::new(move |_| {
+            Some(crate::exports::GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: SIZE,
+                region_base: base,
+                region_size: SIZE,
+                committed: true,
+                protection: 0x04,
+                is_physical: true,
+            })
+        })),
+        None,
+    );
+    registry.try_insert(Arc::clone(&entry)).expect("insert");
+    registry.set_write_tracking(
+        nyxia_os::write_track::default_write_tracker(),
+        WriteTrackingMode::On,
+    );
+    registry.set_write_tracking_warmup(0);
+
+    // Initial sync starts tracking with zeroed memory (`last_synced == 0` across the unwatched
+    // PlacedBuffer-only view).
+    let covered = registry.sync_all_shader_visible_heaps(&*host);
+    assert!(covered.contains(&(Arc::as_ptr(&entry) as usize)));
+    assert!(entry.tracking.tracked.load(Ordering::SeqCst));
+    {
+        let state = entry.tracking.state.lock().unwrap();
+        let writes = state.writes.as_ref().expect("active tracker");
+        assert_eq!(writes.unwatched_pages(), (0, VIEW / 4096));
+        assert_eq!(
+            writes.cover(),
+            vec![Cover {
+                bytes: 0..VIEW,
+                mapped_twice: false,
+                device: Some(nyxia_os::write_track::DeviceUse::PlacedBuffer),
+            }]
         );
+        assert!(writes.is_range_clean(VIEW, 32));
+        assert!(!writes.is_range_clean(0, 32));
     }
-    // The 4th consecutive over-budget sync still backs off as expected.
-    heap.told.set_ranges(tail);
-    heap.sync();
-    assert_eq!(heap.registry.write_tracking_totals().1, 1);
+    assert!(matches!(
+        entry.slots.read().unwrap()[unwatched_slot as usize],
+        CpuDescriptorSlot::Empty
+    ));
 
-    // Compare against raw low coverage (no placed_buffer_only skips): 1st spike backs off at once.
-    let low_cov = Heap::with_slots(Some(WriteTrackingMode::On), TOTAL_PAGES * SLOTS_PER_PAGE);
-    low_cov.registry.set_write_tracking_warmup(1);
-    low_cov.sync();
-    low_cov.sync();
-    low_cov.told.set_coverage(
-        (0, (TOTAL_PAGES - WATCHED_PAGES) as usize),
-        TOTAL_PAGES as usize,
-    );
-    low_cov.told.0.lock().unwrap().2 = 20_000;
-    low_cov.sync();
-    assert_eq!(low_cov.registry.write_tracking_totals().1, 1);
+    // Write a descriptor token directly into the unwatched PlacedBuffer-held page without
+    // calling `note_stale`. No write fault occurs because the page stays writable.
+    let token = registry
+        .intern_xbox_token(
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            Descriptor::Sampler(SamplerDesc::default()),
+            None,
+        )
+        .expect("token");
+    let slot_ptr = (base + unwatched_slot as usize * DESCRIPTOR_HANDLE_INCREMENT)
+        as *mut CpuDescriptorSlotStorage;
+    unsafe {
+        (*slot_ptr).write_words(token);
+    }
 
-    // 100% empty PlacedBuffer-only heap (effective_total_pages == 0) must not panic or divide by 0.
-    let all_pb = Heap::with_slots(Some(WriteTrackingMode::On), TOTAL_PAGES * SLOTS_PER_PAGE);
-    all_pb.registry.set_write_tracking_warmup(1);
-    all_pb.sync();
-    all_pb.sync();
-    let all = vec![0..TOTAL_PAGES as usize * PAGE];
-    all_pb.told.set_placed_buffer_only(all.clone());
-    all_pb
-        .told
-        .set_coverage((0, TOTAL_PAGES as usize), TOTAL_PAGES as usize);
-    all_pb.told.set_ranges(all);
-    all_pb.sync();
-    assert_eq!(all_pb.registry.write_tracking_totals().1, 0);
-}
+    // Next sync in WriteTrackingMode::On must still scan the unwatched range and mirror it.
+    let covered = registry.sync_all_shader_visible_heaps(&*host);
+    assert!(covered.contains(&(Arc::as_ptr(&entry) as usize)));
+    assert!(matches!(
+        entry.slots.read().unwrap()[unwatched_slot as usize],
+        CpuDescriptorSlot::Shader(Descriptor::Sampler(_))
+    ));
 
-#[test]
-fn subtract_runs_and_full_slots_of_handle_boundaries() {
-    assert_eq!(
-        subtract_runs(vec![0..100], &[20..40, 60..80]),
-        vec![0..20, 40..60, 80..100]
-    );
-    assert_eq!(
-        subtract_runs(vec![0..50, 50..100], &[20..80]),
-        vec![0..20, 80..100]
-    );
-    assert_eq!(
-        subtract_runs(vec![0..100], &[0..100]),
-        Vec::<Range<u32>>::new()
-    );
-    // Unaligned byte ranges round inward so partially overlapped slots are never excluded.
-    let unaligned: Vec<Range<u32>> = full_slots_of(&[16..16 + 4096]).collect();
-    assert_eq!(unaligned, vec![1..128]);
+    drop(registry);
+    drop(entry);
+    drop(placed_guard);
+    memory.free(region).expect("free");
 }

@@ -92,22 +92,9 @@ struct State {
     /// Unwatched pages when their causes were last printed.
     described: Option<usize>,
     budget: Budget,
-    /// Last `Taken::placed_buffer_only` byte ranges observed from `writes`.
-    last_placed_buffer_bytes: Vec<Range<usize>>,
-    /// Whole-page slot runs inside `last_placed_buffer_bytes` verified to have `last_synced == 0`
-    /// on every slot and no pending stale overlap.
-    empty_placed_buffer_runs: Vec<Range<u32>>,
-    /// Number of full 4 KiB pages covered by `empty_placed_buffer_runs`.
-    empty_placed_buffer_pages: usize,
 }
 
 impl State {
-    fn clear_placed_buffer_cache(&mut self) {
-        self.last_placed_buffer_bytes.clear();
-        self.empty_placed_buffer_runs.clear();
-        self.empty_placed_buffer_pages = 0;
-    }
-
     /// Print what keeps pages of the heap unwatched, at the start and where their number changes.
     fn describe_cover(&mut self, slots: u32) {
         let Some(writes) = &self.writes else {
@@ -218,100 +205,6 @@ fn slots_of(bytes: &[Range<usize>]) -> impl Iterator<Item = Range<u32>> + '_ {
     })
 }
 
-/// The slots that lie completely inside byte ranges of a heap (rounding inward so an unaligned
-/// range never excludes a partially overlapping slot).
-fn full_slots_of(bytes: &[Range<usize>]) -> impl Iterator<Item = Range<u32>> + '_ {
-    bytes.iter().filter_map(|range| {
-        let first = range.start.div_ceil(DESCRIPTOR_HANDLE_INCREMENT);
-        let end = range.end / DESCRIPTOR_HANDLE_INCREMENT;
-        (first < end).then_some(first as u32..end as u32)
-    })
-}
-
-const SLOTS_PER_PAGE: u32 = (4096 / DESCRIPTOR_HANDLE_INCREMENT) as u32;
-
-/// Remove every slot covered by `remove` from `runs`. Both inputs must be sorted and disjoint.
-fn subtract_runs(runs: Vec<Range<u32>>, remove: &[Range<u32>]) -> Vec<Range<u32>> {
-    if remove.is_empty() || runs.is_empty() {
-        return runs;
-    }
-    let mut out = Vec::with_capacity(runs.len());
-    let mut rem_idx = 0;
-    for mut run in runs {
-        while rem_idx < remove.len() && remove[rem_idx].end <= run.start {
-            rem_idx += 1;
-        }
-        let mut idx = rem_idx;
-        while idx < remove.len() && remove[idx].start < run.end {
-            let cut = &remove[idx];
-            if cut.start > run.start {
-                out.push(run.start..cut.start);
-            }
-            if cut.end >= run.end {
-                run.start = run.end;
-                break;
-            }
-            run.start = cut.end;
-            idx += 1;
-        }
-        if !run.is_empty() {
-            out.push(run);
-        }
-    }
-    out
-}
-
-/// Whether `target` overlaps any sorted, disjoint run in `runs`.
-fn runs_overlap(runs: &[Range<u32>], target: &Range<u32>) -> bool {
-    if target.is_empty() {
-        return false;
-    }
-    let idx = runs.partition_point(|run| run.end <= target.start);
-    idx < runs.len() && runs[idx].start < target.end
-}
-
-fn count_full_pages(runs: &[Range<u32>]) -> usize {
-    runs.iter()
-        .map(|run| (run.end - run.start) as usize / SLOTS_PER_PAGE as usize)
-        .sum()
-}
-
-/// Filter `placed_buffer_bytes` (whole-page byte ranges from `Taken::placed_buffer_only`) down
-/// to the 4 KiB chunks where every slot has `last_synced == 0`.
-/// Returns `(slot_runs, full_skipped_pages)`.
-fn filter_empty_placed_buffer_runs(
-    entry: &HeapEntry,
-    placed_buffer_bytes: &[Range<usize>],
-    count: u32,
-) -> (Vec<Range<u32>>, usize) {
-    if placed_buffer_bytes.is_empty() || entry.last_synced.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let last_synced = entry.last_synced.as_slice();
-    let max_slots = count.min(last_synced.len() as u32);
-    let mut found: Vec<Range<u32>> = Vec::new();
-    for slot_run in full_slots_of(placed_buffer_bytes) {
-        let start = slot_run.start.min(max_slots);
-        let end = slot_run.end.min(max_slots);
-        let mut at = start;
-        while at < end {
-            let chunk_end = (at + SLOTS_PER_PAGE).min(end);
-            let all_zero = last_synced[at as usize..chunk_end as usize]
-                .iter()
-                .all(|word| super::synced_words::load(word) == 0);
-            if all_zero {
-                match found.last_mut() {
-                    Some(last) if last.end == at => last.end = chunk_end,
-                    _ => found.push(at..chunk_end),
-                }
-            }
-            at = chunk_end;
-        }
-    }
-    let skipped_pages = count_full_pages(&found);
-    (found, skipped_pages)
-}
-
 /// Sorted runs without overlap, below `count`.
 fn merged(mut runs: Vec<Range<u32>>, count: u32) -> Vec<Range<u32>> {
     runs.sort_unstable_by_key(|run| run.start);
@@ -397,7 +290,6 @@ impl DescriptorRegistry {
             entry.tracking.tracked.store(true, Ordering::SeqCst);
             lock(&entry.tracking.stale).clear();
             state.writes = tracking.tracker.track(backing.address, backing.byte_len);
-            state.clear_placed_buffer_cache();
             if state.writes.is_none() {
                 entry.tracking.tracked.store(false, Ordering::SeqCst);
                 state.wait = RETRY_AFTER;
@@ -427,9 +319,9 @@ impl DescriptorRegistry {
         }
 
         let take_began = Instant::now();
-        let Some(taken) = state.writes.as_ref()?.take() else {
+        let writes = state.writes.as_ref()?;
+        let Some(taken) = writes.take() else {
             state.writes = None;
-            state.clear_placed_buffer_cache();
             state.wait = RETRY_AFTER;
             entry.tracking.tracked.store(false, Ordering::SeqCst);
             tracking.stats.lost.fetch_add(1, Ordering::Relaxed);
@@ -437,51 +329,8 @@ impl DescriptorRegistry {
             return whole.then(|| self.read_whole(host, entry, &mut state.budget));
         };
         let stale = std::mem::take(&mut *lock(&entry.tracking.stale));
-        let mut skipped_placed_buffer_pages = 0usize;
-        let written: Vec<Range<u32>> = if tracking.mode == WriteTrackingMode::On {
-            if taken.placed_buffer_only != state.last_placed_buffer_bytes {
-                let (runs, pages) =
-                    filter_empty_placed_buffer_runs(entry, &taken.placed_buffer_only, count);
-                state.empty_placed_buffer_runs = runs;
-                state.empty_placed_buffer_pages = pages;
-                state.last_placed_buffer_bytes = taken.placed_buffer_only.clone();
-            }
-            if !state.empty_placed_buffer_runs.is_empty() && !stale.is_empty() {
-                let stale_pages: Vec<Range<u32>> = stale
-                    .iter()
-                    .filter(|s| runs_overlap(&state.empty_placed_buffer_runs, s))
-                    .map(|s| {
-                        let start = s.start / SLOTS_PER_PAGE * SLOTS_PER_PAGE;
-                        let end = s
-                            .end
-                            .div_ceil(SLOTS_PER_PAGE)
-                            .saturating_mul(SLOTS_PER_PAGE)
-                            .min(count);
-                        start..end
-                    })
-                    .collect();
-                if !stale_pages.is_empty() {
-                    let stale_pages = merged(stale_pages, count);
-                    state.empty_placed_buffer_runs = subtract_runs(
-                        std::mem::take(&mut state.empty_placed_buffer_runs),
-                        &stale_pages,
-                    );
-                    state.empty_placed_buffer_pages =
-                        count_full_pages(&state.empty_placed_buffer_runs);
-                    if state.empty_placed_buffer_runs.is_empty() {
-                        state.last_placed_buffer_bytes.clear();
-                    }
-                }
-            }
-            skipped_placed_buffer_pages = state.empty_placed_buffer_pages;
-            let dirty = subtract_runs(
-                merged(slots_of(&taken.ranges).collect(), count),
-                &state.empty_placed_buffer_runs,
-            );
-            merged(dirty.into_iter().chain(stale).collect(), count)
-        } else {
-            merged(slots_of(&taken.ranges).chain(stale).collect(), count)
-        };
+        let written: Vec<Range<u32>> =
+            merged(slots_of(&taken.ranges).chain(stale).collect(), count);
         let take_took = take_began.elapsed();
         tracking.stats.written_slots.fetch_add(
             written
@@ -498,7 +347,6 @@ impl DescriptorRegistry {
 
         let mut left = Vec::new();
         let mut scan_took = Duration::ZERO;
-        let writes = state.writes.as_ref()?;
         let up_to_date = match tracking.mode {
             WriteTrackingMode::On => {
                 let all = self.sync_heap_runs(
@@ -546,7 +394,6 @@ impl DescriptorRegistry {
         let (_, unwatched) = writes.unwatched_pages();
         let total_pages = writes.pages();
         let watched_pages = total_pages.saturating_sub(unwatched);
-        let effective_total_pages = total_pages.saturating_sub(skipped_placed_buffer_pages);
         tracking.report(Some(&**writes));
         state.describe_cover(count);
         if tracking.mode == WriteTrackingMode::On
@@ -554,12 +401,11 @@ impl DescriptorRegistry {
                 tracked_took,
                 taken.written_pages,
                 watched_pages,
-                effective_total_pages,
+                total_pages,
             )
         {
             // Dropping the tracked range gives every page its protection back.
             state.writes = None;
-            state.clear_placed_buffer_cache();
             state.wait = wait;
             entry.tracking.tracked.store(false, Ordering::SeqCst);
             tracking.stats.gave_up.fetch_add(1, Ordering::Relaxed);
