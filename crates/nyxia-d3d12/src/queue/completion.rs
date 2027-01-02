@@ -17,7 +17,7 @@ use crate::query_heap::{
     D3D12_QUERY_TYPE_TIMESTAMP,
 };
 use crate::resource::{
-    BufferHandleResolution, is_committed_readable_guest_range, is_committed_writable_guest_range,
+    BufferSubrangeResolution, is_committed_readable_guest_range, is_committed_writable_guest_range,
 };
 use crate::trace::trace_xbox_copymem_skipped;
 
@@ -234,10 +234,15 @@ pub(crate) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
             0
         };
         let _epoch = r.dst_res.pin_dynamic_timeline_epoch();
-        let live_dst = match r.dst_res.resolve_buffer_handle("ResolveQueryData") {
-            BufferHandleResolution::Ready(live) => Some(live),
-            _ => None,
-        };
+        let total_bytes = r.entry_size.saturating_mul(u64::from(r.num_queries));
+        let live_dst =
+            match r
+                .dst_res
+                .resolve_buffer_subrange(r.dst_offset, total_bytes, "ResolveQueryData")
+            {
+                BufferSubrangeResolution::Ready(live) => Some(live),
+                _ => None,
+            };
         let mut resolved = 0u32;
         while resolved < r.num_queries {
             let batch = (r.num_queries - resolved).min(entries_per_chunk as u32);
@@ -274,12 +279,7 @@ pub(crate) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
             }
             let rel_offset = u64::from(resolved).saturating_mul(r.entry_size);
             let host_ok = if let Some(live) = live_dst {
-                let base_off = if live.buf_id == r.dst_buf_id {
-                    Some(r.host_offset)
-                } else {
-                    live.host_offset.checked_add(r.dst_offset)
-                };
-                let Some(host_off) = base_off.and_then(|b| b.checked_add(rel_offset)) else {
+                let Some(host_off) = live.host_offset.checked_add(rel_offset) else {
                     break;
                 };
                 r.dst_res

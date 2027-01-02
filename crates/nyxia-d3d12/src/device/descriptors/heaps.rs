@@ -194,10 +194,10 @@ where
     let shader_visible = d.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
     let is_shader_heap = d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         || d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-    // When write tracking is enabled on a placed shader-visible descriptor heap, evict only
-    // overlapping auto-imported UMA slabs first (never pre-existing explicit placed-buffer
-    // imports), then bar future host buffer imports over the non-overlapping chunk subranges so
-    // `write_track` can safely protect all free heap pages without breaking live placed buffers.
+    // When write tracking is enabled on a placed shader-visible descriptor heap, evict all
+    // overlapping slabs and evictable placed-buffer imports first, then bar future host buffer
+    // imports over the non-overlapping chunk subranges so `write_track` achieves 100% coverage on
+    // the heap while evicted placed buffers re-acquire non-overlapping subranges via clamped slabs.
     let no_import_guards = if let Some(backing) = placement_backing
         && shader_visible
         && is_shader_heap
@@ -209,7 +209,7 @@ where
             ) {
         let _ = dev.state.uma_importer.evict_overlapping_slabs_detailed(
             &[(chunk_start as u64, chunk_end as u64)],
-            crate::cmdlist::EvictSlabScope::AutoOnly,
+            crate::cmdlist::EvictSlabScope::All,
         );
         dev.state
             .active_host_imports

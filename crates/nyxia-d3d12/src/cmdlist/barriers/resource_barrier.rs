@@ -354,6 +354,16 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                     cmd = next_cmd;
                                     buf_id
                                 }
+                                BarrierBufferStep::GlobalFallback {
+                                    rec: next_rec,
+                                    cmd: next_cmd,
+                                } => {
+                                    rec = next_rec;
+                                    cmd = next_cmd;
+                                    recorded = true;
+                                    pending_globals.push(GlobalBarrier::FULL);
+                                    continue;
+                                }
                                 BarrierBufferStep::Refused {
                                     rec: next_rec,
                                     cmd: next_cmd,
@@ -544,6 +554,16 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                         rec = next_rec;
                                         cmd = next_cmd;
                                         buf_id
+                                    }
+                                    BarrierBufferStep::GlobalFallback {
+                                        rec: next_rec,
+                                        cmd: next_cmd,
+                                    } => {
+                                        rec = next_rec;
+                                        cmd = next_cmd;
+                                        recorded = true;
+                                        pending_globals.push(GlobalBarrier::FULL);
+                                        continue;
                                     }
                                     BarrierBufferStep::Refused {
                                         rec: next_rec,

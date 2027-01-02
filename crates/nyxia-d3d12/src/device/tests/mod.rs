@@ -19136,7 +19136,7 @@ fn placed_buffer_recreation_clears_dead_bda_range() {
 
 #[cfg(windows)]
 #[test]
-fn create_placed_descriptor_heap_auto_only_preserves_placed_import_and_releases_guards() {
+fn create_placed_descriptor_heap_evicts_overlapping_placed_import_and_excludes_all_chunks() {
     use crate::com::IID_ID3D12DESCRIPTOR_HEAP;
     use crate::exports::{GuestMemoryPin, GuestVirtualAllocation};
     use crate::resource::{EvictableExternalHostImport, ExternalHostImportBacking};
@@ -19376,7 +19376,8 @@ fn create_placed_descriptor_heap_auto_only_preserves_placed_import_and_releases_
         false,
     );
 
-    // Chunk 1: pre-existing explicit placed-buffer import (must be preserved).
+    // Chunk 1: pre-existing explicit evictable placed-buffer import (must be evicted so write
+    // tracking achieves 100% coverage across the placed descriptor heap).
     let placed_buf = host
         .create_buffer(&BufferDesc::new(CHUNK as u64, BufferUsage::CONSTANT))
         .expect("placed buf");
@@ -19422,14 +19423,13 @@ fn create_placed_descriptor_heap_auto_only_preserves_placed_import_and_releases_
     assert_eq!(label, "placed-cbv-srv-uav");
     assert!(!heap_ptr.is_null());
 
-    // Auto slab was evicted and free chunks (0 and 2) are excluded; explicit placed import stays
-    // live and unexcluded, and re-acquiring it via `resolve_or_import_slab_lease` does NOT hit
-    // `import_overlap`.
+    // Both the auto slab and the overlapping evictable placed import were evicted, and all three
+    // chunks are excluded so write tracking watches 100% of the placed descriptor heap.
     assert!(slab_evicted.load(Ordering::SeqCst));
-    assert!(!placed_evicted.load(Ordering::SeqCst));
+    assert!(placed_evicted.load(Ordering::SeqCst));
     assert!(dev.state.active_host_imports.overlaps_excluded(base, CHUNK));
     assert!(
-        !dev.state
+        dev.state
             .active_host_imports
             .overlaps_excluded(base + CHUNK, CHUNK)
     );
@@ -19438,12 +19438,6 @@ fn create_placed_descriptor_heap_auto_only_preserves_placed_import_and_releases_
             .active_host_imports
             .overlaps_excluded(base + 2 * CHUNK, CHUNK)
     );
-    let lease = dev
-        .state
-        .uma_importer
-        .resolve_or_import_slab_lease((base + CHUNK) as u64, 4096)
-        .expect("re-acquire live placed buffer without import_overlap");
-    assert_eq!(lease.buf_id, placed_buf);
 
     // Releasing the descriptor heap drops all attached no-import guards.
     assert_eq!(release_heap(heap_ptr), 0);
@@ -19451,8 +19445,598 @@ fn create_placed_descriptor_heap_auto_only_preserves_placed_import_and_releases_
     assert!(
         !dev.state
             .active_host_imports
+            .overlaps_excluded(base + CHUNK, CHUNK)
+    );
+    assert!(
+        !dev.state
+            .active_host_imports
             .overlaps_excluded(base + 2 * CHUNK, CHUNK)
     );
+    drop(evictable);
+    drop(dev);
+    memory.free(region).expect("free");
+}
+
+#[cfg(windows)]
+#[test]
+fn placed_descriptor_heap_evicts_placed_buffer_for_full_watch_and_tail_subrange_ops_succeed() {
+    use crate::cmdlist::new_command_list;
+    use crate::com::IID_ID3D12DESCRIPTOR_HEAP;
+    use crate::command_signature::{
+        IndirectArgumentDesc, ValidatedCommandSignature, new_command_signature,
+    };
+    use crate::exports::{GuestMemoryPin, GuestVirtualAllocation};
+    use crate::heap::DESCRIPTOR_HANDLE_INCREMENT;
+    use crate::resource::{
+        BufferSubrangeResolution, DynamicImportedBacking, EvictableExternalHostImport,
+        ExternalHostImportBacking, ResourceHandle,
+        new_resource_with_evictable_external_host_import_and_importer,
+    };
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_SHADER_RESOURCE_VIEW_DESC,
+        D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    };
+    use gantry_host_api::execution::GlobalBarrier;
+    use gantry_host_api::resource::MemoryClass;
+    use std::sync::atomic::AtomicBool;
+
+    const CHUNK: usize = nyxia_os::ALLOCATION_GRANULARITY;
+    const BUF_CHUNKS: usize = 4;
+    const BUF_BYTES: usize = BUF_CHUNKS * CHUNK;
+    const HEAP_BYTES: usize = 2 * CHUNK;
+    const PAGE_READWRITE: u32 = 0x04;
+    struct DummyPin;
+    impl GuestMemoryPin for DummyPin {}
+    struct DummyPinner;
+    impl GuestMemoryPinner for DummyPinner {
+        fn pin_readable(&self, _address: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(DummyPin))
+        }
+        fn pin_writable(&self, _address: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(DummyPin))
+        }
+    }
+    struct SubrangeHost {
+        inner: MockHost,
+        features: Features,
+        fail_large_create: AtomicBool,
+        imported_ptrs: Mutex<std::collections::HashMap<BufferId, usize>>,
+        descriptor_writes: Mutex<Vec<(u32, Vec<Descriptor>)>>,
+        global_barriers: Mutex<Vec<GlobalBarrier>>,
+        barriers: Mutex<Vec<Barrier>>,
+    }
+    impl HostGpu for SubrangeHost {
+        forward_hostgpu_rest!();
+        fn features(&self) -> &Features {
+            &self.features
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            if self.fail_large_create.load(Ordering::Acquire) && desc.size > (2 * CHUNK) as u64 {
+                return Err(gantry_host_api::GpuError::OutOfMemory);
+            }
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.barriers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend_from_slice(barriers);
+            self.inner.barriers(list, barriers)
+        }
+        fn global_barriers(
+            &self,
+            list: CommandListId,
+            barriers: &[GlobalBarrier],
+        ) -> GpuResult<()> {
+            self.global_barriers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend_from_slice(barriers);
+            self.inner.global_barriers(list, barriers)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissor)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn host_memory_import_alignment(&self) -> Option<u64> {
+            Some(CHUNK as u64)
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            let mut clamped = *desc;
+            clamped.count = clamped
+                .count
+                .min(self.inner.features().max_descriptor_heap_size);
+            self.inner.create_descriptor_heap(&clamped)
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first_slot: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.descriptor_writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((first_slot, descriptors.to_vec()));
+            self.inner.write_descriptors(heap, first_slot, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        unsafe fn import_host_buffer(
+            &self,
+            desc: &BufferDesc,
+            host_ptr: usize,
+        ) -> GpuResult<BufferId> {
+            let id = self.inner.create_buffer(desc)?;
+            self.imported_ptrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id, host_ptr);
+            Ok(id)
+        }
+    }
+
+    nyxia_os::write_track::enable();
+    let memory = nyxia_os::default_memory();
+    let section = Arc::new(nyxia_os::PhysicalSection::allocate(BUF_BYTES).expect("section"));
+    let region = memory
+        .reserve_physical_at(None, BUF_BYTES, CHUNK)
+        .expect("reserve");
+    memory
+        .map_physical_runs(
+            &region,
+            0,
+            BUF_BYTES,
+            &[nyxia_os::PhysicalMapping {
+                va_offset: 0,
+                len: BUF_BYTES,
+                section,
+                section_offset: 0,
+            }],
+        )
+        .expect("map");
+    let base = region.base();
+
+    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        (addr >= base && addr < base + BUF_BYTES).then_some(GuestVirtualAllocation {
+            allocation_base: base,
+            allocation_size: BUF_BYTES,
+            region_base: base,
+            region_size: BUF_BYTES,
+            committed: true,
+            protection: PAGE_READWRITE,
+            is_physical: true,
+        })
+    });
+    let inner = MockHost::new();
+    let mut features = *inner.features();
+    features.max_descriptor_heap_size = 65_536;
+    let host_impl = Arc::new(SubrangeHost {
+        inner,
+        features,
+        fail_large_create: AtomicBool::new(false),
+        imported_ptrs: Mutex::new(std::collections::HashMap::new()),
+        descriptor_writes: Mutex::new(Vec::new()),
+        global_barriers: Mutex::new(Vec::new()),
+        barriers: Mutex::new(Vec::new()),
+    });
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        Some(query),
+        None,
+        Some(Arc::new(DummyPinner)),
+        None,
+        DeviceOrigin::Xbox,
+    );
+    dev.state.descriptors.set_write_tracking(
+        nyxia_os::write_track::default_write_tracker(),
+        crate::heap::WriteTrackingMode::On,
+    );
+
+    // Placed buffer spanning all 4 chunks.
+    let buf_id = host
+        .create_buffer(&BufferDesc::new(BUF_BYTES as u64, BufferUsage::CONSTANT))
+        .expect("placed buf");
+    let placed_guard = dev
+        .state
+        .active_host_imports
+        .try_reserve(base, BUF_BYTES)
+        .expect("reserve placed");
+    placed_guard.used_as(nyxia_os::write_track::DeviceUse::PlacedBuffer);
+    let placed_evicted = Arc::new(AtomicBool::new(false));
+    let evictable: EvictableExternalHostImport =
+        Arc::new(Mutex::new(Some(ExternalHostImportBacking {
+            base: base as u64,
+            size: BUF_BYTES as u64,
+            buf_id,
+            pin: Box::new(DummyPin),
+            range_guard: placed_guard,
+            evicted: Arc::clone(&placed_evicted),
+        })));
+    dev.state
+        .uma_importer
+        .register_evictable_placed_import(Arc::downgrade(&evictable));
+    let res_desc = D3D12_RESOURCE_DESC {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: BUF_BYTES as u64,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_desc: crate::types::DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: crate::types::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        flags: 0,
+    };
+    let placed_res = new_resource_with_evictable_external_host_import_and_importer(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(buf_id),
+        res_desc,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        base as u64,
+        &dev.state.upload_tracker,
+        base,
+        Arc::clone(&evictable),
+        DynamicImportedBacking::new(
+            Arc::clone(&placed_evicted),
+            Some(Arc::clone(&dev.state.uma_importer)),
+        ),
+        Box::new(|| {}),
+    );
+
+    // Placed shader-visible descriptor heap over chunks 0..2 evicts the overlapping placed buffer
+    // import and gets 100% write-tracking coverage (`unwatched_pages == (0, 0)`).
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: (HEAP_BYTES / DESCRIPTOR_HANDLE_INCREMENT) as u32,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let (hr, heap_ptr, _, _) = create_injected_real(
+        &dev,
+        &heap_desc,
+        Some(&IID_ID3D12DESCRIPTOR_HEAP),
+        |_| {
+            Some(DescriptorPlacementExtension {
+                address: base as u64,
+                size: HEAP_BYTES as u64,
+            })
+        },
+        |_, _| true,
+    );
+    assert_eq!(hr, S_OK);
+    assert!(placed_evicted.load(Ordering::SeqCst));
+    // Mirror a placed buffer exceeding the overlap fallback cap: full-range overlap fallback
+    // creation refuses while non-overlapping tail subranges still acquire clamped UMA slabs.
+    host_impl.fail_large_create.store(true, Ordering::Release);
+    assert!(dev.state.active_host_imports.overlaps_excluded(base, CHUNK));
+    assert!(
+        dev.state
+            .active_host_imports
+            .overlaps_excluded(base + CHUNK, CHUNK)
+    );
+    let tracked = nyxia_os::write_track::default_write_tracker()
+        .track(base, HEAP_BYTES)
+        .expect("track heap");
+    let _ = tracked.take().expect("live");
+    assert_eq!(tracked.unwatched_pages(), (0, 0));
+    drop(tracked);
+    let heap_obj = unsafe { crate::heap::ID3D12DescriptorHeap::from_raw(heap_ptr) }.unwrap();
+
+    // Tail subrange `[2*CHUNK .. 3*CHUNK)` re-acquires via a clamped UMA slab without overwriting
+    // `reacquired` (so full-range `try_buffer_handle_fast` stays `Some(Err(()))`).
+    let tail_off = (2 * CHUNK) as u64;
+    let tail_len = CHUNK as u64;
+    let sub =
+        match placed_res
+            .state
+            .inner
+            .resolve_buffer_subrange(tail_off, tail_len, "TestSubrange")
+        {
+            BufferSubrangeResolution::Ready(s) => s,
+            other => panic!("expected Ready subrange, got {other:?}"),
+        };
+    assert_eq!(
+        host_impl
+            .imported_ptrs
+            .lock()
+            .unwrap()
+            .get(&sub.buf_id)
+            .copied(),
+        Some(base + 2 * CHUNK)
+    );
+    assert_eq!(sub.host_offset, 0);
+    assert!(matches!(
+        placed_res.state.inner.try_buffer_handle_fast(),
+        Some(Err(()))
+    ));
+
+    // SRV & UAV on the non-overlapping tail write exact addresses & metadata (no double-offset).
+    let srv_handle = crate::types::D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base };
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: 0,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: tail_off / 16,
+        num_elements_or_mips: 16,
+        structure_byte_stride: 16,
+    };
+    let uav_handle = crate::types::D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: base + DESCRIPTOR_HANDLE_INCREMENT,
+    };
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: 0,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: tail_off / 16,
+        num_elements_or_plane: 16,
+        structure_byte_stride: 16,
+    };
+    host_impl.descriptor_writes.lock().unwrap().clear();
+    unsafe {
+        super::descriptors::dev_create_shader_resource_view(
+            dev.as_void_ptr(),
+            placed_res.as_void_ptr(),
+            &srv_desc,
+            srv_handle,
+        );
+        super::descriptors::dev_create_unordered_access_view(
+            dev.as_void_ptr(),
+            placed_res.as_void_ptr(),
+            std::ptr::null_mut(),
+            &uav_desc,
+            uav_handle,
+        );
+    }
+    let expected_bda = host.buffer_address(sub.buf_id).unwrap();
+    let srv_meta = heap_obj
+        .state
+        .entry
+        .get_buffer_view_meta(0)
+        .expect("srv meta");
+    assert_eq!(srv_meta.guest_va, base as u64 + tail_off);
+    assert_eq!(srv_meta.slab_offset, 0);
+    assert_eq!(srv_meta.guest_host_bda, expected_bda);
+    assert_eq!(srv_meta.size, 256);
+    let uav_meta = heap_obj
+        .state
+        .entry
+        .get_buffer_view_meta(1)
+        .expect("uav meta");
+    assert_eq!(uav_meta.guest_va, base as u64 + tail_off);
+    assert_eq!(uav_meta.slab_offset, 0);
+    assert_eq!(uav_meta.guest_host_bda, expected_bda);
+    assert_eq!(uav_meta.size, 256);
+
+    // ResourceBarrier on the evicted full buffer emits `GlobalBarrier::FULL` on `ImportOverlap`.
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.descriptors),
+        Arc::clone(&dev.state.buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cmdlist");
+    let barrier = D3D12_RESOURCE_BARRIER::transition(
+        placed_res.as_void_ptr(),
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    host_impl.global_barriers.lock().unwrap().clear();
+    host_impl.barriers.lock().unwrap().clear();
+    unsafe {
+        ((*cl.vtbl).resource_barrier)(cl.as_void_ptr(), 1, &barrier);
+    }
+    assert_eq!(
+        *host_impl.global_barriers.lock().unwrap(),
+        vec![GlobalBarrier::FULL]
+    );
+    assert!(host_impl.barriers.lock().unwrap().is_empty());
+
+    // ExecuteIndirect validation rejects cleanly only after subrange resolves without hitting
+    // `import_overlap` (no pipeline bound -> skipped, not import_overlap).
+    let sig = new_command_signature(
+        dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 12,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::Dispatch],
+            root_signature: None,
+        },
+    );
+    let refusals_before = placed_res.state.inner.evicted_refusal_count();
+    unsafe {
+        ((*cl.vtbl).execute_indirect)(
+            cl.as_void_ptr(),
+            sig.as_void_ptr(),
+            1,
+            placed_res.as_void_ptr(),
+            tail_off,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert_eq!(
+        placed_res.state.inner.evicted_refusal_count(),
+        refusals_before
+    );
+
+    // Bounds validation on `resolve_buffer_subrange` rejects OOB/overflow before touching importer.
+    assert!(matches!(
+        placed_res
+            .state
+            .inner
+            .resolve_buffer_subrange(BUF_BYTES as u64 + 1, 16, "TestOob"),
+        BufferSubrangeResolution::Refused(
+            crate::resource::ImportedBackingRefusal::InvalidRangeOrConfig
+        )
+    ));
+    assert!(matches!(
+        placed_res
+            .state
+            .inner
+            .resolve_buffer_subrange(u64::MAX - 4, 16, "TestOverflow"),
+        BufferSubrangeResolution::Refused(
+            crate::resource::ImportedBackingRefusal::InvalidRangeOrConfig
+        )
+    ));
+
+    // `CopyBufferRegion` on the non-overlapping tail succeeds in the `fail_large_create`
+    // fallback-cap regime without incrementing evicted refusals, passing the exact clamped slab
+    // handle with `src.offset == 0` (no double-added offset).
+    let dst_id = host
+        .create_buffer(&BufferDesc::new(
+            256,
+            BufferUsage {
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .expect("dst buf");
+    let dst_desc = D3D12_RESOURCE_DESC {
+        width: 256,
+        ..res_desc
+    };
+    let dst_res = crate::resource::new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(dst_id),
+        dst_desc,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &dev.state.upload_tracker,
+    );
+    let refusals_before_copy = placed_res.state.inner.evicted_refusal_count();
+    unsafe {
+        ((*cl.vtbl).copy_buffer_region)(
+            cl.as_void_ptr(),
+            dst_res.as_void_ptr(),
+            0,
+            placed_res.as_void_ptr(),
+            tail_off,
+            256,
+        );
+    }
+    assert_eq!(
+        placed_res.state.inner.evicted_refusal_count(),
+        refusals_before_copy
+    );
+    assert!(matches!(
+        placed_res.state.inner.try_buffer_handle_fast(),
+        Some(Err(()))
+    ));
+    drop(dst_res);
+
+    // `Map` on the evicted placed buffer overlapping the excluded heap succeeds with the guest VA
+    // in the `fail_large_create` fallback-cap regime (since the guest range is committed-readable).
+    let mut mapped: *mut std::ffi::c_void = 0xDEADusize as *mut std::ffi::c_void;
+    let map_hr = unsafe {
+        ((*placed_res.vtbl).map)(placed_res.as_void_ptr(), 0, std::ptr::null(), &mut mapped)
+    };
+    assert_eq!(map_hr, S_OK);
+    assert_eq!(mapped, base as *mut std::ffi::c_void);
+
+    assert_eq!(release_heap(heap_ptr), 0);
+    drop(sig);
+    drop(cl);
+    drop(placed_res);
     drop(evictable);
     drop(dev);
     memory.free(region).expect("free");

@@ -58,7 +58,8 @@ pub use dual_depth_uav::{
     SubresourceSync,
 };
 pub(crate) use imported_backing::{
-    BufferHandleResolution, DynamicImportedBacking, ResolvedBufferHandle, ScopedTimelineEpoch,
+    BufferHandleResolution, BufferSubrangeResolution, DynamicImportedBacking, ResolvedBufferHandle,
+    ResolvedBufferSubrange, ScopedTimelineEpoch,
 };
 pub use imported_backing::{
     EvictedBufferRefusalSnapshot, ImportedBackingRefusal, snapshot_evicted_buffer_refusals,
