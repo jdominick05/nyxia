@@ -2648,3 +2648,182 @@ fn is_value_wait_satisfied_short_circuits_scheduled_words_without_guest_ram_prob
     assert!(query_calls.load(Ordering::Relaxed) >= 1);
     assert_eq!(counting_pinner.pins.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn queued_signal_and_wait_submit_without_dummy_command_lists() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+
+    let cell = AtomicU64::new(0);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+    let q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let buf = make_buf(&host);
+    let fence_id = host.create_fence(0).expect("fence");
+    let fence = new_fence(Arc::clone(&host), fence_id, 0, None);
+
+    let cl0 = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl0.as_void_ptr(), addr, 7, 1),
+            S_OK
+        );
+    }
+    cl0.state.record_fill_marker_for_test(buf, 0x10);
+    close_cl(&cl0);
+
+    let cl1 = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query),
+        Some(pinner),
+    );
+    cl1.state.record_fill_marker_for_test(buf, 0x20);
+    close_cl(&cl1);
+
+    raw_host.clear_tracking();
+    exec_cl(&q, &cl0);
+    sig_q(&q, &fence, 7);
+    unsafe {
+        assert_eq!(
+            crate::queue::submit::queue_wait(q.as_void_ptr(), fence.as_void_ptr(), 7),
+            S_OK
+        );
+    }
+    exec_cl(&q, &cl1);
+    assert_eq!(scheduler.queued_len_for_test(), 4);
+    assert_eq!(host.fence_value(fence_id).unwrap(), 0);
+
+    // Unblock and drain: Signal and Wait must submit empty command_lists and preserve ordering.
+    cell.store(1, Ordering::Release);
+    scheduler.drain_ready();
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    assert_eq!(host.fence_value(fence_id).unwrap(), 7);
+
+    let calls = raw_host.submit_calls();
+    assert_eq!(calls.len(), 4, "expected [seg0], [signal], [wait], [seg1]");
+    assert_eq!(calls[0].len(), 2, "first submit: [barrier, cl0]");
+    assert!(calls[1].is_empty(), "queued Signal must pass empty lists");
+    assert!(calls[2].is_empty(), "queued Wait must pass empty lists");
+    assert_eq!(calls[3].len(), 1, "fourth submit: [cl1]");
+    // Only the single GlobalBarrier::FULL list for `cl0` was created during drain.
+    assert_eq!(raw_host.created_cmdlists().len(), 1);
+    assert_eq!(
+        raw_host.events(),
+        vec![
+            "global_barrier:FULL",
+            "fill:0x10",
+            "signal:1",
+            "signal:7",
+            "fill:0x20",
+            "signal:2",
+        ]
+    );
+}
+
+#[test]
+fn value_sync_batches_coalesce_respecting_chunk_and_bop_limits() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+
+    let cells: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    let base = cells.as_ptr() as usize;
+    let va_query = make_va_query_for_range(base, 32);
+    let q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let buf = make_buf(&host);
+
+    // Hold the queue head blocked so all 66 segments enqueue together before draining.
+    let head_cl = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(head_cl.as_void_ptr(), base, 7, 1),
+            S_OK
+        );
+    }
+    head_cl.state.record_fill_marker_for_test(buf, 0x00);
+    close_cl(&head_cl);
+    exec_cl(&q, &head_cl);
+
+    let mut extra_cls = Vec::with_capacity(65);
+    for i in 1..=65u32 {
+        let cl = make_cmdlist(
+            &host,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Some(va_query.clone()),
+            Some(Arc::clone(&pinner)),
+        );
+        cl.state.record_fill_marker_for_test(buf, i);
+        // Attach independent BOP writes to distinct addresses (none watched by later segments)
+        // to exercise batched `note_bop_writes_scheduled` inside one `HostGpu::submit`.
+        if i <= 3 {
+            let target = base + (i as usize) * 8;
+            unsafe {
+                assert_eq!(
+                    xbox_cmdlist_ext_slot_72(cl.as_void_ptr(), target, (100 + i) as usize, 0),
+                    S_OK
+                );
+            }
+        }
+        close_cl(&cl);
+        exec_cl(&q, &cl);
+        extra_cls.push(cl);
+    }
+    assert_eq!(scheduler.queued_len_for_test(), 66);
+
+    raw_host.clear_tracking();
+    cells[0].store(1, Ordering::Release);
+    scheduler.drain_ready();
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+
+    // 66 ready segments coalesce into [64 segments (+1 barrier = 65 ids), 2 segments].
+    let calls = raw_host.submit_calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "expected 66 segments to coalesce into 2 submits"
+    );
+    assert_eq!(calls[0].len(), 65, "first batch: 1 barrier + 64 segments");
+    assert_eq!(calls[1].len(), 2, "second batch: remaining 2 segments");
+
+    // Join completion worker and verify every batched BOP write materialized into guest RAM and
+    // retired its `scheduled_words` entry cleanly.
+    drop(q);
+    for i in 1..=3usize {
+        assert_eq!(cells[i].load(Ordering::Acquire), 100 + i as u64);
+        assert_eq!(
+            scheduler.scheduled_word_for_test((base + i * 8) as u64),
+            None
+        );
+    }
+}

@@ -48,6 +48,7 @@ use crate::rt_control::RtTimestampCollector;
 use crate::types::D3D12_COMMAND_QUEUE_DESC;
 
 use super::MAX_POOLED_SYNC_CMDLISTS;
+use super::chunks::SUBMIT_CHUNK_MAX_SEGMENTS;
 use super::completion::{
     CompletionWorkItem, DeferredBufferRetire, QueueCompletionWorker, QueueTimeline, QueuedBopWrite,
     QueuedGuestUmaCopy, QueuedQueryResolve, ScratchBufferReaper,
@@ -62,10 +63,6 @@ use super::diag::{
 pub(crate) const DEFAULT_SAFETY_VALVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MAX_SAFETY_VALVE_WARNINGS: u32 = 8;
-
-/// Maximum number of consecutive ready segments from one queue FIFO coalesced into a single
-/// batched `HostGpu::submit` call.
-const MAX_BATCH_SEGMENTS: usize = 64;
 
 static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -155,18 +152,42 @@ fn push_bop_words(out: &mut Vec<u64>, writes: &[PendingBottomOfPipeWrite]) {
     }
 }
 
+fn wait_watches_any_bop_write(wait: PendingValueWait, writes: &[PendingBottomOfPipeWrite]) -> bool {
+    let wait_hi = wait.is_64.then(|| wait.address.wrapping_add(4));
+    for &write in writes {
+        match write {
+            PendingBottomOfPipeWrite::U32 { address, .. } => {
+                if address != 0
+                    && address.is_multiple_of(4)
+                    && (address == wait.address || wait_hi == Some(address))
+                {
+                    return true;
+                }
+            }
+            PendingBottomOfPipeWrite::U64 { address, .. } => {
+                if address != 0 && address.is_multiple_of(8) {
+                    let hi = address.wrapping_add(4);
+                    if address == wait.address
+                        || hi == wait.address
+                        || wait_hi == Some(address)
+                        || wait_hi == Some(hi)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn bop_writes_touch_other_blocked_head(
     all_queues: &BTreeMap<u64, VecDeque<QueuedWork>>,
     scheduled_words: &HashMap<u64, (u32, u64)>,
     exclude_queue: u64,
     writes: &[PendingBottomOfPipeWrite],
 ) -> bool {
-    if writes.is_empty() {
-        return false;
-    }
-    let mut touched = Vec::with_capacity(writes.len().saturating_mul(2));
-    push_bop_words(&mut touched, writes);
-    if touched.is_empty() {
+    if writes.is_empty() || all_queues.len() <= 1 {
         return false;
     }
     for (&other_qid, other_fifo) in all_queues {
@@ -178,7 +199,7 @@ fn bop_writes_touch_other_blocked_head(
             && other_seg
                 .value_waits
                 .iter()
-                .any(|&w| wait_watches_any_word(w, &touched))
+                .any(|&w| wait_watches_any_bop_write(w, writes))
             && !head.is_ready(other_qid, all_queues, scheduled_words)
         {
             return true;
@@ -1049,9 +1070,20 @@ impl ValueSyncScheduler {
                                 qid,
                                 &first_seg.bop_writes,
                             );
-                            push_bop_words(&mut batch_bop_words, &first_seg.bop_writes);
+                            let next_is_segment = st.queues.get(&qid).is_some_and(|fifo| {
+                                matches!(
+                                    fifo.front().map(|w| &w.kind),
+                                    Some(QueuedWorkKind::Segment(_))
+                                )
+                            });
+                            if !stop_after && next_is_segment {
+                                push_bop_words(&mut batch_bop_words, &first_seg.bop_writes);
+                            }
                             let mut batch = vec![first_seg];
-                            while !stop_after && batch.len() < MAX_BATCH_SEGMENTS {
+                            while !stop_after
+                                && next_is_segment
+                                && batch.len() < SUBMIT_CHUNK_MAX_SEGMENTS
+                            {
                                 let can_take = {
                                     let st_ref = &st;
                                     let Some(fifo) = st_ref.queues.get(&qid) else {
@@ -1106,7 +1138,16 @@ impl ValueSyncScheduler {
                                     qid,
                                     &next_seg.bop_writes,
                                 );
-                                push_bop_words(&mut batch_bop_words, &next_seg.bop_writes);
+                                if !stop_after
+                                    && st.queues.get(&qid).is_some_and(|fifo| {
+                                        matches!(
+                                            fifo.front().map(|w| &w.kind),
+                                            Some(QueuedWorkKind::Segment(_))
+                                        )
+                                    })
+                                {
+                                    push_bop_words(&mut batch_bop_words, &next_seg.bop_writes);
+                                }
                                 batch.push(next_seg);
                             }
                             self.queued_count.fetch_sub(batch.len(), Ordering::AcqRel);
@@ -1264,8 +1305,14 @@ fn execute_queued_segment_batch(
     scheduler: &ValueSyncScheduler,
 ) -> Option<(QueueSubmitContext, Arc<ScratchBufferReaper>)> {
     let mut entries: Vec<(DeferredSegment, CommandListId)> = Vec::with_capacity(batch.len());
+    let mut waited_count = 0usize;
+    let mut total_bop_writes = 0usize;
     for mut seg in batch {
         if let Some(cmd_id) = seg.cmd_id.take() {
+            if !seg.value_waits.is_empty() {
+                waited_count += 1;
+            }
+            total_bop_writes = total_bop_writes.saturating_add(seg.bop_writes.len());
             entries.push((seg, cmd_id));
         }
     }
@@ -1283,8 +1330,8 @@ fn execute_queued_segment_batch(
     // Acquire a distinct pooled barrier command list immediately before each segment that carried
     // value waits so prior GPU writes from producing queues are guaranteed cache-visible on the
     // host queue (never reusing one `CommandListId` twice inside a single `SubmitDesc`).
-    let mut barrier_cmds: Vec<CommandListId> = Vec::new();
-    let mut ids: Vec<CommandListId> = Vec::with_capacity(entries.len());
+    let mut barrier_cmds: Vec<CommandListId> = Vec::with_capacity(waited_count);
+    let mut ids: Vec<CommandListId> = Vec::with_capacity(entries.len() + waited_count);
     for (seg, seg_cmd) in &entries {
         if !seg.value_waits.is_empty()
             && let Ok(cmd) = ctx.acquire_sync_cmdlist()
@@ -1358,17 +1405,59 @@ fn execute_queued_segment_batch(
         .map(|sa| sa.read_reconcile_gate());
 
     // Count unique lists in this batch for diagnostics and to know accurately which lists will
-    // reach `remaining_segments == 0` when this batch submits.
-    let mut shared_counts: Vec<(usize, &SharedListSubmissionMeta, usize)> = Vec::new();
-    for (seg, _) in &entries {
-        let ptr = Arc::as_ptr(&seg.shared) as usize;
-        if let Some((_, _, count)) = shared_counts.iter_mut().find(|(p, _, _)| *p == ptr) {
-            *count += 1;
-        } else {
-            shared_counts.push((ptr, &seg.shared, 1));
+    // reach `remaining_segments == 0` when this batch submits. Avoid allocating when only one
+    // segment is present.
+    let shared_completes_list = |shared: &SharedListSubmissionMeta| -> bool {
+        let may_need_deferred_retire = shared
+            .cl_for_epoch_and_scratch
+            .as_ref()
+            .is_some_and(|cl| cl.state.has_deferred_reset_buffers_for_worker());
+        may_need_deferred_retire
+            || !shared
+                .pending_rbs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+            || !shared
+                .pending_uma_copies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+            || !shared
+                .pending_query_resolves
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+    };
+    let (batch_list_count, may_need_worker) = if entries.len() == 1 {
+        let shared = &entries[0].0.shared;
+        let need_worker = total_bop_writes > 0
+            || (1 >= shared.remaining_segments.load(Ordering::Acquire)
+                && shared_completes_list(shared));
+        (1u32, need_worker)
+    } else {
+        let mut shared_counts: Vec<(usize, &SharedListSubmissionMeta, usize)> = Vec::new();
+        for (seg, _) in &entries {
+            let ptr = Arc::as_ptr(&seg.shared) as usize;
+            if let Some((_, _, count)) = shared_counts.iter_mut().find(|(p, _, _)| *p == ptr) {
+                *count += 1;
+            } else {
+                shared_counts.push((ptr, &seg.shared, 1));
+            }
         }
-    }
-    let batch_list_count = shared_counts.len() as u32;
+        let mut need_worker = total_bop_writes > 0;
+        if !need_worker {
+            for &(_, shared, batch_count) in &shared_counts {
+                if batch_count >= shared.remaining_segments.load(Ordering::Acquire)
+                    && shared_completes_list(shared)
+                {
+                    need_worker = true;
+                    break;
+                }
+            }
+        }
+        (shared_counts.len() as u32, need_worker)
+    };
 
     let mut tl_guard = ctx.timeline.lock().unwrap_or_else(|p| p.into_inner());
     if tl_guard.is_none() {
@@ -1434,39 +1523,6 @@ fn execute_queued_segment_batch(
         return None;
     }
 
-    let mut may_need_worker = entries.iter().any(|(seg, _)| !seg.bop_writes.is_empty());
-    if !may_need_worker {
-        for &(_, shared, batch_count) in &shared_counts {
-            let completes_list = batch_count >= shared.remaining_segments.load(Ordering::Acquire);
-            if !completes_list {
-                continue;
-            }
-            let may_need_deferred_retire = shared
-                .cl_for_epoch_and_scratch
-                .as_ref()
-                .is_some_and(|cl| cl.state.has_deferred_reset_buffers_for_worker());
-            if may_need_deferred_retire
-                || !shared
-                    .pending_rbs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .is_empty()
-                || !shared
-                    .pending_uma_copies
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .is_empty()
-                || !shared
-                    .pending_query_resolves
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .is_empty()
-            {
-                may_need_worker = true;
-                break;
-            }
-        }
-    }
     if may_need_worker && tl.worker.is_none() {
         match QueueCompletionWorker::new(&tl.reaper, &ctx.writes.own) {
             Ok(w) => tl.worker = Some(w),
@@ -1526,9 +1582,21 @@ fn execute_queued_segment_batch(
 
             let mut all_uma_copies: Vec<QueuedGuestUmaCopy> = Vec::new();
             let mut all_query_resolves: Vec<QueuedQueryResolve> = Vec::new();
-            let mut all_bops: Vec<QueuedBopWrite> = Vec::new();
+            let mut all_bops: Vec<QueuedBopWrite> = Vec::with_capacity(total_bop_writes);
             let mut all_deferred_retires: Vec<DeferredBufferRetire> = Vec::new();
             let mut any_shared_readbacks = false;
+
+            let batch_bop_gens = if total_bop_writes > 0 {
+                let mut combined_bops: Vec<PendingBottomOfPipeWrite> =
+                    Vec::with_capacity(total_bop_writes);
+                for (seg, _) in &entries {
+                    combined_bops.extend_from_slice(&seg.bop_writes);
+                }
+                scheduler.note_bop_writes_scheduled(&combined_bops)
+            } else {
+                Vec::new()
+            };
+            let mut bop_gen_offset = 0usize;
 
             for (mut seg, _) in entries {
                 let (pending_rbs, pending_uma_copies, pending_query_resolves, deferred_retire) =
@@ -1548,16 +1616,20 @@ fn execute_queued_segment_batch(
                 if let Some(ret) = deferred_retire {
                     all_deferred_retires.push(ret);
                 }
-                let scheduled = std::mem::take(&mut seg.bop_writes);
-                let gens = scheduler.note_bop_writes_scheduled(&scheduled);
-                all_bops.extend(scheduled.into_iter().zip(gens).map(|(write, bop_gen)| {
-                    QueuedBopWrite {
-                        write,
-                        pinner: seg.pinner.clone(),
-                        bop_gen,
-                        scheduler: seg.scheduler_weak.clone(),
-                    }
-                }));
+                if !seg.bop_writes.is_empty() {
+                    let scheduled = std::mem::take(&mut seg.bop_writes);
+                    let end = bop_gen_offset + scheduled.len();
+                    let gens = &batch_bop_gens[bop_gen_offset..end];
+                    bop_gen_offset = end;
+                    all_bops.extend(scheduled.into_iter().zip(gens.iter().copied()).map(
+                        |(write, bop_gen)| QueuedBopWrite {
+                            write,
+                            pinner: seg.pinner.clone(),
+                            bop_gen,
+                            scheduler: seg.scheduler_weak.clone(),
+                        },
+                    ));
+                }
             }
 
             let needs_worker = !all_bops.is_empty()
@@ -1624,53 +1696,25 @@ fn execute_queued_segment_batch(
 }
 
 fn execute_queued_signal(ctx: &QueueSubmitContext, fence: &ID3D12Fence, value: u64) {
-    let cmd = match ctx.acquire_sync_cmdlist() {
-        Ok(cmd) => cmd,
+    fence.state.hold_until(value, ctx.writes.ahead());
+    match ctx
+        .host
+        .submit(&SubmitDesc::new(&[]).signalling(fence.state.id, value))
+    {
+        Ok(()) => {
+            fence.state.notify_gpu_signal(value);
+            trace_queue_submit_ok(QueueDiagOperation::Signal, ctx.desc, 0, 0, Some(value));
+        }
         Err(error) => {
             if ctx.refused_by_quiet_exit(&error) {
                 return;
             }
             report_queue_diag_failure(
                 QueueDiagOperation::Signal,
-                QueueDiagStage::CreateCommandList,
+                QueueDiagStage::Submit,
                 ctx.desc,
                 0,
                 0,
-                Some(value),
-                None,
-                &error,
-            );
-            return;
-        }
-    };
-    fence.state.hold_until(value, ctx.writes.ahead());
-    let res = (|| {
-        ctx.host
-            .begin_command_list(cmd)
-            .map_err(|error| (QueueDiagStage::BeginCommandList, error))?;
-        ctx.host
-            .end_command_list(cmd)
-            .map_err(|error| (QueueDiagStage::EndCommandList, error))?;
-        ctx.host
-            .submit(&SubmitDesc::new(&[cmd]).signalling(fence.state.id, value))
-            .map_err(|error| (QueueDiagStage::Submit, error))
-    })();
-    ctx.release_sync_cmdlist(cmd, res.is_ok());
-    match res {
-        Ok(()) => {
-            fence.state.notify_gpu_signal(value);
-            trace_queue_submit_ok(QueueDiagOperation::Signal, ctx.desc, 1, 1, Some(value));
-        }
-        Err((stage, error)) => {
-            if ctx.refused_by_quiet_exit(&error) {
-                return;
-            }
-            report_queue_diag_failure(
-                QueueDiagOperation::Signal,
-                stage,
-                ctx.desc,
-                1,
-                1,
                 Some(value),
                 None,
                 &error,
@@ -1681,52 +1725,24 @@ fn execute_queued_signal(ctx: &QueueSubmitContext, fence: &ID3D12Fence, value: u
 }
 
 fn execute_queued_wait(ctx: &QueueSubmitContext, fence: &ID3D12Fence, value: u64) {
-    let cmd = match ctx.acquire_sync_cmdlist() {
-        Ok(cmd) => cmd,
+    match ctx
+        .host
+        .submit(&SubmitDesc::new(&[]).waiting_on(fence.state.id, value))
+    {
+        Ok(()) => {
+            ctx.writes.inherit(fence.state.writes_before(value));
+            trace_queue_submit_ok(QueueDiagOperation::Wait, ctx.desc, 0, 0, Some(value));
+        }
         Err(error) => {
             if ctx.refused_by_quiet_exit(&error) {
                 return;
             }
             report_queue_diag_failure(
                 QueueDiagOperation::Wait,
-                QueueDiagStage::CreateCommandList,
+                QueueDiagStage::Submit,
                 ctx.desc,
                 0,
                 0,
-                Some(value),
-                None,
-                &error,
-            );
-            return;
-        }
-    };
-    let res = (|| {
-        ctx.host
-            .begin_command_list(cmd)
-            .map_err(|error| (QueueDiagStage::BeginCommandList, error))?;
-        ctx.host
-            .end_command_list(cmd)
-            .map_err(|error| (QueueDiagStage::EndCommandList, error))?;
-        ctx.host
-            .submit(&SubmitDesc::new(&[cmd]).waiting_on(fence.state.id, value))
-            .map_err(|error| (QueueDiagStage::Submit, error))
-    })();
-    ctx.release_sync_cmdlist(cmd, res.is_ok());
-    match res {
-        Ok(()) => {
-            ctx.writes.inherit(fence.state.writes_before(value));
-            trace_queue_submit_ok(QueueDiagOperation::Wait, ctx.desc, 1, 1, Some(value));
-        }
-        Err((stage, error)) => {
-            if ctx.refused_by_quiet_exit(&error) {
-                return;
-            }
-            report_queue_diag_failure(
-                QueueDiagOperation::Wait,
-                stage,
-                ctx.desc,
-                1,
-                1,
                 Some(value),
                 None,
                 &error,
