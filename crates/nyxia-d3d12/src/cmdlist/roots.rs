@@ -169,10 +169,10 @@ pub fn snapshot_same_root_signature_sets() -> SameRootSignatureSets {
 /// <https://learn.microsoft.com/windows/win32/direct3d12/using-a-root-signature#command-list-semantic>
 fn set_root_signature(
     phase: &mut PhaseRootState,
-    parameters: &[RootParamMeta],
+    parameters: &Arc<Vec<RootParamMeta>>,
     kept: &std::sync::atomic::AtomicU64,
 ) {
-    if phase.is_same_signature(parameters) {
+    if phase.is_same_signature_arc(parameters) {
         if phase.has_bindings() {
             kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -181,6 +181,7 @@ fn set_root_signature(
     phase.clear();
     phase.bound = true;
     phase.params.extend_from_slice(parameters);
+    phase.params_arc = Some(Arc::clone(parameters));
     phase.mark_all_dirty();
 }
 
@@ -201,7 +202,11 @@ pub(super) unsafe extern "win64" fn cmd_set_compute_root_signature(this: *mut c_
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    set_root_signature(&mut rec.compute_root, &rs.state.parameters, &COMPUTE_REBINDS);
+    set_root_signature(
+        &mut rec.compute_root,
+        &rs.state.interned_parameters,
+        &COMPUTE_REBINDS,
+    );
     rec.bound_va_table_state = None;
     crate::trace::trace_cmdlist_set_root_signature("SetComputeRootSignature", param_count);
 }
@@ -224,7 +229,11 @@ pub(super) unsafe extern "win64" fn cmd_set_graphics_root_signature(this: *mut c
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    set_root_signature(&mut rec.graphics_root, &rs.state.parameters, &GRAPHICS_REBINDS);
+    set_root_signature(
+        &mut rec.graphics_root,
+        &rs.state.interned_parameters,
+        &GRAPHICS_REBINDS,
+    );
     crate::trace::trace_cmdlist_set_root_signature("SetGraphicsRootSignature", param_count);
 }
 }

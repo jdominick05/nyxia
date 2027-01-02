@@ -15,7 +15,7 @@ use crate::com::{
 };
 use crate::host_handle::{DeferredHostHandleReaper, OwnedComputePipeline, OwnedRootSignature};
 use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
-use crate::root_sig::RootParamMeta;
+use crate::root_sig::{RootParamMeta, intern_root_param_meta};
 
 use super::{
     ComputeSpirvMeta, GraphicsPipelineTemplate, GraphicsSpirvMeta, ID3D12PipelineStateVtbl,
@@ -534,7 +534,7 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             host,
             kind: PipelineKind::Compute(template),
             owned_root_signature,
-            root_params: Some(Arc::new(root_params)),
+            root_params: Some(intern_root_param_meta(root_params)),
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
             uses_directly_indexed_heap,
@@ -679,7 +679,7 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             host,
             kind: PipelineKind::Graphics(template),
             owned_root_signature,
-            root_params: Some(Arc::new(root_params)),
+            root_params: Some(intern_root_param_meta(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
             uses_directly_indexed_heap,
@@ -825,7 +825,7 @@ fn new_mesh_pipeline_with_flags(
             host,
             kind: PipelineKind::Mesh(mesh),
             owned_root_signature,
-            root_params: Some(Arc::new(root_params)),
+            root_params: Some(intern_root_param_meta(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
             uses_directly_indexed_heap,

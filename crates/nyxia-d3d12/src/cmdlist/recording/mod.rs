@@ -373,6 +373,9 @@ pub(super) struct GuestExtentBindMeta {
 pub(super) struct PhaseRootState {
     pub(super) bound: bool,
     pub(super) params: Vec<RootParamMeta>,
+    /// Canonical interned copy of `params` when set via `Set*RootSignature`, enabling O(1)
+    /// `Arc::ptr_eq` in [`Self::is_same_signature_arc`].
+    pub(super) params_arc: Option<Arc<Vec<RootParamMeta>>>,
     /// Root-signature parameters from the currently bound PSO for this phase, when known.
     ///
     /// Preserved across `Set*RootSignature` (`clear`), cleared on `Reset`, `ClearState`, or
@@ -521,6 +524,20 @@ impl PhaseRootState {
         self.bound && self.params == parameters
     }
 
+    /// Variant of [`Self::is_same_signature`] with an O(1) `Arc::ptr_eq` fast path for canonically
+    /// interned root-signature parameter lists.
+    pub(super) fn is_same_signature_arc(&self, parameters: &Arc<Vec<RootParamMeta>>) -> bool {
+        if !self.bound {
+            return false;
+        }
+        if let Some(current) = &self.params_arc
+            && Arc::ptr_eq(current, parameters)
+        {
+            return true;
+        }
+        self.params == **parameters
+    }
+
     /// Whether this phase's active root signature or bound PSO can directly index a
     /// shader-visible descriptor heap (`ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]`),
     /// or lacks known PSO root-signature metadata so a full heap scan is required for soundness.
@@ -549,6 +566,7 @@ impl PhaseRootState {
     pub(super) fn clear(&mut self) {
         self.bound = false;
         self.params.clear();
+        self.params_arc = None;
         self.constants.clear();
         self.descriptors.clear();
         self.descriptor_guest_vas.clear();
@@ -1851,5 +1869,74 @@ impl BoundGraphicsPso {
 
     pub(super) fn is_mesh(&self) -> bool {
         matches!(self, Self::Mesh(_))
+    }
+}
+
+#[cfg(test)]
+mod root_param_intern_tests {
+    use super::*;
+    use crate::root_sig::intern_root_param_meta;
+    use gantry_host_api::pipeline::TableRange;
+
+    fn sample_layout(count: u32) -> Vec<RootParamMeta> {
+        vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, count)],
+            },
+        ]
+    }
+
+    #[test]
+    fn sync_pso_params_interned_identical_layouts_do_not_dirty_or_bump_refcount() {
+        let mut phase = PhaseRootState::default();
+        let a = intern_root_param_meta(sample_layout(8));
+        let b = intern_root_param_meta(sample_layout(8));
+        let other = intern_root_param_meta(sample_layout(16));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &other));
+
+        phase.sync_pso_params(&Some(Arc::clone(&a)));
+        assert!(phase.is_dirty());
+        phase.clear_dirty();
+
+        let next = Some(b);
+        let count_before = Arc::strong_count(&a);
+        phase.sync_pso_params(&next);
+        assert!(!phase.is_dirty());
+        assert_eq!(Arc::strong_count(&a), count_before);
+        assert!(Arc::ptr_eq(phase.pso_params.as_ref().unwrap(), &a));
+        drop(next);
+
+        phase.sync_pso_params(&Some(Arc::clone(&other)));
+        assert!(phase.is_dirty());
+        assert!(Arc::ptr_eq(phase.pso_params.as_ref().unwrap(), &other));
+    }
+
+    #[test]
+    fn is_same_signature_arc_uses_ptr_eq_and_clears_cleanly() {
+        let mut phase = PhaseRootState::default();
+        let a = intern_root_param_meta(sample_layout(4));
+        let b = intern_root_param_meta(sample_layout(4));
+        let other = intern_root_param_meta(sample_layout(8));
+        assert!(!phase.is_same_signature_arc(&a));
+
+        phase.bound = true;
+        phase.params = sample_layout(4);
+        assert!(phase.is_same_signature_arc(&a));
+
+        phase.params_arc = Some(Arc::clone(&a));
+        assert!(phase.is_same_signature_arc(&b));
+        assert!(!phase.is_same_signature_arc(&other));
+
+        phase.clear();
+        assert!(phase.params_arc.is_none());
+        assert!(!phase.is_same_signature_arc(&a));
     }
 }
