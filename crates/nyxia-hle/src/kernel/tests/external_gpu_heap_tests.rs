@@ -558,7 +558,6 @@ fn rebar_eligibility_mode_parse_and_routing() {
         assert!(delta.total_calls >= 2);
         assert!(delta.mem_large_pages_calls >= 1);
         assert!(delta.commit_plain_calls >= 2);
-        assert_eq!(delta.rebar_eligible_calls, 0);
         assert_eq!(alloc.alloc_count(), 0);
     }
 

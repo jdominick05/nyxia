@@ -61,7 +61,10 @@ pub struct XMemVirtualAllocStatsSnapshot {
     pub mem_title_bytes: u64,
     pub commit_plain_calls: u64,
     pub commit_plain_bytes: u64,
+    /// Calls eligible under the active [`crate::kernel::RebarEligibilityMode`] before allocator
+    /// installation, minimum-slab, budget, VA-ceiling, or headroom filtering.
     pub rebar_eligible_calls: u64,
+    /// Bytes requested across [`Self::rebar_eligible_calls`].
     pub rebar_eligible_bytes: u64,
 }
 

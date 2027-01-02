@@ -59,6 +59,7 @@ pub struct CliLaunchState {
     baseline_dstorage: nyxia_hle::dstorage::DStorageTelemetrySnapshot,
     baseline_d3d12_telemetry: nyxia_d3d12::trace::D3D12TelemetrySummary,
     baseline_shadow_ownership: nyxia_d3d12::ShadowOwnershipTelemetry,
+    baseline_xmem_flags: nyxia_hle::XMemVirtualAllocStatsSnapshot,
     frame_time_tracker: Option<Arc<crate::boot_summary::FrameTimeStatsTracker>>,
     debug_view: Option<Arc<crate::debug_channel::DebugSessionView>>,
     debug_server: Option<crate::debug_channel::DebugChannelServer>,
@@ -134,6 +135,7 @@ impl CliLaunchState {
             baseline_dstorage: nyxia_hle::dstorage::dstorage_telemetry_snapshot(),
             baseline_d3d12_telemetry: nyxia_d3d12::trace::snapshot_global_d3d12_telemetry_summary(),
             baseline_shadow_ownership: nyxia_d3d12::snapshot_global_shadow_ownership_telemetry(),
+            baseline_xmem_flags: nyxia_hle::xmem_virtual_alloc_stats(),
             frame_time_tracker,
             debug_view: None,
             debug_server: None,
@@ -822,7 +824,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             d3d12_trace_enabled,
         );
         emit_xmem_flags_stderr(
-            nyxia_hle::xmem_virtual_alloc_stats(),
+            nyxia_hle::xmem_virtual_alloc_stats().saturating_sub(cli_state.baseline_xmem_flags),
             rebar_telemetry.rebar_allocator,
             rebar_telemetry.shadow_slabs_by_origin,
             d3d12_trace_enabled,
