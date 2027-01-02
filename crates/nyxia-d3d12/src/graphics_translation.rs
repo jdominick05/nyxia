@@ -34,7 +34,9 @@ use crate::device::{
 };
 use crate::host_handle::OwnedRootSignature;
 use crate::mem_ledger::PendingBlobCharge;
-use crate::pipeline::{GraphicsSpirvMeta, parse_graphics_spirv_meta_with_roots};
+use crate::pipeline::{
+    GraphicsSpirvMeta, parse_graphics_spirv_meta_with_roots, parse_spirv_uses_directly_indexed_heap,
+};
 use crate::root_sig::NyrsRootSignature;
 use crate::root_sig_host::{STAGE_ROOT_OVERLAP_REFUSAL_ERROR, prepare_root_sig_for_stage};
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
@@ -83,6 +85,9 @@ pub struct ResolvedGraphics {
     /// BDA/PSB guard flags over both stages; `None` only for templates wrapping caller-supplied
     /// words, whose COM object scans them instead.
     pub meta: Option<GraphicsSpirvMeta>,
+    /// Whether any stage of this graphics pipeline may read a `ResourceHeap`/`SamplerHeap`
+    /// push-constant member. `None` only for born-resolved templates.
+    pub uses_directly_indexed_heap: Option<bool>,
     /// `true` when the vertex translation was served from the shader cache.
     pub vs_cache_hit: bool,
     /// `true` when the pixel translation was served from the shader cache (`false` when absent).
@@ -576,6 +581,8 @@ pub(crate) fn translate_graphics_with_stage(
 
     let meta =
         parse_graphics_spirv_meta_with_roots(&[&vs_words, &ps_words], Some(&rs_meta.parameters));
+    let uses_directly_indexed_heap =
+        parse_spirv_uses_directly_indexed_heap(&[&vs_words, &ps_words], Some(&rs_meta.parameters));
     Ok(ResolvedGraphics {
         root_signature: effective_root_signature,
         owned_root_signature: augmented_root_signature.or_else(|| base_owner.cloned()),
@@ -584,6 +591,7 @@ pub(crate) fn translate_graphics_with_stage(
         vs_subgroup_size,
         ps_subgroup_size,
         meta: Some(meta),
+        uses_directly_indexed_heap: Some(uses_directly_indexed_heap),
         vs_cache_hit,
         ps_cache_hit,
         vs_duration_us,

@@ -481,6 +481,7 @@ impl GraphicsPipelineTemplate {
             vs_subgroup_size: vertex_subgroup_size,
             ps_subgroup_size: fragment_subgroup_size,
             meta: None,
+            uses_directly_indexed_heap: None,
             vs_cache_hit: false,
             ps_cache_hit: false,
             vs_duration_us: None,
@@ -618,6 +619,13 @@ impl GraphicsPipelineTemplate {
     #[must_use]
     pub fn resolved_meta(&self) -> Option<GraphicsSpirvMeta> {
         self.resolved().and_then(|r| r.meta)
+    }
+
+    /// Whether any stage of this resolved graphics pipeline may read a `ResourceHeap`/`SamplerHeap`
+    /// push-constant member. `None` before translation and for born-resolved templates.
+    #[must_use]
+    pub fn resolved_uses_directly_indexed_heap(&self) -> Option<bool> {
+        self.resolved().and_then(|r| r.uses_directly_indexed_heap)
     }
 
     /// Exact failing stage recorded when translation failed (`None` if no translation failure).

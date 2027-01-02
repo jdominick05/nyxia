@@ -20,7 +20,8 @@ use crate::root_sig::RootParamMeta;
 use super::{
     ComputeSpirvMeta, GraphicsPipelineTemplate, GraphicsSpirvMeta, ID3D12PipelineStateVtbl,
     IndirectVaRootDesc, PipelineKind, RootConstShiftedVa, RootConstVaPair, UnavailablePsoInfo,
-    parse_graphics_spirv_meta_with_roots, sanitize_workgroup_size, scan_mutating_va_sources,
+    parse_graphics_spirv_meta_with_roots, parse_spirv_uses_directly_indexed_heap,
+    sanitize_workgroup_size, scan_mutating_va_sources,
 };
 
 /// Inner state of `ID3D12PipelineState`.
@@ -53,6 +54,10 @@ pub struct PipelineState {
     /// Whether the pipeline (compute, vertex, or fragment stage) converts unrooted addresses to
     /// `PhysicalStorageBuffer` (`5349`).
     pub(crate) uses_unrooted_bda: bool,
+    /// Whether any stage reachable from the entry point may read a `ResourceHeap` or `SamplerHeap`
+    /// push-constant member. Defaults conservatively to `true` when metadata or root-parameter
+    /// layout is unavailable.
+    pub(crate) uses_directly_indexed_heap: bool,
     /// Whether this compute pipeline is structurally proven guarded by the `#934`/`#935` VA->BDA
     /// translation helper and requires host VA-table synchronization and root-constant binding.
     pub(crate) uses_va_translated_bda: bool,
@@ -247,6 +252,25 @@ impl PipelineState {
         }
     }
 
+    /// Whether any stage reachable from the entry point may read a `ResourceHeap` or `SamplerHeap`
+    /// push-constant member. Prefers the template's resolved flag (for deferred Xbox PSOs) and
+    /// falls back to the flag stored on this COM object (conservatively `true` when unknown).
+    #[must_use]
+    pub(crate) fn uses_directly_indexed_heap(&self) -> bool {
+        match &self.kind {
+            PipelineKind::Compute(template) => template
+                .resolved_uses_directly_indexed_heap()
+                .unwrap_or(self.uses_directly_indexed_heap),
+            PipelineKind::Graphics(template) => template
+                .resolved_uses_directly_indexed_heap()
+                .unwrap_or(self.uses_directly_indexed_heap),
+            PipelineKind::Mesh(template) => template
+                .resolved_uses_directly_indexed_heap()
+                .unwrap_or(self.uses_directly_indexed_heap),
+            PipelineKind::Unavailable(_) => self.uses_directly_indexed_heap,
+        }
+    }
+
     /// BDA/PSB guard flags to apply when this graphics-family PSO is bound.
     ///
     /// A graphics or mesh template that translated its own shaders (eagerly, or lazily on
@@ -366,6 +390,7 @@ pub fn new_compute_pipeline_with_meta(
             root_params: None,
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_directly_indexed_heap: true,
             uses_va_translated_bda: meta.uses_va_translated_bda,
             uses_bvh_software_traversal: meta.uses_va_translated_bda
                 && meta.uses_bvh_software_traversal,
@@ -472,6 +497,14 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             meta.mutating_va_translated,
         );
     let owned_root_signature = template.owned_root_signature.clone();
+    let uses_directly_indexed_heap = template
+        .resolved_uses_directly_indexed_heap()
+        .unwrap_or_else(|| match template.cs_words() {
+            Some(words) if !words.is_empty() => {
+                parse_spirv_uses_directly_indexed_heap(&[&words], Some(&root_params))
+            }
+            _ => true,
+        });
     let (mutating_root_const_va_pairs, mutating_root_const_shifted_vas, mutating_indirect_va_descs) =
         if let (Some(pairs), Some(shifted), Some(descs)) = (
             template.resolved_mutating_root_const_va_pairs(),
@@ -504,6 +537,7 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_directly_indexed_heap,
             uses_va_translated_bda: meta.uses_va_translated_bda,
             uses_bvh_software_traversal: meta.uses_va_translated_bda
                 && meta.uses_bvh_software_traversal,
@@ -560,6 +594,7 @@ pub fn new_graphics_pipeline(
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_directly_indexed_heap: true,
             uses_va_translated_bda: false,
             uses_bvh_software_traversal: false,
             compute_shader_digest_override: None,
@@ -602,18 +637,30 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
     // A template that translated its own shaders already carries its scanned flags; a deferred
     // (pending) template keeps `false` placeholders here because `SetPipelineState` reads the
     // resolved flags back from the template (`PipelineState::graphics_guard_flags`).
-    let meta = match template.resolved() {
-        Some(resolved) => match resolved.meta {
-            Some(meta) => meta,
-            // Only born-resolved templates lack it, and their words are never released.
-            None => match (resolved.vs_words.words(), resolved.ps_words.words()) {
-                (Ok(vs), Ok(ps)) => {
-                    parse_graphics_spirv_meta_with_roots(&[&vs, &ps], Some(&root_params))
-                }
-                _ => GraphicsSpirvMeta::default(),
-            },
-        },
-        None => GraphicsSpirvMeta::default(),
+    let (meta, uses_directly_indexed_heap) = match template.resolved() {
+        Some(resolved) => {
+            let meta = match resolved.meta {
+                Some(meta) => meta,
+                // Only born-resolved templates lack it, and their words are never released.
+                None => match (resolved.vs_words.words(), resolved.ps_words.words()) {
+                    (Ok(vs), Ok(ps)) => {
+                        parse_graphics_spirv_meta_with_roots(&[&vs, &ps], Some(&root_params))
+                    }
+                    _ => GraphicsSpirvMeta::default(),
+                },
+            };
+            let uses_heap = match resolved.uses_directly_indexed_heap {
+                Some(uses) => uses,
+                None => match (resolved.vs_words.words(), resolved.ps_words.words()) {
+                    (Ok(vs), Ok(ps)) => {
+                        parse_spirv_uses_directly_indexed_heap(&[&vs, &ps], Some(&root_params))
+                    }
+                    _ => true,
+                },
+            };
+            (meta, uses_heap)
+        }
+        None => (GraphicsSpirvMeta::default(), true),
     };
     let (mutating_root_param_mask, mutating_unknown_root, mutating_va_translated) =
         normalize_mutating_root_provenance(
@@ -635,6 +682,7 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_directly_indexed_heap,
             uses_va_translated_bda: false,
             uses_bvh_software_traversal: false,
             compute_shader_digest_override: None,
@@ -679,7 +727,7 @@ pub(crate) fn new_mesh_pipeline_with_shared_template(
     // A template that already translated carries its own scanned flags; a deferred (pending)
     // template has none yet and keeps `false` placeholders here, because `SetPipelineState`
     // reads the resolved flags back from the template (`PipelineState::graphics_guard_flags`).
-    let (meta, va_meta) = match template.resolved() {
+    let (meta, va_meta, uses_directly_indexed_heap) = match template.resolved() {
         Some(resolved) => {
             // Only born-resolved templates lack these, and their words are never released.
             let meta = match resolved.meta {
@@ -698,14 +746,31 @@ pub(crate) fn new_mesh_pipeline_with_shared_template(
                     |ms| super::parse_mesh_spirv_va_meta(&ms, &root_params),
                 ),
             };
-            (meta, va_meta)
+            let uses_heap = match resolved.uses_directly_indexed_heap {
+                Some(uses) => uses,
+                None => match (resolved.ms_words.words(), resolved.ps_words.words()) {
+                    (Ok(ms), Ok(ps)) => {
+                        parse_spirv_uses_directly_indexed_heap(&[&ms, &ps], Some(&root_params))
+                    }
+                    _ => true,
+                },
+            };
+            (meta, va_meta, uses_heap)
         }
         None => (
             GraphicsSpirvMeta::default(),
             super::MeshVaTableMeta::default(),
+            true,
         ),
     };
-    new_mesh_pipeline_with_flags(host, template, meta, va_meta, root_params)
+    new_mesh_pipeline_with_flags(
+        host,
+        template,
+        meta,
+        va_meta,
+        uses_directly_indexed_heap,
+        root_params,
+    )
 }
 
 fn new_mesh_pipeline_from_shared_template(
@@ -717,7 +782,16 @@ fn new_mesh_pipeline_from_shared_template(
 ) -> ComPtr<ID3D12PipelineState> {
     let meta = parse_graphics_spirv_meta_with_roots(&[ms_words, ps_words], Some(&root_params));
     let va_meta = super::parse_mesh_spirv_va_meta(ms_words, &root_params);
-    new_mesh_pipeline_with_flags(host, mesh, meta, va_meta, root_params)
+    let uses_directly_indexed_heap =
+        parse_spirv_uses_directly_indexed_heap(&[ms_words, ps_words], Some(&root_params));
+    new_mesh_pipeline_with_flags(
+        host,
+        mesh,
+        meta,
+        va_meta,
+        uses_directly_indexed_heap,
+        root_params,
+    )
 }
 
 fn new_mesh_pipeline_with_flags(
@@ -725,6 +799,7 @@ fn new_mesh_pipeline_with_flags(
     mesh: Arc<MeshPipelineTemplate>,
     meta: GraphicsSpirvMeta,
     va_meta: super::MeshVaTableMeta,
+    uses_directly_indexed_heap: bool,
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
     let (uses_unguarded_psb_bitcast, uses_guarded_mutating_psb_bitcast, uses_unbounded_psb_bitcast) =
@@ -753,6 +828,7 @@ fn new_mesh_pipeline_with_flags(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_directly_indexed_heap,
             uses_va_translated_bda: va_meta.uses_va_translated_bda,
             uses_bvh_software_traversal: false,
             compute_shader_digest_override: None,
@@ -789,6 +865,7 @@ pub fn new_unavailable_pipeline(
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
+            uses_directly_indexed_heap: true,
             uses_va_translated_bda: false,
             uses_bvh_software_traversal: false,
             compute_shader_digest_override: None,

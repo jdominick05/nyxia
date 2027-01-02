@@ -21,7 +21,10 @@ pub use spirv_meta::{
     parse_spirv_unbounded_psb_bitcast, parse_spirv_unrooted_bda, rewrite_fssm_compute_va_table,
     rewrite_fssm_compute_va_table_with_telemetry, rewrite_fssm_mesh_va_table,
 };
-pub(crate) use spirv_meta::{parse_graphics_spirv_meta_with_roots, sanitize_workgroup_size};
+pub(crate) use spirv_meta::{
+    parse_graphics_spirv_meta_with_roots, parse_spirv_uses_directly_indexed_heap,
+    sanitize_workgroup_size,
+};
 #[allow(unused_imports)]
 pub(crate) use state::new_compute_pipeline_with_owner;
 pub use state::{

@@ -105,10 +105,10 @@ fn slot_diff_acquired(cell: &[AtomicU64; 4], prev: u64) -> u64 {
 
 /// Branchless 4-slot-at-a-time scalar scan of a full [`BLOCK_SLOTS`]-slot block.
 ///
-/// Batches each 4-slot group's `last_synced` reads with `Ordering::Relaxed` followed by a single
-/// `Ordering::Acquire` fence (C++20 / Rust `[atomics.fences]`), keeping `prev` in registers with
-/// zero stack buffer and preserving the `SyncedWords` acquire-before-slot contract on all
-/// architectures.
+/// Loads all [`BLOCK_SLOTS`] `last_synced` words with `Ordering::Relaxed` into a local 512-byte
+/// stack buffer, issues a single `Ordering::Acquire` fence (C++20 / Rust `[atomics.fences]`), and
+/// then scans the block without further fences, preserving the `SyncedWords` acquire-before-slot
+/// contract for every slot on all architectures.
 ///
 /// # Safety
 ///
@@ -119,23 +119,23 @@ unsafe fn block_differs_full_scalar(
     slots: *const [AtomicU64; 4],
     words: &[AtomicU64; BLOCK_SLOTS],
 ) -> bool {
+    let mut prev = [0u64; BLOCK_SLOTS];
+    for (dst, src) in prev.iter_mut().zip(words.iter()) {
+        *dst = src.load(Ordering::Relaxed);
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
     let mut d0 = 0u64;
     let mut d1 = 0u64;
     let mut d2 = 0u64;
     let mut d3 = 0u64;
-    for (g, group) in words.chunks_exact(UNROLL_SLOTS).enumerate() {
+    for (g, group) in prev.chunks_exact(UNROLL_SLOTS).enumerate() {
         let offset = g * UNROLL_SLOTS;
-        let p0 = group[0].load(Ordering::Relaxed);
-        let p1 = group[1].load(Ordering::Relaxed);
-        let p2 = group[2].load(Ordering::Relaxed);
-        let p3 = group[3].load(Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Acquire);
         // SAFETY: `offset + 3 < BLOCK_SLOTS`, inside the caller's readable block.
         unsafe {
-            d0 |= slot_diff_acquired(&*slots.add(offset), p0);
-            d1 |= slot_diff_acquired(&*slots.add(offset + 1), p1);
-            d2 |= slot_diff_acquired(&*slots.add(offset + 2), p2);
-            d3 |= slot_diff_acquired(&*slots.add(offset + 3), p3);
+            d0 |= slot_diff_acquired(&*slots.add(offset), group[0]);
+            d1 |= slot_diff_acquired(&*slots.add(offset + 1), group[1]);
+            d2 |= slot_diff_acquired(&*slots.add(offset + 2), group[2]);
+            d3 |= slot_diff_acquired(&*slots.add(offset + 3), group[3]);
         }
     }
     (d0 | d1 | d2 | d3) != 0
@@ -144,10 +144,12 @@ unsafe fn block_differs_full_scalar(
 /// Branchless x86_64 AVX2 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block using
 /// pre-broadcast magic/tag constants so callers can hoist them across an entire chunk.
 ///
-/// Batches each 4-slot group's `last_synced` reads with `Ordering::Relaxed` followed by a single
-/// `Ordering::Acquire` fence directly into a YMM register (zero stack buffer, zero software
-/// prefetch hints). Each slot word is loaded via `AtomicU64::load(Ordering::Relaxed)` so
-/// concurrent guest writes stay data-race-free under the Rust memory model.
+/// Loads all [`BLOCK_SLOTS`] `last_synced` words with `Ordering::Relaxed` into a local 512-byte
+/// stack buffer, issues a single `Ordering::Acquire` fence (C++20 / Rust `[atomics.fences]`), and
+/// then scans the block in a tight branchless loop using `_mm256_loadu_si256` on the non-shared
+/// stack buffer (zero per-group fences, zero software prefetch hints). Each slot word is loaded
+/// via `AtomicU64::load(Ordering::Relaxed)` so concurrent guest writes stay data-race-free under
+/// the Rust memory model.
 ///
 /// # Safety
 ///
@@ -165,20 +167,22 @@ unsafe fn block_differs_full_avx2_with_consts(
     v_tag: std::arch::x86_64::__m256i,
 ) -> bool {
     use std::arch::x86_64::{
-        _mm256_and_si256, _mm256_cmpeq_epi64, _mm256_or_si256, _mm256_set_epi64x,
-        _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256,
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi64, _mm256_loadu_si256, _mm256_or_si256,
+        _mm256_set_epi64x, _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256,
     };
+
+    let mut prev = [0u64; BLOCK_SLOTS];
+    for (dst, src) in prev.iter_mut().zip(words.iter()) {
+        *dst = src.load(Ordering::Relaxed);
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
 
     let mut v_acc = _mm256_setzero_si256();
     let mut offset = 0usize;
     while offset < BLOCK_SLOTS {
-        let v_prev = _mm256_set_epi64x(
-            words[offset + 3].load(Ordering::Relaxed) as i64,
-            words[offset + 2].load(Ordering::Relaxed) as i64,
-            words[offset + 1].load(Ordering::Relaxed) as i64,
-            words[offset].load(Ordering::Relaxed) as i64,
-        );
-        std::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: `prev` is a local, non-shared stack array of `BLOCK_SLOTS` `u64`s and
+        // `offset + UNROLL_SLOTS <= BLOCK_SLOTS`.
+        let v_prev = unsafe { _mm256_loadu_si256(prev.as_ptr().add(offset).cast::<__m256i>()) };
         // SAFETY: `offset + 3 < BLOCK_SLOTS`, inside the caller's readable block.
         let (s0, s1, s2, s3) = unsafe {
             (
@@ -316,35 +320,34 @@ unsafe fn block_differs_full(
 /// duration of this call.
 #[inline]
 unsafe fn block_differs_tail(slots: *const [AtomicU64; 4], words: &[AtomicU64]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    debug_assert!(words.len() < BLOCK_SLOTS);
+    let mut prev = [0u64; BLOCK_SLOTS];
+    for (dst, src) in prev.iter_mut().zip(words.iter()) {
+        *dst = src.load(Ordering::Relaxed);
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
     let mut d0 = 0u64;
     let mut d1 = 0u64;
     let mut d2 = 0u64;
     let mut d3 = 0u64;
-    let groups = words.chunks_exact(UNROLL_SLOTS);
+    let groups = prev[..words.len()].chunks_exact(UNROLL_SLOTS);
     let tail = groups.remainder();
     for (g, group) in groups.enumerate() {
         let offset = g * UNROLL_SLOTS;
-        let p0 = group[0].load(Ordering::Relaxed);
-        let p1 = group[1].load(Ordering::Relaxed);
-        let p2 = group[2].load(Ordering::Relaxed);
-        let p3 = group[3].load(Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Acquire);
         // SAFETY: `offset + 3 < words.len()`, inside the caller's readable range.
         unsafe {
-            d0 |= slot_diff_acquired(&*slots.add(offset), p0);
-            d1 |= slot_diff_acquired(&*slots.add(offset + 1), p1);
-            d2 |= slot_diff_acquired(&*slots.add(offset + 2), p2);
-            d3 |= slot_diff_acquired(&*slots.add(offset + 3), p3);
+            d0 |= slot_diff_acquired(&*slots.add(offset), group[0]);
+            d1 |= slot_diff_acquired(&*slots.add(offset + 1), group[1]);
+            d2 |= slot_diff_acquired(&*slots.add(offset + 2), group[2]);
+            d3 |= slot_diff_acquired(&*slots.add(offset + 3), group[3]);
         }
     }
     if !tail.is_empty() {
-        let mut prev_tail = [0u64; UNROLL_SLOTS];
-        for (dst, src) in prev_tail.iter_mut().zip(tail.iter()) {
-            *dst = src.load(Ordering::Relaxed);
-        }
-        std::sync::atomic::fence(Ordering::Acquire);
         let tail_offset = words.len() - tail.len();
-        for (i, &word) in prev_tail[..tail.len()].iter().enumerate() {
+        for (i, &word) in tail.iter().enumerate() {
             // SAFETY: `tail_offset + i < words.len()`, inside the caller's readable range.
             d0 |= slot_diff_acquired(unsafe { &*slots.add(tail_offset + i) }, word);
         }
