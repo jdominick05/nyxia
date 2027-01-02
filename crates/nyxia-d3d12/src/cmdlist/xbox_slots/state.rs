@@ -1,7 +1,6 @@
 //! Xbox-origin command-list state, depth-bounds, state-hint, and reset handlers.
 
 use crate::com::{E_INVALIDARG, HRESULT, S_OK};
-use gantry_host_api::command::CommandListKind;
 use gantry_host_api::pipeline::check_depth_bounds_range;
 use std::ffi::c_void;
 
@@ -318,7 +317,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
     rec.depth_bounds = Some((min_depth, max_depth));
     if let Some(seg) = rec.active_segment()
         && !seg.ended
-        && seg.kind == CommandListKind::Graphics
+        && seg.kind.allows_graphics()
         && obj.state.host.features().depth_bounds
         && let Some(cmd) = seg.id
     {

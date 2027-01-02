@@ -1444,6 +1444,7 @@ fn direct_first_submit_on_value_sync_skips_replay_and_resubmit_replays() {
     for kind in [
         gantry_host_api::command::CommandListKind::Graphics,
         gantry_host_api::command::CommandListKind::Compute,
+        gantry_host_api::command::CommandListKind::Direct,
         gantry_host_api::command::CommandListKind::Copy,
     ] {
         let (ready, pending) = q.state.cmdlist_pool_counts_for_test(kind);

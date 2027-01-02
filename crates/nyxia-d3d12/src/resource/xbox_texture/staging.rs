@@ -43,8 +43,8 @@ pub(crate) const MAX_POOLED_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// multi-MiB upload buffers from the bounded pool.
 pub(crate) const MIN_POOLED_SNAPSHOT_BYTES: usize = 64 * 1024;
 
-/// Number of [`CommandListKind`] buckets (`Graphics`, `Compute`, `Copy`).
-const CMDLIST_KIND_COUNT: usize = 3;
+/// Number of [`CommandListKind`] buckets (`Graphics`, `Compute`, `Copy`, `Direct`).
+const CMDLIST_KIND_COUNT: usize = 4;
 
 #[inline]
 const fn cmdlist_kind_index(kind: CommandListKind) -> usize {
@@ -52,6 +52,7 @@ const fn cmdlist_kind_index(kind: CommandListKind) -> usize {
         CommandListKind::Graphics => 0,
         CommandListKind::Compute => 1,
         CommandListKind::Copy => 2,
+        CommandListKind::Direct => 3,
     }
 }
 

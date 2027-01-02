@@ -34,7 +34,7 @@ pub(crate) const MAX_POOLED_CMDLISTS_PER_KIND: usize = 512;
 /// bound.
 const MAX_TRACKED_LIVE_KINDS: usize = 4096;
 
-const KIND_COUNT: usize = 3;
+const KIND_COUNT: usize = 4;
 
 #[inline]
 const fn kind_index(kind: CommandListKind) -> usize {
@@ -42,6 +42,7 @@ const fn kind_index(kind: CommandListKind) -> usize {
         CommandListKind::Graphics => 0,
         CommandListKind::Compute => 1,
         CommandListKind::Copy => 2,
+        CommandListKind::Direct => 3,
     }
 }
 

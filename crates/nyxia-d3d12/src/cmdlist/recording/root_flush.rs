@@ -322,6 +322,9 @@ impl Recording {
             }
             return Ok(());
         }
+        if let Err(reason) = self.ensure_host_graphics_active(&**host, cmd) {
+            return Err(reason);
+        }
         let replay_log = (!self.segments.is_empty()).then_some(&mut self.replay_log);
         let res = self.graphics_root.flush_dirty_with_bound_tables(
             &**host,
@@ -365,8 +368,11 @@ impl Recording {
         shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
         shadow_mode: bool,
     ) -> Result<(), &'static str> {
-        if self.compute_pso.is_none() {
+        let Some(pso_id) = self.compute_pso.as_ref().map(|p| p.id()) else {
             return Err("no_compute_pipeline");
+        };
+        if self.host_bound_compute_pso != Some(pso_id) {
+            self.ensure_host_compute_active(&**host, cmd, pso_id)?;
         }
         if self.compute_root.uses_directly_indexed_heap()
             && self.compute_pso_uses_directly_indexed_heap
@@ -498,6 +504,7 @@ impl Recording {
         } else {
             None
         };
+        self.ensure_host_compute_active(&**host, cmd, pso_id)?;
         let replay_log = (!self.segments.is_empty()).then_some(&mut self.replay_log);
         let res = self.compute_root.flush_dirty_with_bound_tables(
             &**host,
@@ -606,6 +613,9 @@ impl Recording {
         };
         let state_key = (cmd, va_param, binding.header.version);
         if self.bound_va_table_state != Some(state_key) {
+            if let Some(pso_id) = self.compute_pso.as_ref().map(|p| p.id()) {
+                self.ensure_host_compute_active(host, cmd, pso_id)?;
+            }
             let dwords = binding.header.to_shader_dwords();
             match host.set_root_constants(cmd, RootConstants::new(va_param, &dwords)) {
                 Ok(()) => {
@@ -825,6 +835,11 @@ impl Recording {
                     calls: 1,
                 },
             );
+        }
+        if let Some(pso_id) = self.compute_pso.as_ref().map(|p| p.id())
+            && self.ensure_host_compute_active(host, cmd, pso_id).is_err()
+        {
+            return;
         }
         let dwords = [bda as u32, (bda >> 32) as u32];
         match host.set_root_constants(cmd, RootConstants::new(telem_param, &dwords)) {

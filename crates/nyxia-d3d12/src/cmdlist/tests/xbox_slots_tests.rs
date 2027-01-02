@@ -743,7 +743,7 @@ fn xbox_slot_70_om_set_depth_bounds_converts_nan_to_zero_and_clears_inverted_ran
         let mut rec = cl.state.recording.lock().unwrap();
         assert_eq!(rec.depth_bounds, None);
         assert!(rec.last_error.is_none());
-        let _ = rec.ensure_segment_kind(&*dyn_host, CommandListKind::Compute);
+        rec.seal_segment_before_next_work = true;
         let gfx_cmd3 = rec
             .ensure_segment_kind(&*dyn_host, CommandListKind::Graphics)
             .expect("graphics segment 3");
@@ -766,7 +766,7 @@ fn xbox_slot_70_om_set_depth_bounds_converts_nan_to_zero_and_clears_inverted_ran
         let mut rec = cl.state.recording.lock().unwrap();
         assert_eq!(rec.depth_bounds, None);
         assert!(rec.last_error.is_none());
-        let _ = rec.ensure_segment_kind(&*dyn_host, CommandListKind::Compute);
+        rec.seal_segment_before_next_work = true;
         let gfx_cmd4 = rec
             .ensure_segment_kind(&*dyn_host, CommandListKind::Graphics)
             .expect("graphics segment 4");

@@ -2334,7 +2334,7 @@ fn resolve_subresource_uses_hardware_resolve_when_enabled() {
     assert!(host.barriers.lock().unwrap().is_empty());
     assert_eq!(
         *host.resolve_cmd_kinds.lock().unwrap(),
-        vec![CommandListKind::Graphics]
+        vec![CommandListKind::Direct]
     );
     assert_eq!(resolves[0].src.subresource.aspect, TextureAspect::Color);
     assert_eq!(resolves[0].src.subresource.base_mip, 0);
@@ -2375,6 +2375,7 @@ fn resolve_subresource_uses_hardware_resolve_when_enabled() {
         Arc::clone(&host) as Arc<dyn HostGpu>,
         ComputePipelineId::new(9001, 1),
     );
+    let kinds_before = host.command_list_kinds.lock().unwrap().len();
     let cl_switch = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
     let cvt_switch =
         unsafe { &*(*(cl_switch as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
@@ -2382,19 +2383,16 @@ fn resolve_subresource_uses_hardware_resolve_when_enabled() {
     unsafe {
         (cvt_switch.set_pipeline_state)(cl_switch, cs_pso.as_void_ptr());
         (cvt_switch.dispatch)(cl_switch, 1, 1, 1);
-        assert!(
-            host.command_list_kinds
-                .lock()
-                .unwrap()
-                .values()
-                .any(|&k| k == CommandListKind::Compute)
-        );
+        let kinds = host.command_list_kinds.lock().unwrap();
+        assert_eq!(kinds.len(), kinds_before + 1);
+        assert!(kinds.values().all(|&k| k == CommandListKind::Direct));
+        drop(kinds);
         (cvt_switch.resolve_subresource)(cl_switch, dst_1x, 1, src_msaa, 0, DXGI_FORMAT_UNKNOWN);
     }
     assert_eq!(host.resolves.lock().unwrap().len(), 1);
     assert_eq!(
         *host.resolve_cmd_kinds.lock().unwrap(),
-        vec![CommandListKind::Graphics]
+        vec![CommandListKind::Direct]
     );
     release_com(cl_switch);
 

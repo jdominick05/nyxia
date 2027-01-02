@@ -52,8 +52,8 @@ use gantry_host_api::descriptor::{
 use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::resource::ResourceState;
 use gantry_host_api::{
-    BufferId, CommandListId, GpuError, GpuResult, GraphicsPipelineId, HostGpu, TextureId,
-    TextureViewId,
+    BufferId, CommandListId, ComputePipelineId, GpuError, GpuResult, GraphicsPipelineId, HostGpu,
+    TextureId, TextureViewId,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -89,6 +89,16 @@ pub(super) fn trace_cmdlist_resubmit(ops: usize, empty: bool, status: &str) {
 /// boundaries without CPU `wait_fence` stalls. Raised to 512 to reduce segment-split and
 /// `vkQueueSubmit` overhead on compute-heavy frames.
 pub(crate) const COMPUTE_SEGMENT_MAX_DISPATCHES: u32 = 512;
+
+/// Which pipeline phase was most recently bound on the active host command-list segment.
+///
+/// Tracks Gantry's `active_root` on `CommandListKind::Direct` segments so untyped `set_root_*` /
+/// `set_descriptor_table` calls never mutate the wrong phase's root state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostActivePhase {
+    Graphics,
+    Compute,
+}
 
 pub(super) struct Segment {
     pub(super) id: Option<CommandListId>,
@@ -1645,6 +1655,12 @@ pub(super) struct Recording {
     /// Monotonic template identity of `compute_pso`, used to clear `pipeline_wait::stale` once a
     /// dispatch of this pipeline actually records on the host.
     pub(super) compute_pso_template_id: Option<u64>,
+    /// Pipeline phase most recently bound on the active host command-list segment.
+    /// Reset to `None` on new segment open or `Reset`.
+    pub(super) host_active_phase: Option<HostActivePhase>,
+    /// Compute pipeline ID actually bound on the active host command-list segment.
+    /// Reset to `None` on new segment open, `ClearState`, `Reset`, or unavailable compute PSO.
+    pub(super) host_bound_compute_pso: Option<ComputePipelineId>,
     /// Workgroup dimensions (`LocalSize` / resolved `LocalSizeId`) of `compute_pso`, or `[1, 1, 1]`.
     pub(super) compute_workgroup_size: [u32; 3],
     /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.

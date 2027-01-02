@@ -185,12 +185,12 @@ fn assert_null_views_replace_bindings(xbox: bool) {
     assert_eq!(bind_and_dispatch(&host, list, 0), nulls, "xbox={xbox}");
 
     // A new segment starts from the tracked bindings, so the null views have to be among them.
-    cl.state
-        .recording
-        .lock()
-        .unwrap()
-        .ensure_segment_kind(&*host_dyn, CommandListKind::Graphics)
-        .expect("new segment");
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.seal_segment_before_next_work = true;
+        rec.ensure_segment_kind(&*host_dyn, CommandListKind::Graphics)
+            .expect("new segment");
+    }
     // SAFETY: Live command list with a root signature and pipeline set.
     unsafe {
         cmd_dispatch(list, 1, 1, 1);

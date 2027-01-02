@@ -1099,20 +1099,20 @@ fn all_replay_op_variants_submitted_three_times_emit_identical_host_calls() {
         "submission 3 (second replay) must emit identical host calls to submission 2"
     );
 
-    // Confirm both segments and every host-emitting operation kind ran.
+    // Confirm the unified Direct segment and every host-emitting operation kind ran.
     assert_eq!(
         batches[0]
             .iter()
             .filter(|s| s.as_str() == "begin_command_list")
             .count(),
-        2
+        1
     );
     assert_eq!(
         batches[0]
             .iter()
             .filter(|s| s.as_str() == "end_command_list")
             .count(),
-        2
+        1
     );
     for prefix in [
         "set_descriptor_heaps(",

@@ -708,7 +708,7 @@ fn dispatch_without_compute_pso_preserves_graphics_pass_and_close_ok() {
     assert_eq!(
         events,
         vec![
-            HostEvent::CreateCmdList(CommandListKind::Graphics),
+            HostEvent::CreateCmdList(CommandListKind::Direct),
             HostEvent::BindGfx(gfx_id),
             HostEvent::ClearRt,
             HostEvent::BeginRenderPass,
@@ -824,7 +824,6 @@ fn dispatch_with_valid_compute_pso_flushes_staged_root_table_and_succeeds() {
     assert_eq!(
         host.take_events(),
         vec![
-            HostEvent::CreateCmdList(CommandListKind::Compute),
             HostEvent::BindCs(cs_id),
             HostEvent::SetDescriptorTable {
                 has_pipeline: true,

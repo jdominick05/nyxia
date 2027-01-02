@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, MutexGuard};
 
-use gantry_host_api::command::CommandListKind;
 use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc};
 use gantry_host_api::resource::{Format, TextureDesc, TextureUsage, TextureViewDesc};
 
@@ -259,7 +258,7 @@ fn direct_dispatch_mesh_flushes_the_root_bindings_and_is_replayed() {
     {
         let rec = env.cl.state.recording.lock().unwrap();
         assert!(rec.replay_log.segments().any(|(kind, ops)| {
-            kind == CommandListKind::Graphics
+            kind.allows_graphics()
                 && ops.iter().any(
                     |op| matches!(op, ReplayOpRef::DrawMeshTasks(a) if a == DispatchArgs::new(3, 2, 1)),
                 )
