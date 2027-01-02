@@ -1384,7 +1384,7 @@ const fn bda_bucket(bda: u64) -> u64 {
 }
 
 #[inline]
-const fn bda_bucket_opt(bda: Option<u64>) -> Option<u64> {
+pub(super) const fn bda_bucket_opt(bda: Option<u64>) -> Option<u64> {
     match bda {
         Some(addr) if addr != 0 => Some(bda_bucket(addr)),
         _ => None,
