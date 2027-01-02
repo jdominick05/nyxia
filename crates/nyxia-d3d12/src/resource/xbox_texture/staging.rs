@@ -3,6 +3,7 @@
 use crate::frame_cost;
 use crate::mem_ledger::BaselineCounters;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
@@ -210,6 +211,11 @@ impl SnapshotBufferPool {
 /// locks while waiting on a backing's `batch_gate` condition variable.
 pub(crate) struct XboxTextureStagingReaper {
     shared: bool,
+    /// Lock-free mirrors updated under `state` / `snapshot_pool` so empty-reaper `reap_completed`
+    /// calls return immediately with zero mutex locks and zero `fence_value` polls.
+    has_pending: AtomicBool,
+    has_pooled_gpu: AtomicBool,
+    has_pooled_snaps: AtomicBool,
     state: Mutex<ReaperState>,
     /// Bounded leaf pool of reusable host `Vec<u8>` buffers for detiled texture upload snapshots.
     snapshot_pool: Mutex<SnapshotBufferPool>,
@@ -230,6 +236,18 @@ pub(crate) struct XboxTextureStagingReaper {
 }
 
 impl XboxTextureStagingReaper {
+    #[inline]
+    fn sync_state_flags(&self, st: &ReaperState) {
+        self.has_pending.store(
+            !st.pending_staging.is_empty() || !st.pending_cmdlists.is_empty(),
+            Ordering::Release,
+        );
+        self.has_pooled_gpu.store(
+            !st.pooled_staging.is_empty() || st.pooled_cmdlists.iter().any(|q| !q.is_empty()),
+            Ordering::Release,
+        );
+    }
+
     fn lock_submit_order(&self) -> std::sync::MutexGuard<'_, ()> {
         self.submit_order.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -244,6 +262,9 @@ impl XboxTextureStagingReaper {
     pub(crate) fn new_shared(host: Option<Weak<dyn HostGpu>>) -> Self {
         Self {
             shared: true,
+            has_pending: AtomicBool::new(false),
+            has_pooled_gpu: AtomicBool::new(false),
+            has_pooled_snaps: AtomicBool::new(false),
             state: Mutex::new(ReaperState {
                 host: host.filter(|w| w.strong_count() > 0),
                 ..ReaperState::default()
@@ -265,6 +286,9 @@ impl XboxTextureStagingReaper {
     ) -> Self {
         Self {
             shared: true,
+            has_pending: AtomicBool::new(false),
+            has_pooled_gpu: AtomicBool::new(false),
+            has_pooled_snaps: AtomicBool::new(false),
             state: Mutex::new(ReaperState {
                 host: host.filter(|w| w.strong_count() > 0),
                 max_inflight_buffers: max_inflight_buffers.max(1),
@@ -284,6 +308,9 @@ impl XboxTextureStagingReaper {
     pub(crate) fn new_standalone() -> Self {
         Self {
             shared: false,
+            has_pending: AtomicBool::new(false),
+            has_pooled_gpu: AtomicBool::new(false),
+            has_pooled_snaps: AtomicBool::new(false),
             state: Mutex::new(ReaperState::default()),
             snapshot_pool: Mutex::new(SnapshotBufferPool::default()),
             baselines: Arc::default(),
@@ -299,11 +326,13 @@ impl XboxTextureStagingReaper {
             return Vec::new();
         }
         if len >= MIN_POOLED_SNAPSHOT_BYTES && len <= MAX_POOLED_SNAPSHOT_BYTES {
-            let pooled = self
-                .snapshot_pool
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take(len);
+            let pooled = {
+                let mut pool = self.snapshot_pool.lock().unwrap_or_else(|p| p.into_inner());
+                let taken = pool.take(len);
+                self.has_pooled_snaps
+                    .store(!pool.buffers.is_empty(), Ordering::Release);
+                taken
+            };
             if let Some(mut buf) = pooled {
                 buf.clear();
                 buf.resize(len, 0);
@@ -320,11 +349,13 @@ impl XboxTextureStagingReaper {
             return Vec::new();
         }
         if min_cap >= MIN_POOLED_SNAPSHOT_BYTES && min_cap <= MAX_POOLED_SNAPSHOT_BYTES {
-            let pooled = self
-                .snapshot_pool
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take(min_cap);
+            let pooled = {
+                let mut pool = self.snapshot_pool.lock().unwrap_or_else(|p| p.into_inner());
+                let taken = pool.take(min_cap);
+                self.has_pooled_snaps
+                    .store(!pool.buffers.is_empty(), Ordering::Release);
+                taken
+            };
             if let Some(mut buf) = pooled {
                 buf.clear();
                 return buf;
@@ -340,11 +371,13 @@ impl XboxTextureStagingReaper {
         {
             return;
         }
-        let evicted = self
-            .snapshot_pool
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .recycle(buf);
+        let evicted = {
+            let mut pool = self.snapshot_pool.lock().unwrap_or_else(|p| p.into_inner());
+            let evicted = pool.recycle(buf);
+            self.has_pooled_snaps
+                .store(!pool.buffers.is_empty(), Ordering::Release);
+            evicted
+        };
         drop(evicted);
     }
 
@@ -468,6 +501,9 @@ impl XboxTextureStagingReaper {
     /// the next flush or upload reaps.
     pub(crate) fn reap_completed(&self) {
         self.release_idle_pool();
+        if !self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
         let (host, fence) = {
             let st = match self.state.try_lock() {
                 Ok(guard) => guard,
@@ -503,12 +539,30 @@ impl XboxTextureStagingReaper {
     /// Destroy the pooled buffers, pooled command lists, and idle snapshot buffers once none was
     /// taken for [`POOL_IDLE`]. Pooled GPU handles have already completed on the timeline fence.
     fn release_idle_pool(&self) {
-        let idle_snaps = match self.snapshot_pool.try_lock() {
-            Ok(mut pool) => pool.take_if_idle(POOL_IDLE),
-            Err(TryLockError::Poisoned(p)) => p.into_inner().take_if_idle(POOL_IDLE),
-            Err(TryLockError::WouldBlock) => Vec::new(),
-        };
-        drop(idle_snaps);
+        if self.has_pooled_snaps.load(Ordering::Acquire) {
+            let idle_snaps = match self.snapshot_pool.try_lock() {
+                Ok(mut pool) => {
+                    let evicted = pool.take_if_idle(POOL_IDLE);
+                    if pool.buffers.is_empty() {
+                        self.has_pooled_snaps.store(false, Ordering::Release);
+                    }
+                    evicted
+                }
+                Err(TryLockError::Poisoned(p)) => {
+                    let mut pool = p.into_inner();
+                    let evicted = pool.take_if_idle(POOL_IDLE);
+                    if pool.buffers.is_empty() {
+                        self.has_pooled_snaps.store(false, Ordering::Release);
+                    }
+                    evicted
+                }
+                Err(TryLockError::WouldBlock) => Vec::new(),
+            };
+            drop(idle_snaps);
+        }
+        if !self.has_pooled_gpu.load(Ordering::Acquire) {
+            return;
+        }
         let (host, idle_bufs, idle_cmds) = {
             let mut st = match self.state.try_lock() {
                 Ok(guard) => guard,
@@ -530,7 +584,9 @@ impl XboxTextureStagingReaper {
             for bucket in &mut st.pooled_cmdlists {
                 cmds.extend(bucket.drain(..));
             }
-            (host, std::mem::take(&mut st.pooled_staging), cmds)
+            let bufs = std::mem::take(&mut st.pooled_staging);
+            self.sync_state_flags(&st);
+            (host, bufs, cmds)
         };
         for (buffer, _) in idle_bufs {
             host.destroy_buffer(buffer);
@@ -605,7 +661,9 @@ impl XboxTextureStagingReaper {
     fn reap_up_to(&self, host: &dyn HostGpu, completed: u64) {
         let (to_destroy, cmds_to_destroy) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            Self::reap_up_to_locked(&mut st, completed)
+            let res = Self::reap_up_to_locked(&mut st, completed);
+            self.sync_state_flags(&st);
+            res
         };
         for buf_id in to_destroy {
             host.destroy_buffer(buf_id);
@@ -622,7 +680,9 @@ impl XboxTextureStagingReaper {
                 Err(TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(TryLockError::WouldBlock) => return,
             };
-            Self::reap_up_to_locked(&mut st, completed)
+            let res = Self::reap_up_to_locked(&mut st, completed);
+            self.sync_state_flags(&st);
+            res
         };
         for buf_id in to_destroy {
             host.destroy_buffer(buf_id);
@@ -691,6 +751,7 @@ impl XboxTextureStagingReaper {
                 if let Some(idx) = best {
                     let (buf_id, buf_size) = st.pooled_staging.remove(idx).unwrap();
                     st.pooled_bytes = st.pooled_bytes.saturating_sub(buf_size);
+                    self.sync_state_flags(&st);
                     Some((buf_id, buf_size))
                 } else {
                     None
@@ -726,7 +787,11 @@ impl XboxTextureStagingReaper {
             if st.closed || st.is_drained || st.wait_failed {
                 None
             } else {
-                st.pooled_cmdlists[cmdlist_kind_index(kind)].pop_front()
+                let cmd = st.pooled_cmdlists[cmdlist_kind_index(kind)].pop_front();
+                if cmd.is_some() {
+                    self.sync_state_flags(&st);
+                }
+                cmd
             }
         };
         if let Some(cmd_id) = candidate {
@@ -865,6 +930,7 @@ impl XboxTextureStagingReaper {
                     .push((ticket, staging_id, staging_capacity));
                 st.pending_bytes = st.pending_bytes.saturating_add(staging_capacity);
                 st.pending_cmdlists.push((ticket, cmd_kind, cmd));
+                self.sync_state_flags(&st);
                 Ok::<_, GpuError>(ticket)
             })
         };
@@ -982,6 +1048,7 @@ impl XboxTextureStagingReaper {
             for bucket in &mut st.pooled_cmdlists {
                 drained_cmds.extend(bucket.drain(..));
             }
+            self.sync_state_flags(st);
             (drained, drained_cmds)
         };
         for buf_id in to_destroy {
@@ -993,6 +1060,7 @@ impl XboxTextureStagingReaper {
         let drained_snaps: Vec<Vec<u8>> = {
             let mut pool = self.snapshot_pool.lock().unwrap_or_else(|p| p.into_inner());
             pool.total_bytes = 0;
+            self.has_pooled_snaps.store(false, Ordering::Release);
             pool.buffers.drain(..).collect()
         };
         drop(drained_snaps);
@@ -1027,6 +1095,7 @@ impl XboxTextureStagingReaper {
                         cmds_to_destroy.extend(bucket.drain(..));
                     }
                     st.is_drained = true;
+                    self.sync_state_flags(&st);
                     drop(st);
                     for buf_id in to_destroy {
                         host.destroy_buffer(buf_id);
@@ -1063,6 +1132,7 @@ impl XboxTextureStagingReaper {
             }
             let fence_id = st.fence.take();
             st.is_drained = true;
+            self.sync_state_flags(&st);
             (drained, drained_cmds, fence_id)
         };
         for buf_id in to_destroy {
@@ -1077,6 +1147,7 @@ impl XboxTextureStagingReaper {
         let drained_snaps: Vec<Vec<u8>> = {
             let mut pool = self.snapshot_pool.lock().unwrap_or_else(|p| p.into_inner());
             pool.total_bytes = 0;
+            self.has_pooled_snaps.store(false, Ordering::Release);
             pool.buffers.drain(..).collect()
         };
         drop(drained_snaps);

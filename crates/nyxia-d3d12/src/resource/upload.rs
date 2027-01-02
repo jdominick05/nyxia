@@ -1614,8 +1614,8 @@ pub struct UploadTracker {
     host: Weak<dyn HostGpu>,
     device_timeline: Option<Arc<DeviceTimeline>>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
-    deferred_texture_reaper: Mutex<Option<Weak<DeferredTextureReaper>>>,
-    inline_texture_reaper: Mutex<Option<Weak<dyn DeferredInlineTextureReaper>>>,
+    deferred_texture_reaper: OnceLock<Weak<DeferredTextureReaper>>,
+    inline_texture_reaper: OnceLock<Weak<dyn DeferredInlineTextureReaper>>,
     shadow_arena: OnceLock<Weak<crate::cmdlist::ShadowArenaOwner>>,
     pending_budget_bytes: AtomicU64,
     batch_chunk_bytes: AtomicU64,
@@ -1670,8 +1670,8 @@ impl UploadTracker {
             host: Weak::<gantry_host_api::mock::MockHost>::new(),
             device_timeline: None,
             deferred_buffer_reaper: Arc::new(DeferredBufferReaper::new_detached()),
-            deferred_texture_reaper: Mutex::new(None),
-            inline_texture_reaper: Mutex::new(None),
+            deferred_texture_reaper: OnceLock::new(),
+            inline_texture_reaper: OnceLock::new(),
             shadow_arena: OnceLock::new(),
             pending_budget_bytes: AtomicU64::new(upload_pending_budget_bytes()),
             batch_chunk_bytes: AtomicU64::new(BATCH_STAGING_CHUNK_BYTES),
@@ -1738,8 +1738,8 @@ impl UploadTracker {
             host: Arc::downgrade(host),
             device_timeline: Some(device_timeline),
             deferred_buffer_reaper,
-            deferred_texture_reaper: Mutex::new(None),
-            inline_texture_reaper: Mutex::new(None),
+            deferred_texture_reaper: OnceLock::new(),
+            inline_texture_reaper: OnceLock::new(),
             shadow_arena: OnceLock::new(),
             pending_budget_bytes: AtomicU64::new(upload_pending_budget_bytes()),
             batch_chunk_bytes: AtomicU64::new(BATCH_STAGING_CHUNK_BYTES),
@@ -1761,10 +1761,7 @@ impl UploadTracker {
     /// Link the device's [`DeferredTextureReaper`] weakly so submit boundaries reap
     /// completed textures non-blockingly.
     pub(crate) fn attach_deferred_texture_reaper(&self, reaper: &Arc<DeferredTextureReaper>) {
-        *self
-            .deferred_texture_reaper
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(reaper));
+        let _ = self.deferred_texture_reaper.set(Arc::downgrade(reaper));
     }
 
     /// Link the device's inline Xbox texture reaper weakly so submit boundaries reap
@@ -1773,10 +1770,7 @@ impl UploadTracker {
         &self,
         reaper: &Arc<dyn DeferredInlineTextureReaper>,
     ) {
-        *self
-            .inline_texture_reaper
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(reaper));
+        let _ = self.inline_texture_reaper.set(Arc::downgrade(reaper));
     }
 
     /// Link the device's [`crate::cmdlist::ShadowArenaOwner`] weakly so explicit CPU writes
@@ -1820,35 +1814,17 @@ impl UploadTracker {
     /// tickets have completed.
     pub(crate) fn reap_deferred(&self, host: &dyn HostGpu) {
         let _ = self.deferred_buffer_reaper.reap_completed(host);
-        let tex_reaper = self
-            .deferred_texture_reaper
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .and_then(Weak::upgrade);
-        if let Some(reaper) = tex_reaper {
+        if let Some(reaper) = self.deferred_texture_reaper.get().and_then(Weak::upgrade) {
             let _ = reaper.reap_completed(host);
         }
-        let inline_reaper = self
-            .inline_texture_reaper
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .and_then(Weak::upgrade);
-        if let Some(reaper) = inline_reaper {
+        if let Some(reaper) = self.inline_texture_reaper.get().and_then(Weak::upgrade) {
             let _ = reaper.reap_completed(host);
         }
     }
 
     /// Give the inline texture cache the chance to evict unreferenced textures.
     pub(crate) fn evict_idle_inline_textures(self: &Arc<Self>, host: &Arc<dyn HostGpu>) {
-        let reaper = self
-            .inline_texture_reaper
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .and_then(Weak::upgrade);
-        if let Some(reaper) = reaper {
+        if let Some(reaper) = self.inline_texture_reaper.get().and_then(Weak::upgrade) {
             reaper.evict_idle(host, self);
         }
     }

@@ -2517,3 +2517,134 @@ fn consolidated_submit_snapshots_preserve_pre_scan_and_post_submit_semantics() {
     reaper.drain_clean_for_test(7);
     let _ = q;
 }
+
+#[test]
+fn is_value_wait_satisfied_short_circuits_scheduled_words_without_guest_ram_probe() {
+    struct CountingPinner {
+        pins: AtomicU64,
+    }
+    impl GuestMemoryPinner for CountingPinner {
+        fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.pins.fetch_add(1, Ordering::Relaxed);
+            (addr != 0 && size > 0).then(|| Box::new(NoopPin) as Box<dyn GuestMemoryPin>)
+        }
+        fn pin_writable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            (addr != 0 && size > 0).then(|| Box::new(NoopPin) as Box<dyn GuestMemoryPin>)
+        }
+    }
+
+    let cell = AtomicU64::new(0x0000_0002_0000_0010);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let query_calls = Arc::new(AtomicU64::new(0));
+    let query_calls_cb = Arc::clone(&query_calls);
+    let inner_query = make_va_query_for_range(addr, 8);
+    let counting_query: VirtualAllocationQueryCallback = Arc::new(move |probe| {
+        query_calls_cb.fetch_add(1, Ordering::Relaxed);
+        inner_query(probe)
+    });
+    let counting_pinner = Arc::new(CountingPinner {
+        pins: AtomicU64::new(0),
+    });
+    let pinner: Arc<dyn GuestMemoryPinner> = counting_pinner.clone();
+
+    let mut words = HashMap::new();
+    let mut next_gen = 1u64;
+    record_scheduled_bop_writes(
+        &mut words,
+        &mut next_gen,
+        &[PendingBottomOfPipeWrite::U64 {
+            address: addr as u64,
+            value: 0x0000_0002_0000_0005,
+        }],
+    );
+
+    // 32-bit exact wait resolved from scheduled_words: zero guest probes.
+    let wait_eq_32 = PendingValueWait {
+        address: addr as u64,
+        value: 5,
+        compare_op: 3, // EQUAL
+        is_64: false,
+    };
+    assert!(is_value_wait_satisfied(
+        &words,
+        wait_eq_32,
+        Some(&counting_query),
+        Some(&pinner),
+    ));
+    assert!(!is_value_wait_satisfied(
+        &words,
+        PendingValueWait {
+            value: 0x10,
+            ..wait_eq_32
+        },
+        Some(&counting_query),
+        Some(&pinner),
+    ));
+    // 32-bit monotonic wait already satisfied by scheduled_words: zero guest probes.
+    assert!(is_value_wait_satisfied(
+        &words,
+        PendingValueWait {
+            value: 5,
+            compare_op: 7, // GREATER_EQUAL
+            ..wait_eq_32
+        },
+        Some(&counting_query),
+        Some(&pinner),
+    ));
+    // 64-bit exact & monotonic waits resolved from both scheduled halves: zero guest probes.
+    let wait_64 = PendingValueWait {
+        address: addr as u64,
+        value: 0x0000_0002_0000_0005,
+        compare_op: 3,
+        is_64: true,
+    };
+    assert!(is_value_wait_satisfied(
+        &words,
+        wait_64,
+        Some(&counting_query),
+        Some(&pinner),
+    ));
+    assert!(is_value_wait_satisfied(
+        &words,
+        PendingValueWait {
+            compare_op: 7,
+            ..wait_64
+        },
+        Some(&counting_query),
+        Some(&pinner),
+    ));
+    assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(counting_pinner.pins.load(Ordering::Relaxed), 0);
+
+    // Monotonic wait NOT yet satisfied by scheduled_words MUST fall back to guest RAM.
+    assert!(is_value_wait_satisfied(
+        &words,
+        PendingValueWait {
+            value: 0x10,
+            compare_op: 7,
+            ..wait_eq_32
+        },
+        Some(&counting_query),
+        Some(&pinner),
+    ));
+    assert!(query_calls.load(Ordering::Relaxed) >= 1);
+    assert_eq!(counting_pinner.pins.load(Ordering::Relaxed), 1);
+
+    // Partial 64-bit scheduled words (low half only) MUST fall back to guest RAM for high half.
+    words.remove(&(addr as u64 + 4));
+    query_calls.store(0, Ordering::Relaxed);
+    counting_pinner.pins.store(0, Ordering::Relaxed);
+    assert!(is_value_wait_satisfied(
+        &words,
+        PendingValueWait {
+            value: 0x0000_0002_0000_0005,
+            compare_op: 3,
+            is_64: true,
+            address: addr as u64,
+        },
+        Some(&counting_query),
+        Some(&pinner),
+    ));
+    assert!(query_calls.load(Ordering::Relaxed) >= 1);
+    assert_eq!(counting_pinner.pins.load(Ordering::Relaxed), 1);
+}

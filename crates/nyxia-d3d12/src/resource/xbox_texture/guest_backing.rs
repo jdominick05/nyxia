@@ -779,14 +779,50 @@ impl XboxTextureGuestBacking {
     /// Pin `[self.base_addr .. self.base_addr + initial_len)` via `self.memory_pinner` (when
     /// wired) and re-verify [`Self::readable_guest_len`] strictly under the active pin (`#1070`).
     ///
-    /// Fails closed cleanly (`None`) if `initial_len == 0`, `pin_readable` returns `None` (e.g.
-    /// uncommitted `MEM_RESERVE` page), or post-pin readability shrinks to `0`. Callers MUST hold
-    /// the returned pin strictly across guest-RAM reads/detiles and drop it BEFORE any host
-    /// Vulkan staging/submission calls.
+    /// Uses [`GuestMemoryPinner::query_and_pin_readable_runs`] to query and pin in a single lock
+    /// acquisition whenever supported, falling back to separate query + pin + verify walks
+    /// otherwise. Fails closed cleanly (`None`) if `initial_len == 0`, `pin_readable` returns
+    /// `None` (e.g. uncommitted `MEM_RESERVE` page), or post-pin readability shrinks to `0`.
+    /// Callers MUST hold the returned pin strictly across guest-RAM reads/detiles and drop it
+    /// BEFORE any host Vulkan staging/submission calls.
     pub(crate) fn pin_readable_guest_len(
         &self,
     ) -> Option<(usize, Option<Box<dyn GuestMemoryPin>>)> {
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
+        if self.base_addr == 0 || self.layout.total_size == 0 {
+            return None;
+        }
+        if let Some(pinner) = self.memory_pinner.as_ref() {
+            let max_span = self.layout.total_size.min(isize::MAX as usize);
+            if let Some(range_end) = self.base_addr.checked_add(max_span)
+                && let Some(batched) = pinner.query_and_pin_readable_runs(
+                    self.base_addr,
+                    range_end,
+                    self.base_addr,
+                    1,
+                    MAX_COMMITTED_RUN_STEPS,
+                )
+            {
+                if !self.layout.is_tiled() {
+                    if batched.len() != 1 {
+                        return None;
+                    }
+                    let (sub_addr, sub_bytes, pin) = batched.into_iter().next()?;
+                    if sub_addr != self.base_addr || sub_bytes != self.layout.total_size {
+                        return None;
+                    }
+                    self.note_readable();
+                    return Some((sub_bytes, Some(pin)));
+                }
+                let (sub_addr, sub_bytes, pin) = batched.into_iter().next()?;
+                let clamped = sub_bytes.min(self.layout.total_size);
+                if sub_addr != self.base_addr || clamped == 0 {
+                    return None;
+                }
+                self.note_readable();
+                return Some((clamped, Some(pin)));
+            }
+        }
         let initial_len = self.readable_guest_len();
         if initial_len == 0 {
             return None;
@@ -2585,16 +2621,26 @@ impl XboxTextureGuestBacking {
         let (mut skipped, mut skipped_bytes) = (0u64, 0u64);
         let subs: Vec<usize> = (0..self.layout.subresources.len())
             .filter(|&idx| {
-                if self.given_back(&st, idx, guest_bytes) {
-                    return false;
-                }
-                if !capture_raw
-                    && let Some(Some(uploaded)) = st.uploaded_hashes.get(idx)
-                    && let Some(whole) = self.tiled_covering_byte_range(idx, self.layout.total_size)
-                    && hashes.of_guest(guest_bytes, whole) == *uploaded
-                {
-                    skipped += 1;
-                    skipped_bytes += self.layout.subresources[idx].logical_size as u64;
+                let uploaded = if !capture_raw {
+                    st.uploaded_hashes.get(idx).copied().flatten()
+                } else {
+                    None
+                };
+                if let Some((hash, len)) = uploaded {
+                    let Some(whole) = self.tiled_covering_byte_range(idx, self.layout.total_size)
+                    else {
+                        return false;
+                    };
+                    let cur_len = guest_bytes.committed_bytes_in(&whole);
+                    if cur_len < len {
+                        return false;
+                    }
+                    if cur_len == len && hashes.of_guest(guest_bytes, whole).0 == hash {
+                        skipped += 1;
+                        skipped_bytes += self.layout.subresources[idx].logical_size as u64;
+                        return false;
+                    }
+                } else if self.given_back(&st, idx, guest_bytes) {
                     return false;
                 }
                 self.subresource_has_nonzero_guest(guest_bytes, idx)

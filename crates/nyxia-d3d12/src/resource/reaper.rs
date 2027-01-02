@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use gantry_host_api::resource::{Format, TextureAspect, TextureViewDesc, TextureViewDimension};
@@ -217,6 +217,9 @@ impl DeferredTextureReaperInner {
 pub struct DeferredTextureReaper {
     drain_lock: Mutex<()>,
     reclaim_epoch: AtomicU64,
+    /// Mirror of `inner.retired.len()` updated under `inner` so empty-queue `reap_completed`
+    /// calls short-circuit lock-free with zero mutex or fence-poll overhead.
+    pending_count: AtomicUsize,
     descriptors: Option<Weak<DescriptorRegistry>>,
     timeline: Option<Arc<DeviceTimeline>>,
     inner: Mutex<DeferredTextureReaperInner>,
@@ -278,6 +281,7 @@ impl DeferredTextureReaper {
         Self {
             drain_lock: Mutex::new(()),
             reclaim_epoch: AtomicU64::new(0),
+            pending_count: AtomicUsize::new(0),
             descriptors,
             timeline,
             inner: Mutex::new(DeferredTextureReaperInner {
@@ -301,6 +305,7 @@ impl DeferredTextureReaper {
         Self {
             drain_lock: Mutex::new(()),
             reclaim_epoch: AtomicU64::new(0),
+            pending_count: AtomicUsize::new(0),
             descriptors: None,
             timeline: None,
             inner: Mutex::new(DeferredTextureReaperInner {
@@ -320,11 +325,7 @@ impl DeferredTextureReaper {
     /// Number of retired textures currently awaiting quiescent destruction.
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retired
-            .len()
+        self.pending_count.load(Ordering::Acquire)
     }
 
     /// Estimated total bytes of retired textures currently awaiting quiescent destruction.
@@ -496,6 +497,9 @@ impl DeferredTextureReaper {
     /// Non-blockingly scrub and destroy all retired textures whose timeline submission tickets
     /// have completed. Never calls `host.wait_idle()` or `host.wait_fence()`.
     pub fn reap_completed(&self, host: &dyn HostGpu) -> usize {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let (reclaimed, to_free) = {
             let Ok(_drain_guard) = self.drain_lock.try_lock() else {
                 return 0;
@@ -546,6 +550,8 @@ impl DeferredTextureReaper {
                 } else {
                     inner.take_dead_views_for_entries(&ready)
                 };
+                self.pending_count
+                    .store(inner.retired.len(), Ordering::Release);
                 (ready, dead_views, failed)
             };
             if !failed_entries.is_empty() {
@@ -610,6 +616,8 @@ impl DeferredTextureReaper {
                 }
                 entries
             };
+            self.pending_count
+                .store(inner.retired.len(), Ordering::Release);
             let dead_views = inner.take_dead_views_for_entries(&entries);
             (entries, dead_views)
         };
@@ -662,6 +670,7 @@ impl DeferredTextureReaper {
             inner.closed = true;
             inner.retired_bytes = 0;
             inner.child_views.clear();
+            self.pending_count.store(0, Ordering::Release);
             if inner.quiesce_failed {
                 (std::mem::take(&mut inner.retired), Vec::new())
             } else {
@@ -682,7 +691,9 @@ impl DeferredTextureReaper {
             inner.quiesce_failed = true;
             inner.retired_bytes = 0;
             inner.child_views.clear();
-            std::mem::take(&mut inner.retired)
+            let abandoned = std::mem::take(&mut inner.retired);
+            self.pending_count.store(0, Ordering::Release);
+            abandoned
         };
         for entry in abandoned {
             fail_closed_retired_texture(entry);
@@ -741,10 +752,9 @@ impl DeferredTextureReaper {
             if inner.quiesce_failed {
                 inner.retired_bytes = 0;
                 inner.child_views.clear();
-                Action::FailClosed {
-                    abandoned: std::mem::take(&mut inner.retired),
-                    entry,
-                }
+                let abandoned = std::mem::take(&mut inner.retired);
+                self.pending_count.store(0, Ordering::Release);
+                Action::FailClosed { abandoned, entry }
             } else if inner.detached {
                 inner.child_views.remove(&entry.id);
                 for companion_id in entry.companion_textures.into_iter().flatten() {
@@ -759,6 +769,8 @@ impl DeferredTextureReaper {
                 if inner.seen.insert(entry.id) {
                     inner.retired_bytes = inner.retired_bytes.saturating_add(entry.estimated_bytes);
                     inner.retired.push(entry);
+                    self.pending_count
+                        .store(inner.retired.len(), Ordering::Release);
                 }
                 if inner.exceeds_live_watermark() {
                     Action::DrainLive
@@ -768,6 +780,7 @@ impl DeferredTextureReaper {
             } else {
                 let mut out = std::mem::take(&mut inner.retired);
                 inner.retired_bytes = 0;
+                self.pending_count.store(0, Ordering::Release);
                 inner.child_views.remove(&entry.id);
                 for companion_id in entry.companion_textures.into_iter().flatten() {
                     inner.child_views.remove(&companion_id);
@@ -1585,5 +1598,16 @@ mod tests {
             ChildViewRegistration::Untracked(v1)
         );
         assert_eq!(detached.child_view_count(), 0);
+    }
+
+    #[test]
+    fn empty_texture_reaper_short_circuits_reap_completed_lock_free() {
+        let host = MockHost::new();
+        let timeline = Arc::new(DeviceTimeline::new());
+        let reaper = DeferredTextureReaper::with_descriptors_and_timeline(Weak::new(), timeline);
+        assert_eq!(reaper.pending_count(), 0);
+        let _drain = reaper.drain_lock.lock().unwrap();
+        let _inner = reaper.inner.lock().unwrap();
+        assert_eq!(reaper.reap_completed(&host), 0);
     }
 }
