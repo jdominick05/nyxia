@@ -459,6 +459,9 @@ impl HostGpu for SubmitDiagHost {
             held.push((signal.fence, signal.value));
             let mut unsignalled = SubmitDesc::new(desc.command_lists);
             unsignalled.wait = desc.wait;
+            if unsignalled.is_empty() {
+                return Ok(());
+            }
             return self.inner.submit(&unsignalled);
         }
         self.inner.submit(desc)
@@ -706,18 +709,18 @@ fn signal_submit_error_preserves_e_fail_and_cpu_fallback() {
     let (fence_id, fence) = test_fence(&host, &dyn_host, 0);
 
     assert_eq!(call_signal(&queue, &fence, 7), E_FAIL);
-    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
     assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 0);
     assert_eq!(host.inner.submissions(), 0);
     assert_eq!(
         host.inner.fence_value(fence_id).expect("inner fence value"),
         0
     );
     let shape = host.last_submit_shape().expect("signal submit shape");
-    assert_eq!(shape.command_lists.len(), 1);
+    assert!(shape.command_lists.is_empty());
     assert_eq!(shape.signal, Some((fence_id, 7)));
     assert_eq!(shape.wait, None);
     assert_eq!(fence_completed_value(&fence), 7);
@@ -735,18 +738,18 @@ fn wait_submit_error_returns_e_fail_without_fence_mutation() {
     let (fence_id, fence) = test_fence(&host, &dyn_host, 3);
 
     assert_eq!(call_wait(&queue, &fence, 9), E_FAIL);
-    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
     assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 0);
     assert_eq!(host.inner.submissions(), 0);
     assert_eq!(
         host.inner.fence_value(fence_id).expect("inner fence value"),
         3
     );
     let shape = host.last_submit_shape().expect("wait submit shape");
-    assert_eq!(shape.command_lists.len(), 1);
+    assert!(shape.command_lists.is_empty());
     assert_eq!(shape.wait, Some((fence_id, 9)));
     assert_eq!(shape.signal, None);
     assert_eq!(fence_completed_value(&fence), 3);
@@ -755,146 +758,66 @@ fn wait_submit_error_returns_e_fail_without_fence_mutation() {
 
 #[test]
 fn signal_pre_submit_failures_preserve_semantics_and_destroy_ownership() {
-    // Create-list failure: E_FAIL with no CPU fallback and no destroy (nothing created).
+    // Pure fence Signal never touches command-list create/begin/end/destroy even when those host
+    // hooks fail.
     let faults = FaultQueues {
         create_command_list: VecDeque::from([GpuError::Unsupported("synthetic create list")]),
-        ..Default::default()
-    };
-    let (host, dyn_host) = host_pair(faults);
-    let queue = new_test_queue(Arc::clone(&dyn_host));
-    let (fence_id, fence) = test_fence(&host, &dyn_host, 0);
-    assert_eq!(call_signal(&queue, &fence, 5), E_FAIL);
-    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.last_submit_shape(), None);
-    assert_eq!(host.inner.submissions(), 0);
-    assert_eq!(
-        host.inner.fence_value(fence_id).expect("inner fence value"),
-        0
-    );
-    assert_eq!(fence_completed_value(&fence), 0);
-    assert_eq!(cpu_fence_value(&fence), 0);
-
-    // Begin-list failure: destroy once, CPU fallback reaches the requested value.
-    let faults = FaultQueues {
         begin_command_list: VecDeque::from([GpuError::InvalidArgument("synthetic begin")]),
-        ..Default::default()
-    };
-    let (host, dyn_host) = host_pair(faults);
-    let queue = new_test_queue(Arc::clone(&dyn_host));
-    let (fence_id, fence) = test_fence(&host, &dyn_host, 0);
-    assert_eq!(call_signal(&queue, &fence, 6), E_FAIL);
-    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.last_submit_shape(), None);
-    assert_eq!(host.inner.submissions(), 0);
-    assert_eq!(
-        host.inner.fence_value(fence_id).expect("inner fence value"),
-        0
-    );
-    assert_eq!(fence_completed_value(&fence), 6);
-    assert_eq!(cpu_fence_value(&fence), 6);
-
-    // End-list failure: destroy once, CPU fallback reaches the requested value.
-    let faults = FaultQueues {
         end_command_list: VecDeque::from([GpuError::Unsupported("synthetic end")]),
         ..Default::default()
     };
     let (host, dyn_host) = host_pair(faults);
     let queue = new_test_queue(Arc::clone(&dyn_host));
     let (fence_id, fence) = test_fence(&host, &dyn_host, 0);
-    assert_eq!(call_signal(&queue, &fence, 8), E_FAIL);
-    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.last_submit_shape(), None);
-    assert_eq!(host.inner.submissions(), 0);
+    assert_eq!(call_signal(&queue, &fence, 5), S_OK);
+    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 0);
+    let shape = host.last_submit_shape().expect("signal submit shape");
+    assert!(shape.command_lists.is_empty());
+    assert_eq!(shape.signal, Some((fence_id, 5)));
+    assert_eq!(shape.wait, None);
+    assert_eq!(host.inner.submissions(), 1);
     assert_eq!(
         host.inner.fence_value(fence_id).expect("inner fence value"),
-        0
+        5
     );
-    assert_eq!(fence_completed_value(&fence), 8);
-    assert_eq!(cpu_fence_value(&fence), 8);
+    assert_eq!(fence_completed_value(&fence), 5);
+    assert_eq!(cpu_fence_value(&fence), 0);
 }
 
 #[test]
 fn wait_pre_submit_failures_preserve_semantics_and_destroy_ownership() {
-    // Create-list failure: E_FAIL, no destroy, no fence mutation.
+    // Pure fence Wait never touches command-list create/begin/end/destroy even when those host
+    // hooks fail.
     let faults = FaultQueues {
         create_command_list: VecDeque::from([GpuError::Unsupported("synthetic create list")]),
-        ..Default::default()
-    };
-    let (host, dyn_host) = host_pair(faults);
-    let queue = new_test_queue(Arc::clone(&dyn_host));
-    let (fence_id, fence) = test_fence(&host, &dyn_host, 3);
-    assert_eq!(call_wait(&queue, &fence, 9), E_FAIL);
-    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.last_submit_shape(), None);
-    assert_eq!(host.inner.submissions(), 0);
-    assert_eq!(
-        host.inner.fence_value(fence_id).expect("inner fence value"),
-        3
-    );
-    assert_eq!(fence_completed_value(&fence), 3);
-    assert_eq!(cpu_fence_value(&fence), 3);
-
-    // Begin-list failure: destroy once, no fence mutation.
-    let faults = FaultQueues {
         begin_command_list: VecDeque::from([GpuError::InvalidArgument("synthetic begin")]),
-        ..Default::default()
-    };
-    let (host, dyn_host) = host_pair(faults);
-    let queue = new_test_queue(Arc::clone(&dyn_host));
-    let (fence_id, fence) = test_fence(&host, &dyn_host, 3);
-    assert_eq!(call_wait(&queue, &fence, 9), E_FAIL);
-    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.last_submit_shape(), None);
-    assert_eq!(host.inner.submissions(), 0);
-    assert_eq!(
-        host.inner.fence_value(fence_id).expect("inner fence value"),
-        3
-    );
-    assert_eq!(fence_completed_value(&fence), 3);
-    assert_eq!(cpu_fence_value(&fence), 3);
-
-    // End-list failure: destroy once, no fence mutation.
-    let faults = FaultQueues {
         end_command_list: VecDeque::from([GpuError::Unsupported("synthetic end")]),
         ..Default::default()
     };
     let (host, dyn_host) = host_pair(faults);
     let queue = new_test_queue(Arc::clone(&dyn_host));
-    let (fence_id, fence) = test_fence(&host, &dyn_host, 3);
-    assert_eq!(call_wait(&queue, &fence, 9), E_FAIL);
-    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
-    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(host.last_submit_shape(), None);
-    assert_eq!(host.inner.submissions(), 0);
+    let (fence_id, fence) = test_fence(&host, &dyn_host, 9);
+    assert_eq!(call_wait(&queue, &fence, 9), S_OK);
+    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 0);
+    let shape = host.last_submit_shape().expect("wait submit shape");
+    assert!(shape.command_lists.is_empty());
+    assert_eq!(shape.wait, Some((fence_id, 9)));
+    assert_eq!(shape.signal, None);
+    assert_eq!(host.inner.submissions(), 1);
     assert_eq!(
         host.inner.fence_value(fence_id).expect("inner fence value"),
-        3
+        9
     );
-    assert_eq!(fence_completed_value(&fence), 3);
-    assert_eq!(cpu_fence_value(&fence), 3);
+    assert_eq!(fence_completed_value(&fence), 9);
+    assert_eq!(cpu_fence_value(&fence), 9);
 }
 
 #[test]
@@ -917,7 +840,7 @@ fn success_path_submits_and_returns_unchanged() {
     assert_eq!(call_signal(&queue, &fence, 2), S_OK);
     assert_eq!(host.inner.submissions(), 2);
     let shape = host.last_submit_shape().expect("signal submit shape");
-    assert_eq!(shape.command_lists.len(), 1);
+    assert!(shape.command_lists.is_empty());
     assert_eq!(shape.signal, Some((fence_id, 2)));
     assert_eq!(shape.wait, None);
     assert_eq!(fence_completed_value(&fence), 2);
@@ -926,11 +849,15 @@ fn success_path_submits_and_returns_unchanged() {
     assert_eq!(call_wait(&queue, &fence, 2), S_OK);
     assert_eq!(host.inner.submissions(), 3);
     let shape = host.last_submit_shape().expect("wait submit shape");
-    assert_eq!(shape.command_lists.len(), 1);
+    assert!(shape.command_lists.is_empty());
     assert_eq!(shape.wait, Some((fence_id, 2)));
     assert_eq!(shape.signal, None);
     assert_eq!(fence_completed_value(&fence), 2);
     assert_eq!(cpu_fence_value(&fence), 0);
+    assert_eq!(host.create_list_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.destroy_attempts.load(Ordering::SeqCst), 0);
 }
 
 fn run_child(child_test: &str, marker: &str, trace_env: Option<&str>) -> String {
@@ -1053,7 +980,6 @@ fn queue_submit_diag_child_signal_wait_failure_context() {
         return;
     }
     let faults = FaultQueues {
-        create_command_list: VecDeque::from([GpuError::Unsupported("synthetic create list")]),
         submit: VecDeque::from([GpuError::OutOfMemory, GpuError::DeviceLost]),
         ..Default::default()
     };
@@ -1062,11 +988,7 @@ fn queue_submit_diag_child_signal_wait_failure_context() {
     let (_, signal_fence) = test_fence(&host, &dyn_host, 0);
     let (_, wait_fence) = test_fence(&host, &dyn_host, 3);
 
-    // First Signal: create-list failure, E_FAIL, no CPU fallback.
-    assert_eq!(call_signal(&queue, &signal_fence, 7), E_FAIL);
-    assert_eq!(fence_completed_value(&signal_fence), 0);
-    assert_eq!(cpu_fence_value(&signal_fence), 0);
-    // Second Signal: submit failure, E_FAIL, CPU fallback reaches 7.
+    // Signal: submit failure, E_FAIL, CPU fallback reaches 7.
     assert_eq!(call_signal(&queue, &signal_fence, 7), E_FAIL);
     assert_eq!(fence_completed_value(&signal_fence), 7);
     assert_eq!(cpu_fence_value(&signal_fence), 7);
@@ -1089,27 +1011,18 @@ fn signal_wait_failures_emit_contextual_warning_lines() {
         .lines()
         .filter(|line| line.contains("[nyxia-d3d12]"))
         .collect();
-    assert_eq!(diag_lines.len(), 3);
-
-    let create_line = single_line(
-        &text,
-        "ID3D12CommandQueue::Signal create_command_list failed:",
-    );
-    assert_eq!(
-        create_line,
-        "[nyxia-d3d12] ID3D12CommandQueue::Signal create_command_list failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=7, command_lists=0, segments=0, error=Unsupported(\"synthetic create list\") (unsupported: synthetic create list)"
-    );
+    assert_eq!(diag_lines.len(), 2);
 
     let signal_line = single_line(&text, "ID3D12CommandQueue::Signal submit failed:");
     assert_eq!(
         signal_line,
-        "[nyxia-d3d12] ID3D12CommandQueue::Signal submit failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=7, command_lists=1, segments=1, error=OutOfMemory (out of memory)"
+        "[nyxia-d3d12] ID3D12CommandQueue::Signal submit failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=7, command_lists=0, segments=0, error=OutOfMemory (out of memory)"
     );
 
     let wait_line = single_line(&text, "ID3D12CommandQueue::Wait submit failed:");
     assert_eq!(
         wait_line,
-        "[nyxia-d3d12] ID3D12CommandQueue::Wait submit failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=9, command_lists=1, segments=1, error=DeviceLost (device lost)"
+        "[nyxia-d3d12] ID3D12CommandQueue::Wait submit failed: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=9, command_lists=0, segments=0, error=DeviceLost (device lost)"
     );
 
     assert!(!text.contains("submit ok"));
@@ -1167,11 +1080,11 @@ fn success_trace_enabled_emits_three_bounded_lines() {
     );
     assert_eq!(
         diag_lines[1],
-        "[nyxia-d3d12] ID3D12CommandQueue::Signal submit ok: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=1, command_lists=1, segments=1"
+        "[nyxia-d3d12] ID3D12CommandQueue::Signal submit ok: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=1, command_lists=0, segments=0"
     );
     assert_eq!(
         diag_lines[2],
-        "[nyxia-d3d12] ID3D12CommandQueue::Wait submit ok: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=1, command_lists=1, segments=1"
+        "[nyxia-d3d12] ID3D12CommandQueue::Wait submit ok: queue={type=2, priority=7, flags=0x40, node_mask=0x5}, fence_value=1, command_lists=0, segments=0"
     );
     assert_eq!(text.matches("submit ok").count(), 3);
     assert!(!text.contains("submit failed"));

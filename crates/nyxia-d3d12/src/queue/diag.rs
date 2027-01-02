@@ -99,8 +99,11 @@ impl QueueDiagOperation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QueueDiagStage {
     FlushUploads,
+    #[cfg(test)]
     CreateCommandList,
+    #[cfg(test)]
     BeginCommandList,
+    #[cfg(test)]
     EndCommandList,
     Replay,
     ReaperFailed,
@@ -114,8 +117,11 @@ impl QueueDiagStage {
     fn label(self) -> &'static str {
         match self {
             QueueDiagStage::FlushUploads => "flush_uploads",
+            #[cfg(test)]
             QueueDiagStage::CreateCommandList => "create_command_list",
+            #[cfg(test)]
             QueueDiagStage::BeginCommandList => "begin_command_list",
+            #[cfg(test)]
             QueueDiagStage::EndCommandList => "end_command_list",
             QueueDiagStage::Replay => "replay",
             QueueDiagStage::ReaperFailed => "reaper_failed",
