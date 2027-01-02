@@ -31,6 +31,21 @@ fn active_ctx() -> Option<Arc<KernelContext>> {
     ctx
 }
 
+/// Borrow the active [`KernelContext`] without cloning its [`Arc`].
+///
+/// Use only in leaf thunks that never call [`KernelContext::enter`] or drop a [`KernelGuard`].
+#[inline]
+fn with_active_ctx<R>(f: impl FnOnce(&KernelContext) -> R) -> Option<R> {
+    let res = KernelContext::with_current(|ctx| {
+        ctx.modules.sync_active_guest_static_tls();
+        f(ctx)
+    });
+    if res.is_none() {
+        set_last_error(ERROR_INVALID_HANDLE);
+    }
+    res
+}
+
 unsafe fn read_utf16_z(ptr: *const u16) -> Option<String> {
     if ptr.is_null() {
         return None;

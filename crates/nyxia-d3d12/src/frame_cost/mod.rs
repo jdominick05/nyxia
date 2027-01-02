@@ -600,10 +600,15 @@ pub fn scope(category: Category) -> Scope {
     enter_scope(category)
 }
 
-fn enter_scope(category: Category) -> Scope {
+fn enter_scope_active(category: Category) -> bool {
     let now = wall_clock_now();
-    let active = with_thread(|state| state.push_scope(category, now)).is_some();
-    Scope { active }
+    with_thread(|state| state.push_scope(category, now)).is_some()
+}
+
+fn enter_scope(category: Category) -> Scope {
+    Scope {
+        active: enter_scope_active(category),
+    }
 }
 
 fn exit_scope() {
@@ -768,17 +773,8 @@ pub fn note_fence_event(handle: u64) {
     }
 }
 
-/// A guest thread is about to block on `handles` (none for a sleep).
-#[inline]
-pub fn guest_wait(handles: &[u64]) -> Scope {
-    if !enabled() {
-        return Scope { active: false };
-    }
-    enter_guest_wait(handles)
-}
-
-fn enter_guest_wait(handles: &[u64]) -> Scope {
-    let category = if handles.is_empty() {
+fn guest_wait_category(handles: &[u64]) -> Category {
+    if handles.is_empty() {
         Category::GuestSleep
     } else {
         let events = lock(fence_events());
@@ -787,8 +783,31 @@ fn enter_guest_wait(handles: &[u64]) -> Scope {
         } else {
             Category::GuestWait
         }
-    };
-    enter_scope(category)
+    }
+}
+
+/// A guest thread is about to block on `handles` (none for a sleep).
+#[inline]
+pub fn guest_wait(handles: &[u64]) -> Scope {
+    if !enabled() {
+        return Scope { active: false };
+    }
+    enter_scope(guest_wait_category(handles))
+}
+
+/// Begin a guest-wait scope for `handles` (none for a sleep) without returning a guard.
+///
+/// Returns `true` when a scope was pushed and the caller must later invoke [`end_guest_wait`].
+/// Prefer [`guest_wait`] in Rust callers when returning a [`Scope`] is practical.
+#[inline]
+pub fn begin_guest_wait(handles: &[u64]) -> bool {
+    enabled() && enter_scope_active(guest_wait_category(handles))
+}
+
+/// Close a guest-wait scope previously opened by [`begin_guest_wait`] returning `true`.
+#[inline]
+pub fn end_guest_wait() {
+    exit_scope();
 }
 
 /// What descriptor slot scans did, on every thread.

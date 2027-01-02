@@ -20,9 +20,43 @@ use super::{
 
 const SLOW_WAIT_THRESHOLD_US: u128 = 100_000; // 100 ms
 
-/// Called before a guest thread blocks, with the handles it waits on (none for a sleep). The
-/// returned value is dropped when the thread resumes.
-pub type GuestWaitObserver = fn(&[u64]) -> Box<dyn std::any::Any>;
+/// Zero-allocation hooks invoked around a blocking guest wait or sleep.
+#[derive(Clone, Copy, Debug)]
+pub struct GuestWaitObserver {
+    /// Called before a guest thread blocks, with the handles it waits on (none for a sleep).
+    /// Returns `Some(token)` to invoke [`Self::on_exit`] when the thread resumes, or `None`
+    /// to skip the exit callback.
+    pub on_enter: fn(&[u64]) -> Option<usize>,
+    /// Called with the token returned by [`Self::on_enter`] when the wait finishes.
+    pub on_exit: fn(usize),
+}
+
+/// Stack-allocated RAII guard returned by [`observe_guest_wait`].
+#[must_use]
+pub struct GuestWaitGuard {
+    on_exit: Option<fn(usize)>,
+    token: usize,
+}
+
+impl GuestWaitGuard {
+    /// A no-op guard that invokes no observer callback on drop.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            on_exit: None,
+            token: 0,
+        }
+    }
+}
+
+impl Drop for GuestWaitGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(on_exit) = self.on_exit.take() {
+            on_exit(self.token);
+        }
+    }
+}
 
 static GUEST_WAIT_OBSERVER: std::sync::OnceLock<GuestWaitObserver> = std::sync::OnceLock::new();
 
@@ -31,8 +65,18 @@ pub fn set_guest_wait_observer(observer: GuestWaitObserver) {
     let _ = GUEST_WAIT_OBSERVER.set(observer);
 }
 
-pub(crate) fn observe_guest_wait(handles: &[u64]) -> Option<Box<dyn std::any::Any>> {
-    GUEST_WAIT_OBSERVER.get().map(|observer| observer(handles))
+#[inline]
+pub(crate) fn observe_guest_wait(handles: &[u64]) -> GuestWaitGuard {
+    let Some(observer) = GUEST_WAIT_OBSERVER.get() else {
+        return GuestWaitGuard::empty();
+    };
+    match (observer.on_enter)(handles) {
+        Some(token) => GuestWaitGuard {
+            on_exit: Some(observer.on_exit),
+            token,
+        },
+        None => GuestWaitGuard::empty(),
+    }
 }
 
 /// Zero-overhead probe for instrumenting blocking synchronization waits.
@@ -169,7 +213,7 @@ impl CondWaiter {
     fn wait_timeout(&self, timeout: Option<Duration>) -> bool {
         let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let mut g = self.woken.lock().unwrap_or_else(|e| e.into_inner());
-        let _observed = (!*g).then(|| observe_guest_wait(&[0]));
+        let _observed = (!*g && timeout != Some(Duration::ZERO)).then(|| observe_guest_wait(&[0]));
         while !*g {
             if let Some(dl) = deadline {
                 let now = Instant::now();
@@ -326,7 +370,11 @@ impl KernelContext {
             Some(Duration::from_millis(u64::from(timeout_ms)))
         };
         let w = as_os_waitable(&waitable);
-        let observed = observe_guest_wait(&[handle]);
+        let observed = if timeout_ms == 0 {
+            GuestWaitGuard::empty()
+        } else {
+            observe_guest_wait(&[handle])
+        };
         let waited = wait_multiple(&[w], false, timeout);
         drop(observed);
         let result = match waited {
@@ -403,7 +451,11 @@ impl KernelContext {
         } else {
             Some(Duration::from_millis(u64::from(timeout_ms)))
         };
-        let observed = observe_guest_wait(handles);
+        let observed = if timeout_ms == 0 {
+            GuestWaitGuard::empty()
+        } else {
+            observe_guest_wait(handles)
+        };
         let waited = wait_multiple(&waitables, wait_all, timeout);
         drop(observed);
         let result = match waited {
@@ -813,7 +865,11 @@ impl KernelContext {
         let cmp = unsafe { std::slice::from_raw_parts(compare_address, address_size) };
         let timeout =
             (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
-        let observed = observe_guest_wait(&[0]);
+        let observed = if timeout_ms == 0 {
+            GuestWaitGuard::empty()
+        } else {
+            observe_guest_wait(&[0])
+        };
         // SAFETY: caller guarantees `address` is readable for `address_size` bytes.
         let waited = unsafe {
             self.address_wait_table

@@ -10,16 +10,16 @@ nyxia_guest_fn! {
 pub unsafe extern "win64" fn win64_query_performance_counter(
         lp_performance_count: *mut i64,
     ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lp_performance_count.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        // SAFETY: `lp_performance_count` is non-null and writable per Win64 contract.
-        unsafe { *lp_performance_count = ctx.query_performance_counter() as i64 };
-        1
+        with_active_ctx(|ctx| {
+            if lp_performance_count.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: `lp_performance_count` is non-null and writable per Win64 contract.
+            unsafe { *lp_performance_count = ctx.query_performance_counter() as i64 };
+            1
+        })
+        .unwrap_or(0)
     }
 }
 
@@ -29,26 +29,30 @@ nyxia_guest_fn! {
 /// # Safety
 /// `lp_frequency` must point to writable `i64` storage.
 pub unsafe extern "win64" fn win64_query_performance_frequency(lp_frequency: *mut i64) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        if lp_frequency.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        // SAFETY: `lp_frequency` is non-null and writable per Win64 contract.
-        unsafe { *lp_frequency = ctx.query_performance_frequency() as i64 };
-        1
+        with_active_ctx(|ctx| {
+            if lp_frequency.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: `lp_frequency` is non-null and writable per Win64 contract.
+            unsafe { *lp_frequency = ctx.query_performance_frequency() as i64 };
+            1
+        })
+        .unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `Sleep`.
 pub extern "win64" fn win64_sleep(dw_milliseconds: u32) {
-        if let Some(ctx) = active_ctx() {
-            let _observed = crate::kernel::observe_guest_wait(&[]);
+        with_active_ctx(|ctx| {
+            let _observed = if dw_milliseconds == 0 {
+                crate::kernel::GuestWaitGuard::empty()
+            } else {
+                crate::kernel::observe_guest_wait(&[])
+            };
             ctx.sleep_ms(dw_milliseconds);
-        }
+        });
     }
 }
 
@@ -60,45 +64,37 @@ pub extern "win64" fn win64_create_event_a(
         b_initial_state: i32,
         _lp_name: *const u8,
     ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let handle = ctx.create_event(b_manual_reset != 0, b_initial_state != 0);
-        if handle == INVALID_HANDLE_VALUE {
-            0
-        } else {
-            handle
-        }
+        with_active_ctx(|ctx| {
+            let handle = ctx.create_event(b_manual_reset != 0, b_initial_state != 0);
+            if handle == INVALID_HANDLE_VALUE {
+                0
+            } else {
+                handle
+            }
+        })
+        .unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `SetEvent`.
 pub extern "win64" fn win64_set_event(h_event: u64) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.set_event(h_event).is_ok())
+        with_active_ctx(|ctx| i32::from(ctx.set_event(h_event).is_ok())).unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `ResetEvent`.
 pub extern "win64" fn win64_reset_event(h_event: u64) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.reset_event(h_event).is_ok())
+        with_active_ctx(|ctx| i32::from(ctx.reset_event(h_event).is_ok())).unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `WaitForSingleObject`.
 pub extern "win64" fn win64_wait_for_single_object(h_handle: u64, dw_milliseconds: u32) -> u32 {
-        let Some(ctx) = active_ctx() else {
-            return WAIT_FAILED;
-        };
-        ctx.wait_for_single_object(h_handle, dw_milliseconds)
+        with_active_ctx(|ctx| ctx.wait_for_single_object(h_handle, dw_milliseconds))
+            .unwrap_or(WAIT_FAILED)
     }
 }
 
@@ -113,26 +109,24 @@ pub unsafe extern "win64" fn win64_wait_for_multiple_objects(
         b_wait_all: i32,
         dw_milliseconds: u32,
     ) -> u32 {
-        let Some(ctx) = active_ctx() else {
-            return WAIT_FAILED;
-        };
-        let count = n_count as usize;
-        if count == 0 || count > MAXIMUM_WAIT_OBJECTS || lp_handles.is_null() {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return WAIT_FAILED;
-        }
-        // SAFETY: caller guarantees `lp_handles` points to `count` valid `u64` handles.
-        let handles = unsafe { std::slice::from_raw_parts(lp_handles, count) };
-        ctx.wait_for_multiple_objects(handles, b_wait_all != 0, dw_milliseconds)
+        with_active_ctx(|ctx| {
+            let count = n_count as usize;
+            if count == 0 || count > MAXIMUM_WAIT_OBJECTS || lp_handles.is_null() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return WAIT_FAILED;
+            }
+            // SAFETY: caller guarantees `lp_handles` points to `count` valid `u64` handles.
+            let handles = unsafe { std::slice::from_raw_parts(lp_handles, count) };
+            ctx.wait_for_multiple_objects(handles, b_wait_all != 0, dw_milliseconds)
+        })
+        .unwrap_or(WAIT_FAILED)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `InitializeCriticalSection`.
 pub extern "win64" fn win64_initialize_critical_section(lp_critical_section: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.initialize_critical_section(lp_critical_section);
-        }
+        with_active_ctx(|ctx| ctx.initialize_critical_section(lp_critical_section));
     }
 }
 
@@ -142,122 +136,96 @@ pub extern "win64" fn win64_initialize_critical_section_and_spin_count(
         lp_critical_section: usize,
         _dw_spin_count: u32,
     ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.initialize_critical_section(lp_critical_section);
-        1
+        with_active_ctx(|ctx| {
+            ctx.initialize_critical_section(lp_critical_section);
+            1
+        })
+        .unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `EnterCriticalSection`.
 pub extern "win64" fn win64_enter_critical_section(lp_critical_section: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.enter_critical_section(lp_critical_section);
-        }
+        with_active_ctx(|ctx| ctx.enter_critical_section(lp_critical_section));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `TryEnterCriticalSection`.
 pub extern "win64" fn win64_try_enter_critical_section(lp_critical_section: usize) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.try_enter_critical_section(lp_critical_section))
+        with_active_ctx(|ctx| i32::from(ctx.try_enter_critical_section(lp_critical_section)))
+            .unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `LeaveCriticalSection`.
 pub extern "win64" fn win64_leave_critical_section(lp_critical_section: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.leave_critical_section(lp_critical_section);
-        }
+        with_active_ctx(|ctx| ctx.leave_critical_section(lp_critical_section));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `DeleteCriticalSection`.
 pub extern "win64" fn win64_delete_critical_section(lp_critical_section: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.delete_critical_section(lp_critical_section);
-        }
+        with_active_ctx(|ctx| ctx.delete_critical_section(lp_critical_section));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `InitializeSRWLock`.
 pub extern "win64" fn win64_initialize_srw_lock(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.initialize_srw_lock(srw_lock);
-        }
+        with_active_ctx(|ctx| ctx.initialize_srw_lock(srw_lock));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `AcquireSRWLockExclusive`.
 pub extern "win64" fn win64_acquire_srw_lock_exclusive(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.acquire_srw_exclusive(srw_lock);
-        }
+        with_active_ctx(|ctx| ctx.acquire_srw_exclusive(srw_lock));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `ReleaseSRWLockExclusive`.
 pub extern "win64" fn win64_release_srw_lock_exclusive(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.release_srw_exclusive(srw_lock);
-        }
+        with_active_ctx(|ctx| ctx.release_srw_exclusive(srw_lock));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `AcquireSRWLockShared`.
 pub extern "win64" fn win64_acquire_srw_lock_shared(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.acquire_srw_shared(srw_lock);
-        }
+        with_active_ctx(|ctx| ctx.acquire_srw_shared(srw_lock));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `ReleaseSRWLockShared`.
 pub extern "win64" fn win64_release_srw_lock_shared(srw_lock: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.release_srw_shared(srw_lock);
-        }
+        with_active_ctx(|ctx| ctx.release_srw_shared(srw_lock));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `TryAcquireSRWLockExclusive`.
 pub extern "win64" fn win64_try_acquire_srw_lock_exclusive(srw_lock: usize) -> u8 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        u8::from(ctx.try_acquire_srw_exclusive(srw_lock))
+        with_active_ctx(|ctx| u8::from(ctx.try_acquire_srw_exclusive(srw_lock))).unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `TryAcquireSRWLockShared`.
 pub extern "win64" fn win64_try_acquire_srw_lock_shared(srw_lock: usize) -> u8 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        u8::from(ctx.try_acquire_srw_shared(srw_lock))
+        with_active_ctx(|ctx| u8::from(ctx.try_acquire_srw_shared(srw_lock))).unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `InitializeConditionVariable`.
 pub extern "win64" fn win64_initialize_condition_variable(cv: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.initialize_condition_variable(cv);
-        }
+        with_active_ctx(|ctx| ctx.initialize_condition_variable(cv));
     }
 }
 
@@ -268,10 +236,8 @@ pub extern "win64" fn win64_sleep_condition_variable_cs(
         cs: usize,
         dw_milliseconds: u32,
     ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.sleep_condition_variable_cs(cv, cs, dw_milliseconds))
+        with_active_ctx(|ctx| i32::from(ctx.sleep_condition_variable_cs(cv, cs, dw_milliseconds)))
+            .unwrap_or(0)
     }
 }
 
@@ -283,28 +249,24 @@ pub extern "win64" fn win64_sleep_condition_variable_srw(
         dw_milliseconds: u32,
         flags: u32,
     ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.sleep_condition_variable_srw(cv, srw, dw_milliseconds, flags))
+        with_active_ctx(|ctx| {
+            i32::from(ctx.sleep_condition_variable_srw(cv, srw, dw_milliseconds, flags))
+        })
+        .unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `WakeConditionVariable`.
 pub extern "win64" fn win64_wake_condition_variable(cv: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.wake_condition_variable(cv);
-        }
+        with_active_ctx(|ctx| ctx.wake_condition_variable(cv));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `WakeAllConditionVariable`.
 pub extern "win64" fn win64_wake_all_condition_variable(cv: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.wake_all_condition_variable(cv);
-        }
+        with_active_ctx(|ctx| ctx.wake_all_condition_variable(cv));
     }
 }
 
@@ -316,10 +278,7 @@ pub extern "win64" fn win64_create_semaphore_a(
         l_maximum_count: i32,
         _lp_name: *const u8,
     ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.create_semaphore(l_initial_count, l_maximum_count)
+        with_active_ctx(|ctx| ctx.create_semaphore(l_initial_count, l_maximum_count)).unwrap_or(0)
     }
 }
 
@@ -331,10 +290,7 @@ pub extern "win64" fn win64_create_semaphore_w(
         l_maximum_count: i32,
         _lp_name: *const u16,
     ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.create_semaphore(l_initial_count, l_maximum_count)
+        with_active_ctx(|ctx| ctx.create_semaphore(l_initial_count, l_maximum_count)).unwrap_or(0)
     }
 }
 
@@ -348,10 +304,7 @@ pub unsafe extern "win64" fn win64_release_semaphore(
         l_release_count: i32,
         lp_previous_count: *mut i32,
     ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        match ctx.release_semaphore(h_semaphore, l_release_count) {
+        with_active_ctx(|ctx| match ctx.release_semaphore(h_semaphore, l_release_count) {
             Ok(prev) => {
                 if !lp_previous_count.is_null() {
                     // SAFETY: `lp_previous_count` is non-null and writable per Win64 contract.
@@ -360,7 +313,8 @@ pub unsafe extern "win64" fn win64_release_semaphore(
                 1
             }
             Err(_) => 0,
-        }
+        })
+        .unwrap_or(0)
     }
 }
 
@@ -371,10 +325,7 @@ pub extern "win64" fn win64_create_mutex_a(
         b_initial_owner: i32,
         _lp_name: *const u8,
     ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.create_mutex(b_initial_owner != 0)
+        with_active_ctx(|ctx| ctx.create_mutex(b_initial_owner != 0)).unwrap_or(0)
     }
 }
 
@@ -385,20 +336,14 @@ pub extern "win64" fn win64_create_mutex_w(
         b_initial_owner: i32,
         _lp_name: *const u16,
     ) -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        ctx.create_mutex(b_initial_owner != 0)
+        with_active_ctx(|ctx| ctx.create_mutex(b_initial_owner != 0)).unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `ReleaseMutex`.
 pub extern "win64" fn win64_release_mutex(h_mutex: u64) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        i32::from(ctx.release_mutex(h_mutex).is_ok())
+        with_active_ctx(|ctx| i32::from(ctx.release_mutex(h_mutex).is_ok())).unwrap_or(0)
     }
 }
 
@@ -413,31 +358,27 @@ pub unsafe extern "win64" fn win64_wait_on_address(
         address_size: usize,
         dw_milliseconds: u32,
     ) -> i32 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        // SAFETY: caller guarantees `address` and `compare_address` are readable.
-        i32::from(unsafe {
-            ctx.wait_on_address(address, compare_address, address_size, dw_milliseconds)
+        with_active_ctx(|ctx| {
+            // SAFETY: caller guarantees `address` and `compare_address` are readable.
+            i32::from(unsafe {
+                ctx.wait_on_address(address, compare_address, address_size, dw_milliseconds)
+            })
         })
+        .unwrap_or(0)
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `WakeByAddressSingle`.
 pub extern "win64" fn win64_wake_by_address_single(address: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.wake_by_address_single(address);
-        }
+        with_active_ctx(|ctx| ctx.wake_by_address_single(address));
     }
 }
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `WakeByAddressAll`.
 pub extern "win64" fn win64_wake_by_address_all(address: usize) {
-        if let Some(ctx) = active_ctx() {
-            ctx.wake_by_address_all(address);
-        }
+        with_active_ctx(|ctx| ctx.wake_by_address_all(address));
     }
 }
 
@@ -457,12 +398,12 @@ pub unsafe extern "win64" fn win64_initialize_slist_head(list_head: *mut [u64; 2
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `kernel32!GetTickCount64`.
 pub extern "win64" fn win64_get_tick_count64() -> u64 {
-        let Some(ctx) = active_ctx() else {
-            return 0;
-        };
-        let freq = u128::from(ctx.query_performance_frequency().max(1));
-        let count = u128::from(ctx.query_performance_counter());
-        ((count * 1000) / freq) as u64
+        with_active_ctx(|ctx| {
+            let freq = u128::from(ctx.query_performance_frequency().max(1));
+            let count = u128::from(ctx.query_performance_counter());
+            ((count * 1000) / freq) as u64
+        })
+        .unwrap_or(0)
     }
 }
 
@@ -473,11 +414,10 @@ pub extern "win64" fn win64_initialize_critical_section_ex(
         _dw_spin_count: u32,
         _flags: u32,
     ) -> i32 {
-        if let Some(ctx) = active_ctx() {
+        with_active_ctx(|ctx| {
             ctx.initialize_critical_section(cs);
             1
-        } else {
-            0
-        }
+        })
+        .unwrap_or(0)
     }
 }
