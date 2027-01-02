@@ -4,8 +4,6 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use gantry_host_api::BufferId;
-
 use crate::query_heap::{query_entry_size_for_heap, query_heap_desc};
 use crate::resource::{
     BufferSubrangeResolution, ID3D12Resource, ResourceInner, is_active_resource,
@@ -31,14 +29,8 @@ pub(crate) struct PendingQueryResolve {
     pub(crate) num_queries: u32,
     /// Destination buffer resource kept alive until `Reset`/`Drop`.
     pub(crate) dst_res: Arc<ResourceInner>,
-    /// Underlying host `BufferId` of `dst_res`.
-    #[allow(dead_code)]
-    pub(crate) dst_buf_id: BufferId,
     /// Guest-relative destination byte offset (`aligned_destination_buffer_offset`).
     pub(crate) dst_offset: u64,
-    /// Host-buffer destination byte offset (`dst_offset + dst_res.host_buffer_offset()`).
-    #[allow(dead_code)]
-    pub(crate) host_offset: u64,
     /// `true` for Xbox-origin command lists where `dst_res.gpu_address` may name a guest VA.
     pub(crate) is_xbox: bool,
 }
@@ -198,7 +190,7 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
             trace_cmdlist_query("ResolveQueryData", ty, 0, "noop");
             return;
         }
-        let resolved = match inner.try_buffer_handle_fast() {
+        let _resolved = match inner.try_buffer_handle_fast() {
             Some(Ok(h)) => {
                 let Some(host_offset) = aligned_destination_buffer_offset.checked_add(h.host_offset)
                 else {
@@ -288,9 +280,7 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
             entry_size,
             num_queries,
             dst_res: Arc::clone(inner),
-            dst_buf_id: resolved.0,
             dst_offset: aligned_destination_buffer_offset,
-            host_offset: resolved.1,
             is_xbox: obj.state.is_xbox,
         });
     }

@@ -19957,6 +19957,82 @@ fn placed_descriptor_heap_evicts_placed_buffer_for_full_watch_and_tail_subrange_
         refusals_before
     );
 
+    // Bounds validation on `resolve_buffer_subrange` rejects OOB/overflow before touching importer.
+    assert!(matches!(
+        placed_res
+            .state
+            .inner
+            .resolve_buffer_subrange(BUF_BYTES as u64 + 1, 16, "TestOob"),
+        BufferSubrangeResolution::Refused(
+            crate::resource::ImportedBackingRefusal::InvalidRangeOrConfig
+        )
+    ));
+    assert!(matches!(
+        placed_res
+            .state
+            .inner
+            .resolve_buffer_subrange(u64::MAX - 4, 16, "TestOverflow"),
+        BufferSubrangeResolution::Refused(
+            crate::resource::ImportedBackingRefusal::InvalidRangeOrConfig
+        )
+    ));
+
+    // `CopyBufferRegion` on the non-overlapping tail succeeds in the `fail_large_create`
+    // fallback-cap regime without incrementing evicted refusals, passing the exact clamped slab
+    // handle with `src.offset == 0` (no double-added offset).
+    let dst_id = host
+        .create_buffer(&BufferDesc::new(
+            256,
+            BufferUsage {
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .expect("dst buf");
+    let dst_desc = D3D12_RESOURCE_DESC {
+        width: 256,
+        ..res_desc
+    };
+    let dst_res = crate::resource::new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(dst_id),
+        dst_desc,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &dev.state.upload_tracker,
+    );
+    let refusals_before_copy = placed_res.state.inner.evicted_refusal_count();
+    unsafe {
+        ((*cl.vtbl).copy_buffer_region)(
+            cl.as_void_ptr(),
+            dst_res.as_void_ptr(),
+            0,
+            placed_res.as_void_ptr(),
+            tail_off,
+            256,
+        );
+    }
+    assert_eq!(
+        placed_res.state.inner.evicted_refusal_count(),
+        refusals_before_copy
+    );
+    assert!(matches!(
+        placed_res.state.inner.try_buffer_handle_fast(),
+        Some(Err(()))
+    ));
+    drop(dst_res);
+
+    // `Map` on the evicted placed buffer overlapping the excluded heap succeeds with the guest VA
+    // in the `fail_large_create` fallback-cap regime (since the guest range is committed-readable).
+    let mut mapped: *mut std::ffi::c_void = 0xDEADusize as *mut std::ffi::c_void;
+    let map_hr = unsafe {
+        ((*placed_res.vtbl).map)(placed_res.as_void_ptr(), 0, std::ptr::null(), &mut mapped)
+    };
+    assert_eq!(map_hr, S_OK);
+    assert_eq!(mapped, base as *mut std::ffi::c_void);
+
     assert_eq!(release_heap(heap_ptr), 0);
     drop(sig);
     drop(cl);

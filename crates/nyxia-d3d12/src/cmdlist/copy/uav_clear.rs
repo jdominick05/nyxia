@@ -131,14 +131,13 @@ unsafe fn record_clear_uav(
             );
         }
     }
-    let buffer_view_meta = resolved.entry.get_buffer_view_meta(resolved.slot);
-    let uav_slot = {
+    let (uav_slot, buffer_view_meta) = {
         let slots = resolved
             .entry
             .slots
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        match slots.get(resolved.slot as usize) {
+        let slot = match slots.get(resolved.slot as usize) {
             Some(CpuDescriptorSlot::Shader(Descriptor::Buffer(bv))) => UavSlot::Buffer(*bv),
             Some(CpuDescriptorSlot::Shader(Descriptor::StorageTexture(view_id))) => {
                 UavSlot::StorageTexture {
@@ -147,7 +146,9 @@ unsafe fn record_clear_uav(
                 }
             }
             _ => return,
-        }
+        };
+        let meta = resolved.entry.get_buffer_view_meta(resolved.slot);
+        (slot, meta)
     };
     // Validate GPU descriptor handle against a live shader-visible CBV_SRV_UAV heap.
     let Some((gpu_heap_id, gpu_slot)) = decode_gpu_handle(view_gpu_handle) else {

@@ -446,9 +446,16 @@ impl DynamicImportedBacking {
         }
         // Prefer caching a full-range reacquisition whenever the entire logical buffer is live and
         // unexcluded (so remapped placed buffers retain full-range fast-path caching across
-        // subsequent accesses). Only fall back to a partial subrange lease when the full range
-        // cannot be re-acquired (e.g. an excluded descriptor heap overlaps part of the buffer).
-        if let Ok(full) = self.reacquire_full_inner(guest_va, logical_size, op, false) {
+        // subsequent accesses). Skip the futile full-range attempt when an active exclusion already
+        // overlaps `[guest_va .. guest_va + logical_size)`, and fall back to a partial subrange
+        // lease without overwriting `self.reacquired`.
+        let overlaps_excluded = self
+            .importer
+            .as_ref()
+            .is_some_and(|imp| imp.overlaps_excluded(guest_va, logical_size));
+        if !overlaps_excluded
+            && let Ok(full) = self.reacquire_full_inner(guest_va, logical_size, op, false)
+        {
             return offset_live(full).ok_or_else(|| {
                 let refusal = ImportedBackingRefusal::InvalidRangeOrConfig;
                 self.refusals.fetch_add(1, Ordering::Relaxed);
@@ -628,6 +635,14 @@ impl ResourceInner {
         len: u64,
         op: &'static str,
     ) -> BufferSubrangeResolution {
+        if self.desc.width > 0
+            && (offset > self.desc.width
+                || offset
+                    .checked_add(len)
+                    .is_none_or(|end| end > self.desc.width))
+        {
+            return BufferSubrangeResolution::Refused(ImportedBackingRefusal::InvalidRangeOrConfig);
+        }
         match self.try_buffer_handle_fast() {
             None => BufferSubrangeResolution::NotBuffer,
             Some(Ok(handle)) => match handle.host_offset.checked_add(offset) {
@@ -707,7 +722,57 @@ impl ResourceInner {
                 map_addr: initial_addr,
             });
         }
-        dynamic.reacquire_full(self.gpu_address, self.desc.width, "Map")
+        if let Some(importer) = dynamic.importer.as_ref()
+            && self.gpu_address != 0
+            && importer.overlaps_excluded(self.gpu_address, self.desc.width)
+        {
+            let Some(query) = importer.virtual_allocation_query() else {
+                let refusal = ImportedBackingRefusal::InvalidRangeOrConfig;
+                dynamic.refusals.fetch_add(1, Ordering::Relaxed);
+                record_evicted_refusal("Map", refusal);
+                return Err(refusal);
+            };
+            if !super::is_committed_readable_guest_range(query, self.gpu_address, self.desc.width) {
+                let refusal = ImportedBackingRefusal::UnmappedOrUncommitted;
+                dynamic.refusals.fetch_add(1, Ordering::Relaxed);
+                record_evicted_refusal("Map", refusal);
+                return Err(refusal);
+            }
+            let Ok(map_addr) = usize::try_from(self.gpu_address) else {
+                let refusal = ImportedBackingRefusal::InvalidRangeOrConfig;
+                dynamic.refusals.fetch_add(1, Ordering::Relaxed);
+                record_evicted_refusal("Map", refusal);
+                return Err(refusal);
+            };
+            return Ok(ResolvedImportedBuffer {
+                buf_id: initial_buf_id,
+                host_offset: self.host_buffer_offset,
+                map_addr,
+            });
+        }
+        match dynamic.reacquire_full(self.gpu_address, self.desc.width, "Map") {
+            Ok(resolved) => Ok(resolved),
+            Err(ImportedBackingRefusal::ImportOverlap) => {
+                if let Some(importer) = dynamic.importer.as_ref()
+                    && let Some(query) = importer.virtual_allocation_query()
+                    && self.gpu_address != 0
+                    && super::is_committed_readable_guest_range(
+                        query,
+                        self.gpu_address,
+                        self.desc.width,
+                    )
+                    && let Ok(map_addr) = usize::try_from(self.gpu_address)
+                {
+                    return Ok(ResolvedImportedBuffer {
+                        buf_id: initial_buf_id,
+                        host_offset: self.host_buffer_offset,
+                        map_addr,
+                    });
+                }
+                Err(ImportedBackingRefusal::ImportOverlap)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Number of uses of this resource refused after import eviction (test helper).

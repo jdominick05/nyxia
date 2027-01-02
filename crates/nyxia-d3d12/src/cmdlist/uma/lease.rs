@@ -19,6 +19,16 @@ impl UmaAutoImporter {
         self.device_timeline.as_ref()
     }
 
+    /// Return whether `[va .. va + size)` overlaps any active host-import exclusion range.
+    #[inline]
+    pub(crate) fn overlaps_excluded(&self, va: u64, size: u64) -> bool {
+        let (Ok(va_usize), Ok(size_usize)) = (usize::try_from(va), usize::try_from(size)) else {
+            return false;
+        };
+        self.active_host_imports
+            .overlaps_excluded(va_usize, size_usize)
+    }
+
     /// Return `Some((buf_id, va - slab_base))` if `self` already owns a slab covering
     /// `[va .. va + size)` without performing any new host import.
     #[cfg_attr(not(test), allow(dead_code))]
