@@ -141,11 +141,6 @@ pub struct Taken {
     /// Pages a write was noted for since the last take. Pages left unprotected raise no fault
     /// and are not among them.
     pub written_pages: usize,
-    /// Whole-page byte ranges, counted from the start of the tracked range, that are included in
-    /// [`Self::ranges`] solely because of live [`DeviceUse::PlacedBuffer`] hold(s) (not mapped
-    /// twice, not written, not cooled, not freshly freed, not hot, and not under a host write
-    /// hold). Sub-page head/tail ranges are never included here.
-    pub placed_buffer_only: Vec<Range<usize>>,
 }
 
 /// The tracker of a host that cannot note writes.
@@ -264,8 +259,6 @@ struct State {
     /// Section memory a device holds, and other memory it holds, by chunk address.
     device_backing: HashMap<Backing, Held>,
     device_chunks: BTreeMap<usize, Held>,
-    /// Current [`DeviceUse`] for each live [`DeviceHold`], keyed by hold ID.
-    device_hold_uses: HashMap<u64, DeviceUse>,
     holds: Vec<(u64, usize, usize)>,
     next_id: u64,
 }
@@ -275,14 +268,6 @@ struct State {
 struct Held {
     count: u32,
     used_as: DeviceUse,
-    /// Number of active holds on this chunk whose [`DeviceUse`] is [`DeviceUse::PlacedBuffer`].
-    placed_buffer_count: u32,
-}
-
-impl Held {
-    fn is_placed_buffer_only(&self) -> bool {
-        self.count > 0 && self.placed_buffer_count == self.count
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -446,24 +431,8 @@ impl Tracked {
         found
     }
 
-    /// The byte ranges of whole pages in `pages` from the start of the tracked range, excluding
-    /// sub-page head/tail ranges.
-    fn whole_page_byte_ranges(&self, pages: &[u64]) -> Vec<Range<usize>> {
-        let page = self.page();
-        let head = self.first - self.addr;
-        runs(pages, self.pages)
-            .into_iter()
-            .map(|run| head + run.start * page..head + run.end * page)
-            .collect()
-    }
-
     /// The pages written since the last call, protected again.
-    fn take(
-        &mut self,
-        holds: &[(u64, usize, usize)],
-        freed: &[usize],
-        pb_chunks: &[u64],
-    ) -> Option<Taken> {
+    fn take(&mut self, holds: &[(u64, usize, usize)], freed: &[usize]) -> Option<Taken> {
         if self.lost {
             return None;
         }
@@ -472,11 +441,6 @@ impl Tracked {
         let held = self.held(holds);
         let mut report = vec![0; self.written.len()];
         let mut arm = vec![0; self.written.len()];
-        let mut pb_only = if pb_chunks.is_empty() {
-            Vec::new()
-        } else {
-            vec![0; self.written.len()]
-        };
         let mut written_pages = 0;
         // Watched again: reported once more, and protected before the caller reads.
         let mut again = vec![0; self.written.len()];
@@ -514,15 +478,6 @@ impl Tracked {
                 & !self.hot[word]
                 & !self.excluded[word]
                 & !held[word];
-            if !pb_only.is_empty() {
-                pb_only[word] = self.excluded[word]
-                    & pb_chunks[word]
-                    & !written
-                    & !cooled
-                    & !again[word]
-                    & !self.hot[word]
-                    & !held[word];
-            }
             // Held by a host write: seen as written by the next take, which protects it.
         }
         let page = self.page();
@@ -535,15 +490,9 @@ impl Tracked {
                 return None;
             }
         }
-        let placed_buffer_only = if pb_only.is_empty() {
-            Vec::new()
-        } else {
-            self.whole_page_byte_ranges(&pb_only)
-        };
         Some(Taken {
             ranges: self.byte_ranges(&report),
             written_pages,
-            placed_buffer_only,
         })
     }
 
@@ -815,36 +764,22 @@ pub(crate) fn mapping_change(addr: usize, len: usize) -> WriteHold {
 /// Dropping it gives them up to be watched again.
 #[must_use]
 #[derive(Debug, Default)]
-pub struct DeviceHold {
-    chunks: Vec<HeldChunk>,
-    id: u64,
-}
+pub struct DeviceHold(Vec<HeldChunk>);
 
 impl DeviceHold {
-    /// Name what the device holds the memory as, for the cover line and exclusion classification.
+    /// Name what the device holds the memory as, for the cover line.
     pub fn used_as(&self, used_as: DeviceUse) {
-        if self.chunks.is_empty() {
+        if self.0.is_empty() {
             return;
         }
         with_state(|state| {
-            let prev = state
-                .device_hold_uses
-                .insert(self.id, used_as)
-                .unwrap_or(DeviceUse::Other);
-            let was_pb = prev == DeviceUse::PlacedBuffer;
-            let now_pb = used_as == DeviceUse::PlacedBuffer;
-            for &chunk in &self.chunks {
+            for &chunk in &self.0 {
                 let held = match chunk {
                     HeldChunk::Section(backing) => state.device_backing.get_mut(&backing),
                     HeldChunk::Other(at) => state.device_chunks.get_mut(&at),
                 };
                 if let Some(held) = held {
                     held.used_as = used_as;
-                    if now_pb && !was_pb {
-                        held.placed_buffer_count += 1;
-                    } else if was_pb && !now_pb {
-                        held.placed_buffer_count = held.placed_buffer_count.saturating_sub(1);
-                    }
                 }
             }
         });
@@ -853,20 +788,15 @@ impl DeviceHold {
 
 impl Drop for DeviceHold {
     fn drop(&mut self) {
-        if self.chunks.is_empty() {
+        if self.0.is_empty() {
             return;
         }
         with_state(|state| {
-            let was_pb = state.device_hold_uses.remove(&self.id) == Some(DeviceUse::PlacedBuffer);
-            for chunk in self.chunks.drain(..) {
+            for chunk in self.0.drain(..) {
                 match chunk {
                     HeldChunk::Section(backing) => {
                         if let Some(held) = state.device_backing.get_mut(&backing) {
                             held.count -= 1;
-                            if was_pb {
-                                held.placed_buffer_count =
-                                    held.placed_buffer_count.saturating_sub(1);
-                            }
                             if held.count == 0 {
                                 state.device_backing.remove(&backing);
                             }
@@ -875,10 +805,6 @@ impl Drop for DeviceHold {
                     HeldChunk::Other(at) => {
                         if let Some(held) = state.device_chunks.get_mut(&at) {
                             held.count -= 1;
-                            if was_pb {
-                                held.placed_buffer_count =
-                                    held.placed_buffer_count.saturating_sub(1);
-                            }
                             if held.count == 0 {
                                 state.device_chunks.remove(&at);
                             }
@@ -904,9 +830,6 @@ pub fn device_hold(addr: usize, len: usize) -> DeviceHold {
         return DeviceHold::default();
     }
     with_state(|state| {
-        state.next_id += 1;
-        let id = state.next_id;
-        state.device_hold_uses.insert(id, DeviceUse::Other);
         let mut holds = Vec::new();
         for at in chunks(addr, len) {
             let (chunk, held) = match state.views.get(&at) {
@@ -915,7 +838,6 @@ pub fn device_hold(addr: usize, len: usize) -> DeviceHold {
                     state.device_backing.entry(backing).or_insert(Held {
                         count: 0,
                         used_as: DeviceUse::Other,
-                        placed_buffer_count: 0,
                     }),
                 ),
                 None => (
@@ -923,7 +845,6 @@ pub fn device_hold(addr: usize, len: usize) -> DeviceHold {
                     state.device_chunks.entry(at).or_insert(Held {
                         count: 0,
                         used_as: DeviceUse::Other,
-                        placed_buffer_count: 0,
                     }),
                 ),
             };
@@ -937,7 +858,7 @@ pub fn device_hold(addr: usize, len: usize) -> DeviceHold {
                 .is_some_and(|backing| state.device_backing.contains_key(backing))
                 || state.device_chunks.contains_key(&at)
         });
-        DeviceHold { chunks: holds, id }
+        DeviceHold(holds)
     })
 }
 
@@ -954,33 +875,8 @@ pub fn device_access_as(addr: usize, len: usize, used_as: DeviceUse) {
     if used_as != DeviceUse::Other {
         hold.used_as(used_as);
     }
-    if hold.id != 0 {
-        with_state(|state| {
-            state.device_hold_uses.remove(&hold.id);
-        });
-    }
     // Never given up.
-    hold.chunks.clear();
-}
-
-/// Bitmap of excluded pages in `range` whose chunk is held solely by
-/// [`DeviceUse::PlacedBuffer`] and is not mapped twice.
-fn placed_buffer_only_chunks(state: &State, range: &Tracked) -> Vec<u64> {
-    if range.excluded.iter().all(|&word| word == 0) {
-        return Vec::new();
-    }
-    let mut mask = vec![0u64; range.excluded.len()];
-    for at in chunks(range.first, range.end() - range.first) {
-        if !cover::is_placed_buffer_only(state, at) {
-            continue;
-        }
-        for index in range.pages_of(at, CHUNK) {
-            if bit(&range.excluded, index) {
-                set(&mut mask, index);
-            }
-        }
-    }
-    mask
+    hold.0.clear();
 }
 
 /// The pages of range `index` that are excluded although nothing keeps them so any more.
@@ -1098,12 +994,8 @@ impl TrackedWrites for Handle {
             } else {
                 Vec::new()
             };
-            let pb_chunks = state.ranges[self.index]
-                .as_ref()
-                .map(|range| placed_buffer_only_chunks(state, range))
-                .unwrap_or_default();
             let range = state.ranges[self.index].as_mut()?;
-            let found = range.take(&state.holds, &again, &pb_chunks);
+            let found = range.take(&state.holds, &again);
             if found.is_none() {
                 lose(state, self.index);
             }
