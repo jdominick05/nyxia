@@ -303,6 +303,7 @@ impl MeshPipelineTemplate {
             ms_subgroup_size,
             ps_subgroup_size,
             meta: None,
+            uses_directly_indexed_heap: None,
             va_table_meta: None,
             ms_cache_hit: false,
             ps_cache_hit: false,
@@ -516,6 +517,13 @@ impl MeshPipelineTemplate {
     #[must_use]
     pub fn resolved_meta(&self) -> Option<GraphicsSpirvMeta> {
         self.resolved().and_then(|r| r.meta)
+    }
+
+    /// Whether any stage of this resolved mesh pipeline may read a `ResourceHeap`/`SamplerHeap`
+    /// push-constant member. `None` before translation and for born-resolved templates.
+    #[must_use]
+    pub fn resolved_uses_directly_indexed_heap(&self) -> Option<bool> {
+        self.resolved().and_then(|r| r.uses_directly_indexed_heap)
     }
 
     /// Verified `#934`/`#935` VA-table metadata of the translated mesh stage, when this template
@@ -1027,6 +1035,7 @@ impl ComputePipelineTemplate {
             cs_words: SpirvModule::pinned(cs_words),
             cs_subgroup_size,
             meta,
+            uses_directly_indexed_heap: None,
             mutating_root_const_va_pairs: None,
             mutating_root_const_shifted_vas: None,
             mutating_indirect_va_descs: None,
@@ -1215,6 +1224,13 @@ impl ComputePipelineTemplate {
     #[must_use]
     pub fn resolved_meta(&self) -> Option<ComputeSpirvMeta> {
         self.resolved().and_then(|r| r.meta)
+    }
+
+    /// Whether this resolved compute pipeline may read a `ResourceHeap`/`SamplerHeap`
+    /// push-constant member. `None` before translation and for born-resolved templates.
+    #[must_use]
+    pub fn resolved_uses_directly_indexed_heap(&self) -> Option<bool> {
+        self.resolved().and_then(|r| r.uses_directly_indexed_heap)
     }
 
     /// SPIR-V-proven mutating root-constant VA pairs derived from the translated compute module

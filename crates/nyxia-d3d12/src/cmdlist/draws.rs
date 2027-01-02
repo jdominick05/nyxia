@@ -1520,6 +1520,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_root.sync_pso_params(&pso.state.root_params);
             rec.compute_workgroup_size = meta.workgroup_size;
             rec.compute_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
+            rec.compute_pso_uses_directly_indexed_heap = pso.state.uses_directly_indexed_heap();
             rec.compute_pso_uses_va_translated_bda = meta.uses_va_translated_bda;
             rec.binds_va_pipeline |= meta.uses_va_translated_bda;
             rec.compute_pso_uses_bvh_software_traversal = meta.uses_bvh_software_traversal;
@@ -1623,6 +1624,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             // placeholders.
             let guard_meta = pso.state.graphics_guard_flags();
             rec.graphics_pso_uses_unrooted_bda = guard_meta.uses_unrooted_bda;
+            rec.graphics_pso_uses_directly_indexed_heap = pso.state.uses_directly_indexed_heap();
             rec.graphics_pso_uses_va_translated_bda = false;
             rec.graphics_pso_va_table_root_param = None;
             rec.graphics_pso_uses_unguarded_psb_bitcast = guard_meta.uses_unguarded_psb_bitcast;
@@ -1705,6 +1707,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             let guard_meta = pso.state.graphics_guard_flags();
             let va_meta = pso.state.mesh_va_table_meta();
             rec.graphics_pso_uses_unrooted_bda = guard_meta.uses_unrooted_bda;
+            rec.graphics_pso_uses_directly_indexed_heap = pso.state.uses_directly_indexed_heap();
             rec.graphics_pso_uses_va_translated_bda = va_meta.uses_va_translated_bda;
             rec.binds_va_pipeline |= va_meta.uses_va_translated_bda;
             rec.graphics_pso_va_table_root_param = va_meta.va_table_root_param;

@@ -277,7 +277,9 @@ impl Recording {
         if self.graphics_pso.is_none() {
             return Err("no_graphics_pipeline");
         }
-        if self.graphics_root.uses_directly_indexed_heap() {
+        if self.graphics_root.uses_directly_indexed_heap()
+            && self.graphics_pso_uses_directly_indexed_heap
+        {
             self.uses_directly_indexed_heap = true;
         }
         let active_shadow = if shadow_mode { shadow_arena } else { None };
@@ -366,7 +368,9 @@ impl Recording {
         if self.compute_pso.is_none() {
             return Err("no_compute_pipeline");
         }
-        if self.compute_root.uses_directly_indexed_heap() {
+        if self.compute_root.uses_directly_indexed_heap()
+            && self.compute_pso_uses_directly_indexed_heap
+        {
             self.uses_directly_indexed_heap = true;
         }
         let active_shadow = if shadow_mode { shadow_arena } else { None };

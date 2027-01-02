@@ -36,7 +36,8 @@ use crate::host_handle::OwnedRootSignature;
 use crate::mem_ledger::PendingBlobCharge;
 use crate::pipeline::{
     FssmVaRewriteOutcome, GraphicsSpirvMeta, MeshVaTableMeta, augment_fragment_va_table_push_block,
-    parse_graphics_spirv_meta_with_roots, parse_mesh_spirv_va_meta, rewrite_fssm_mesh_va_table,
+    parse_graphics_spirv_meta_with_roots, parse_mesh_spirv_va_meta,
+    parse_spirv_uses_directly_indexed_heap, rewrite_fssm_mesh_va_table,
 };
 use crate::root_sig::NyrsRootSignature;
 use crate::root_sig_host::{STAGE_ROOT_OVERLAP_REFUSAL_ERROR, prepare_root_sig_for_stage};
@@ -86,6 +87,9 @@ pub struct ResolvedMesh {
     /// BDA/PSB guard flags over both stages; `None` only for templates wrapping caller-supplied
     /// words or pre-created host pipelines, whose COM object scans them instead.
     pub meta: Option<GraphicsSpirvMeta>,
+    /// Whether any stage of this mesh pipeline may read a `ResourceHeap`/`SamplerHeap`
+    /// push-constant member. `None` only for born-resolved templates.
+    pub uses_directly_indexed_heap: Option<bool>,
     /// Verified `#934`/`#935` VA-table rewrite metadata for the mesh stage; `None` only for
     /// templates wrapping caller-supplied words or pre-created host pipelines.
     pub va_table_meta: Option<MeshVaTableMeta>,
@@ -568,6 +572,8 @@ pub(crate) fn translate_mesh(
 
     let meta =
         parse_graphics_spirv_meta_with_roots(&[&ms_words, &ps_words], Some(&rs_meta.parameters));
+    let uses_directly_indexed_heap =
+        parse_spirv_uses_directly_indexed_heap(&[&ms_words, &ps_words], Some(&rs_meta.parameters));
     Ok(ResolvedMesh {
         root_signature: effective_root_signature,
         owned_root_signature: augmented_root_signature.or_else(|| base_owner.cloned()),
@@ -576,6 +582,7 @@ pub(crate) fn translate_mesh(
         ms_subgroup_size,
         ps_subgroup_size,
         meta: Some(meta),
+        uses_directly_indexed_heap: Some(uses_directly_indexed_heap),
         va_table_meta: Some(va_table_meta),
         ms_cache_hit,
         ps_cache_hit,

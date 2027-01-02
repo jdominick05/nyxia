@@ -1627,6 +1627,9 @@ pub(super) struct Recording {
     pub(super) compute_workgroup_size: [u32; 3],
     /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.
     pub(super) compute_pso_uses_unrooted_bda: bool,
+    /// Whether `compute_pso` may read a `ResourceHeap`/`SamplerHeap` push-constant member.
+    /// Defaults conservatively to `true` when no PSO metadata is active.
+    pub(super) compute_pso_uses_directly_indexed_heap: bool,
     /// Whether `compute_pso` is structurally proven guarded by the `#934`/`#935` VA->BDA
     /// translation helper and requires host VA-table synchronization + private root-constant binding.
     pub(super) compute_pso_uses_va_translated_bda: bool,
@@ -1702,6 +1705,9 @@ pub(super) struct Recording {
     /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry converts unrooted addresses
     /// to `PhysicalStorageBuffer`.
     pub(super) graphics_pso_uses_unrooted_bda: bool,
+    /// Whether any stage of `graphics_pso` may read a `ResourceHeap`/`SamplerHeap` push-constant
+    /// member. Defaults conservatively to `true` when no PSO metadata is active.
+    pub(super) graphics_pso_uses_directly_indexed_heap: bool,
     /// Whether `graphics_pso` is a mesh PSO structurally proven guarded by the `#934`/`#935`
     /// VA->BDA translation helper requiring host VA-table sync + private root-constant binding.
     pub(super) graphics_pso_uses_va_translated_bda: bool,

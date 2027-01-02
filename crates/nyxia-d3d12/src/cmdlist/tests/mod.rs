@@ -875,6 +875,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_pso_template_id: None,
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
+        compute_pso_uses_directly_indexed_heap: true,
         compute_pso_uses_va_translated_bda: false,
         binds_va_pipeline: false,
         compute_pso_uses_bvh_software_traversal: false,
@@ -902,6 +903,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_pso_mutating_indirect_va_descs: Arc::from([]),
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
+        graphics_pso_uses_directly_indexed_heap: true,
         graphics_pso_uses_va_translated_bda: false,
         graphics_pso_va_table_root_param: None,
         graphics_pso_uses_unguarded_psb_bitcast: false,
@@ -11565,4 +11567,214 @@ fn phase_root_uses_directly_indexed_heap_and_reset_clears_flag() {
         );
     }
     assert!(!cl.state.uses_directly_indexed_heap());
+}
+
+#[test]
+fn root_flush_gates_uses_directly_indexed_heap_on_root_and_pso_flag() {
+    use crate::pipeline::{
+        ComputePipelineTemplate, ComputeSpirvMeta, GraphicsVariantCache,
+        new_compute_pipeline_with_root_params, new_compute_pipeline_with_shared_template,
+        new_graphics_pipeline_with_root_params,
+    };
+    use crate::root_sig::RootParamMeta;
+    use gantry_host_api::pipeline::{DepthState, PrimitiveTopology, RasterState};
+
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .unwrap();
+    // Helper: minimal valid SPIR-V module with PushConstant member 0 accessed (or not).
+    let build_pc_spv = |exec_model: u32, access_heap: bool| -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0500, 0, 20, 0];
+        let mut emit = |op: u32, ops: &[u32]| {
+            w.push((((ops.len() + 1) as u32) << 16) | op);
+            w.extend_from_slice(ops);
+        };
+        emit(17, &[1]); // OpCapability Shader
+        emit(14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        emit(15, &[exec_model, 10, 0x6E69_616D, 0]); // OpEntryPoint "main"
+        if exec_model == 5 {
+            emit(16, &[10, 17, 1, 1, 1]); // OpExecutionMode LocalSize 1 1 1
+        }
+        emit(19, &[1]); // OpTypeVoid
+        emit(33, &[2, 1]); // OpTypeFunction
+        emit(21, &[3, 32, 0]); // OpTypeInt u32
+        emit(23, &[4, 3, 4]); // OpTypeVector uvec4
+        emit(30, &[5, 4]); // OpTypeStruct { uvec4 }
+        emit(32, &[6, 9, 5]); // OpTypePointer PushConstant struct
+        emit(32, &[7, 9, 4]); // OpTypePointer PushConstant uvec4
+        emit(43, &[3, 8, 0]); // OpConstant u32 0
+        emit(59, &[6, 9, 9]); // OpVariable PushConstant
+        emit(54, &[1, 10, 0, 2]); // OpFunction main
+        emit(248, &[11]); // OpLabel
+        if access_heap {
+            emit(65, &[7, 12, 9, 8]); // OpAccessChain %pc_var 0 (ResourceHeap)
+        }
+        emit(253, &[]); // OpReturn
+        emit(56, &[]); // OpFunctionEnd
+        w
+    };
+    let cs_clean_spv = build_pc_spv(5, false);
+    let cs_heap_spv = build_pc_spv(5, true);
+    let cs_id = host
+        .create_compute_pipeline(&gantry_host_api::pipeline::ComputePipelineDesc::new(
+            rs,
+            gantry_host_api::pipeline::ShaderDesc::new(
+                gantry_host_api::pipeline::ShaderStage::Compute,
+                gantry_host_api::pipeline::ShaderCode::Spirv(&cs_clean_spv),
+                "main",
+            ),
+        ))
+        .unwrap();
+    let cmd = host
+        .create_command_list(gantry_host_api::command::CommandListKind::Graphics)
+        .unwrap();
+
+    let heap_params = vec![RootParamMeta::ResourceHeap];
+    let non_heap_params = vec![RootParamMeta::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 1,
+    }];
+
+    let make_cl = || {
+        new_command_list(
+            Arc::clone(&host),
+            Arc::new(DescriptorRegistry::new()),
+            Arc::new(BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .unwrap()
+    };
+
+    // --- Compute path (end-to-end SPIR-V scan + missing-metadata conservative default) ---
+    let cs_no_meta =
+        new_compute_pipeline_with_root_params(Arc::clone(&host), cs_id, heap_params.clone());
+    assert!(cs_no_meta.state.uses_directly_indexed_heap());
+
+    let cs_non_bindless = new_compute_pipeline_with_shared_template(
+        Arc::clone(&host),
+        Arc::new(ComputePipelineTemplate::new_with_meta(
+            rs,
+            Arc::new(cs_clean_spv),
+            ComputeSpirvMeta::default(),
+        )),
+        heap_params.clone(),
+        ComputeSpirvMeta::default(),
+    );
+    assert!(!cs_non_bindless.state.uses_directly_indexed_heap());
+
+    let cs_bindless = new_compute_pipeline_with_shared_template(
+        Arc::clone(&host),
+        Arc::new(ComputePipelineTemplate::new_with_meta(
+            rs,
+            Arc::new(cs_heap_spv),
+            ComputeSpirvMeta::default(),
+        )),
+        heap_params.clone(),
+        ComputeSpirvMeta::default(),
+    );
+    assert!(cs_bindless.state.uses_directly_indexed_heap());
+
+    let cl = make_cl();
+    unsafe {
+        ((*cl.vtbl).set_pipeline_state)(cl.as_void_ptr(), cs_non_bindless.as_void_ptr());
+    }
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.compute_root.bound = true;
+        rec.compute_root.params = heap_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(heap_params.clone()));
+        assert!(!rec.compute_pso_uses_directly_indexed_heap);
+        // Root sig has ResourceHeap, PSO does NOT read the heap -> must NOT trigger full scan.
+        assert_eq!(rec.flush_compute_root(&host, cmd, None, false), Ok(()));
+        assert!(!rec.uses_directly_indexed_heap);
+    }
+
+    // Switching to a bindless PSO and flushing (even with non-dirty roots) marks full scan.
+    unsafe {
+        ((*cl.vtbl).set_pipeline_state)(cl.as_void_ptr(), cs_bindless.as_void_ptr());
+    }
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert!(rec.compute_pso_uses_directly_indexed_heap);
+        assert_eq!(rec.flush_compute_root(&host, cmd, None, false), Ok(()));
+        assert!(rec.uses_directly_indexed_heap);
+    }
+
+    // PSO says true, but root sig has NO heap params -> must NOT trigger full scan.
+    let cl2 = make_cl();
+    unsafe {
+        ((*cl2.vtbl).set_pipeline_state)(cl2.as_void_ptr(), cs_bindless.as_void_ptr());
+    }
+    {
+        let mut rec = cl2.state.recording.lock().unwrap();
+        rec.compute_root.bound = true;
+        rec.compute_root.params = non_heap_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(non_heap_params.clone()));
+        assert_eq!(rec.flush_compute_root(&host, cmd, None, false), Ok(()));
+        assert!(!rec.uses_directly_indexed_heap);
+    }
+
+    // --- Graphics path (end-to-end SPIR-V scan via `new_graphics_pipeline_with_root_params`) ---
+    let vs_clean = Arc::new(build_pc_spv(0, false));
+    let ps_clean = Arc::new(build_pc_spv(4, false));
+    let ps_heap = Arc::new(build_pc_spv(4, true));
+
+    let make_gfx_pso = |vs: Arc<Vec<u32>>, ps: Arc<Vec<u32>>| {
+        let tmpl = crate::pipeline::GraphicsPipelineTemplate::new(
+            rs,
+            vs,
+            ps,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            DepthState::default(),
+            RasterState::default(),
+            1,
+            PrimitiveTopology::TriangleList,
+            None,
+            None,
+            GraphicsVariantCache::new(),
+            None,
+        );
+        new_graphics_pipeline_with_root_params(Arc::clone(&host), tmpl, heap_params.clone())
+    };
+    let gfx_clean = make_gfx_pso(Arc::clone(&vs_clean), ps_clean);
+    let gfx_heap = make_gfx_pso(vs_clean, ps_heap);
+    assert!(!gfx_clean.state.uses_directly_indexed_heap());
+    assert!(gfx_heap.state.uses_directly_indexed_heap());
+
+    let cl3 = make_cl();
+    unsafe {
+        ((*cl3.vtbl).set_pipeline_state)(cl3.as_void_ptr(), gfx_clean.as_void_ptr());
+    }
+    {
+        let mut rec = cl3.state.recording.lock().unwrap();
+        rec.graphics_root.bound = true;
+        rec.graphics_root.params = heap_params.clone();
+        rec.graphics_root.pso_params = Some(Arc::new(heap_params.clone()));
+        assert!(!rec.graphics_pso_uses_directly_indexed_heap);
+        assert_eq!(
+            rec.flush_graphics_root_with_shadow(&host, cmd, None, false),
+            Ok(())
+        );
+        assert!(!rec.uses_directly_indexed_heap);
+    }
+
+    // Switching to the bindless-PS graphics PSO marks full scan on flush.
+    unsafe {
+        ((*cl3.vtbl).set_pipeline_state)(cl3.as_void_ptr(), gfx_heap.as_void_ptr());
+    }
+    {
+        let mut rec = cl3.state.recording.lock().unwrap();
+        assert!(rec.graphics_pso_uses_directly_indexed_heap);
+        assert_eq!(
+            rec.flush_graphics_root_with_shadow(&host, cmd, None, false),
+            Ok(())
+        );
+        assert!(rec.uses_directly_indexed_heap);
+    }
 }

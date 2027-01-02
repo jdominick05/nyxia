@@ -13,10 +13,11 @@ pub(super) const WARMUP_FULL_READS: usize = 4;
 const SAMPLES: usize = 5;
 /// Syncs read in full after giving up, doubled each time up to the longest.
 const FIRST_WAIT: u32 = 64;
+const PARTIAL_LONGEST_WAIT: u32 = 256;
 const LONGEST_WAIT: u32 = 1024;
 /// Tracked syncs in a row after which the next wait is the first one again.
 const SETTLED: u32 = 256;
-/// Consecutive over-budget syncs required before giving up when watched coverage is high.
+/// Consecutive over-budget syncs required before giving up when watched coverage is high or partial.
 const BURST_TOLERANCE: u32 = 4;
 
 #[derive(Default)]
@@ -56,9 +57,12 @@ impl Budget {
         self.tracked_with_coverage(took, written_pages, 0, 0)
     }
 
-    /// Like [`Self::tracked`], tolerating transient single-frame burst spikes when at least 80%
-    /// of the heap's pages are actively watched so a short spike does not disable tracking for
-    /// long stretches while sustained high fault rates still back off automatically.
+    /// Like [`Self::tracked`], tolerating transient burst spikes when at least 25% of the heap's
+    /// pages are actively watched so a short scene-load spike does not disable tracking for long
+    /// stretches while sustained high fault rates still back off cleanly.
+    ///
+    /// Partial coverage (`25% <= watched < 80%`) caps its backoff wait at
+    /// [`PARTIAL_LONGEST_WAIT`] so tracking re-engages promptly once steady-state resumes.
     pub(super) fn tracked_with_coverage(
         &mut self,
         took: Duration,
@@ -83,7 +87,10 @@ impl Budget {
         }
         let high_coverage = total_pages > 0
             && (watched_pages as u128).saturating_mul(5) >= (total_pages as u128).saturating_mul(4);
-        if high_coverage {
+        let partial_coverage = total_pages > 0
+            && !high_coverage
+            && (watched_pages as u128).saturating_mul(4) >= total_pages as u128;
+        if high_coverage || partial_coverage {
             if self.full().is_some_and(|full| cost <= full) {
                 // This sync itself is already back under budget; let the EWMA decay without
                 // counting the recovering sync against burst tolerance.
@@ -102,8 +109,13 @@ impl Budget {
                 return None;
             }
         }
-        let wait = self.wait.clamp(FIRST_WAIT, LONGEST_WAIT);
-        self.wait = (wait * 2).min(LONGEST_WAIT);
+        let max_wait = if partial_coverage {
+            PARTIAL_LONGEST_WAIT
+        } else {
+            LONGEST_WAIT
+        };
+        let wait = self.wait.clamp(FIRST_WAIT, max_wait);
+        self.wait = (wait * 2).min(max_wait);
         self.average = None;
         self.kept = 0;
         self.over_budget = 0;
@@ -177,10 +189,67 @@ mod tests {
             budget.tracked_with_coverage(2 * MS, 4_000, 80, 100),
             Some(FIRST_WAIT)
         );
-        // Below 80% watched: immediate backoff is preserved.
+        // Below 25% watched: immediate backoff is preserved.
         assert_eq!(
-            budget.tracked_with_coverage(2 * MS, 4_000, 79, 100),
+            budget.tracked_with_coverage(2 * MS, 4_000, 24, 100),
             Some(FIRST_WAIT * 2)
+        );
+    }
+
+    #[test]
+    fn partial_coverage_tolerates_bursts_and_caps_backoff_wait() {
+        let mut budget = Budget::default();
+        for _ in 0..SAMPLES {
+            budget.full_read(MS);
+        }
+        // Exactly 25% and 29% watched tolerate transient bursts below BURST_TOLERANCE.
+        for watched in [25, 29, 79] {
+            for _ in 0..(BURST_TOLERANCE - 1) {
+                assert_eq!(
+                    budget.tracked_with_coverage(2 * MS, 4_000, watched, 100),
+                    None,
+                    "watched={watched}"
+                );
+            }
+            // A recovering sync under budget resets the burst streak.
+            assert_eq!(
+                budget.tracked_with_coverage(MS / 10, 0, watched, 100),
+                None,
+                "recover watched={watched}"
+            );
+            // Reset EWMA cleanly for next iteration.
+            for _ in 0..16 {
+                assert_eq!(budget.tracked_with_coverage(MS / 10, 0, watched, 100), None);
+            }
+        }
+        // Sustained over-budget fault rates at 29% back off cleanly: 64 -> 128 -> 256 -> 256.
+        for expected in [
+            FIRST_WAIT,
+            FIRST_WAIT * 2,
+            PARTIAL_LONGEST_WAIT,
+            PARTIAL_LONGEST_WAIT,
+        ] {
+            for _ in 0..(BURST_TOLERANCE - 1) {
+                assert_eq!(budget.tracked_with_coverage(2 * MS, 4_000, 29, 100), None);
+            }
+            assert_eq!(
+                budget.tracked_with_coverage(2 * MS, 4_000, 29, 100),
+                Some(expected)
+            );
+        }
+        // 24% watched (below 25% threshold) backs off immediately with no burst tolerance and
+        // retains the full LONGEST_WAIT cap.
+        assert_eq!(
+            budget.tracked_with_coverage(2 * MS, 4_000, 24, 100),
+            Some(PARTIAL_LONGEST_WAIT)
+        );
+        assert_eq!(
+            budget.tracked_with_coverage(2 * MS, 4_000, 24, 100),
+            Some(PARTIAL_LONGEST_WAIT * 2)
+        );
+        assert_eq!(
+            budget.tracked_with_coverage(2 * MS, 4_000, 24, 100),
+            Some(LONGEST_WAIT)
         );
     }
 }

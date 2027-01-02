@@ -23,7 +23,9 @@ use gantry_host_api::{GpuError, GpuResult, HostGpu, RootSignatureId};
 use crate::bytecode_intern::SharedBytecode;
 use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature};
 use crate::mem_ledger::PendingBlobCharge;
-use crate::pipeline::{ComputeSpirvMeta, parse_compute_spirv_meta_with_roots};
+use crate::pipeline::{
+    ComputeSpirvMeta, parse_compute_spirv_meta_with_roots, parse_spirv_uses_directly_indexed_heap,
+};
 use crate::pipeline_usage::root_signature_content_digest_with_visibilities;
 use crate::root_sig::NyrsRootSignature;
 use crate::root_sig_host::{
@@ -181,6 +183,9 @@ pub struct ResolvedCompute {
     /// SPIR-V-derived workgroup size and BDA/PSB guard flags; `None` only for templates wrapping
     /// pre-created host pipelines, whose COM object carries the metadata instead.
     pub meta: Option<ComputeSpirvMeta>,
+    /// Whether this compute stage may read a `ResourceHeap`/`SamplerHeap` push-constant member.
+    /// `None` only for born-resolved templates wrapping pre-created host pipelines.
+    pub uses_directly_indexed_heap: Option<bool>,
     /// SPIR-V-proven root-constant `(param, dword)` pairs whose assembled 64-bit guest VA reaches a
     /// mutating `F_va(..., is_write != false)` call (`#1058`). `None` only for synthetic templates
     /// that did not run `translate_compute`.
@@ -333,6 +338,10 @@ pub(crate) fn translate_compute(
     translate_timer.stop();
     let meta =
         parse_compute_spirv_meta_with_roots(&compiled.words, Some(&pending.rs_meta.parameters));
+    let uses_directly_indexed_heap = parse_spirv_uses_directly_indexed_heap(
+        &[&compiled.words],
+        Some(&pending.rs_meta.parameters),
+    );
     let scanned = meta.mutating_va_translated.then(|| {
         crate::pipeline::scan_mutating_va_sources(&compiled.words, &pending.rs_meta.parameters)
     });
@@ -411,6 +420,7 @@ pub(crate) fn translate_compute(
         ),
         cs_subgroup_size: compiled.required_subgroup_size,
         meta: Some(meta),
+        uses_directly_indexed_heap: Some(uses_directly_indexed_heap),
         mutating_root_const_va_pairs: Some(mutating_root_const_va_pairs),
         mutating_root_const_shifted_vas: Some(mutating_root_const_shifted_vas),
         mutating_indirect_va_descs: Some(mutating_indirect_va_descs),

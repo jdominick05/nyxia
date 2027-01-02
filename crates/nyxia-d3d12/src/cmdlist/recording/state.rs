@@ -819,6 +819,9 @@ impl Recording {
                             self.graphics_pso_mutating_unknown_root = meta.mutating_unknown_root;
                             self.graphics_pso_mutating_va_translated = meta.mutating_va_translated;
                         }
+                        if let Some(uses) = tmpl.resolved_uses_directly_indexed_heap() {
+                            self.graphics_pso_uses_directly_indexed_heap = uses;
+                        }
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
                             if r.is_ok() {
@@ -855,6 +858,9 @@ impl Recording {
                                 meta.mutating_root_param_mask;
                             self.graphics_pso_mutating_unknown_root = meta.mutating_unknown_root;
                             self.graphics_pso_mutating_va_translated = meta.mutating_va_translated;
+                        }
+                        if let Some(uses) = mesh.resolved_uses_directly_indexed_heap() {
+                            self.graphics_pso_uses_directly_indexed_heap = uses;
                         }
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
@@ -899,6 +905,7 @@ impl Recording {
             self.record_err_for("SetPipelineState", Err(err));
             self.graphics_pso = None;
             self.graphics_pso_uses_unrooted_bda = false;
+            self.graphics_pso_uses_directly_indexed_heap = true;
             self.graphics_pso_uses_unguarded_psb_bitcast = false;
             self.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
             self.graphics_pso_uses_unbounded_psb_bitcast = false;
@@ -924,6 +931,7 @@ impl Recording {
             self.compute_pso_template_id = None;
             self.compute_workgroup_size = [1, 1, 1];
             self.compute_pso_uses_unrooted_bda = false;
+            self.compute_pso_uses_directly_indexed_heap = true;
             self.compute_pso_uses_va_translated_bda = false;
             self.compute_pso_uses_bvh_software_traversal = false;
             self.compute_pso_shader_digest = None;
@@ -953,6 +961,7 @@ impl Recording {
                 self.compute_pso_template_id = None;
                 self.compute_workgroup_size = [1, 1, 1];
                 self.compute_pso_uses_unrooted_bda = false;
+                self.compute_pso_uses_directly_indexed_heap = true;
                 self.compute_pso_uses_va_translated_bda = false;
                 self.compute_pso_uses_bvh_software_traversal = false;
                 self.compute_pso_shader_digest = None;
@@ -974,6 +983,7 @@ impl Recording {
                 self.unavailable_graphics_pso = Some(info);
                 self.graphics_pso = None;
                 self.graphics_pso_uses_unrooted_bda = false;
+                self.graphics_pso_uses_directly_indexed_heap = true;
                 self.graphics_pso_uses_unguarded_psb_bitcast = false;
                 self.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
                 self.graphics_pso_uses_unbounded_psb_bitcast = false;
@@ -1385,6 +1395,7 @@ impl Recording {
         self.compute_pso_template_id = None;
         self.compute_workgroup_size = [1, 1, 1];
         self.compute_pso_uses_unrooted_bda = false;
+        self.compute_pso_uses_directly_indexed_heap = true;
         self.compute_pso_uses_va_translated_bda = false;
         self.compute_pso_uses_bvh_software_traversal = false;
         self.compute_pso_shader_digest = None;
@@ -1402,6 +1413,7 @@ impl Recording {
         self.compute_pso_mutating_indirect_va_descs = Arc::from([]);
         self.graphics_pso = None;
         self.graphics_pso_uses_unrooted_bda = false;
+        self.graphics_pso_uses_directly_indexed_heap = true;
         self.graphics_pso_uses_va_translated_bda = false;
         self.graphics_pso_va_table_root_param = None;
         self.graphics_pso_uses_unguarded_psb_bitcast = false;
