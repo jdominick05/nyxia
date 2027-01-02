@@ -2502,9 +2502,9 @@ impl UploadTracker {
     /// A descriptor refers to `backing` again. What the title wrote since goes on the
     /// first-upload list, so that it shares a submission with the other textures on it; the list
     /// is sent before the title's next submission on any queue, and reads guest memory then. A
-    /// texture that finds its changes by hash is compared once per submission window; a further
-    /// reference in the same window is compared once more at the next submission, so that a write
-    /// between the two is still seen by it. Returns the guest bytes of a texture listed now.
+    /// texture is compared once per submission window (unless DirectStorage just marked it dirty);
+    /// a further reference in the same window is compared once more at the next submission, so that
+    /// a write between the two is still seen by it. Returns the guest bytes of a texture listed now.
     pub(crate) fn upload_on_reference(
         &self,
         host: &Arc<dyn HostGpu>,
@@ -2517,7 +2517,8 @@ impl UploadTracker {
             // Another thread is submitting it; what comes after must follow that submission.
             drop(self.staging_reaper.first_upload_order());
         }
-        if backing.hashes_content() {
+        // A DirectStorage write since the previous reference must not be deferred to a recheck.
+        if !backing.is_dstorage_dirty() {
             let _order = self.recheck_order.lock().unwrap_or_else(|p| p.into_inner());
             if !backing.first_reference_in(self.submission_window.load(Ordering::Acquire)) {
                 if backing.queue_recheck() {

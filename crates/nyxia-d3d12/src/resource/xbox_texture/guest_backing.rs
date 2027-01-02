@@ -311,11 +311,6 @@ impl XboxTextureGuestBacking {
         self
     }
 
-    /// Whether a change in guest memory is found by hash: tiled, and no baseline is kept.
-    pub(crate) fn hashes_content(&self) -> bool {
-        self.layout.is_tiled() && !self.needs_tiled_raw_baseline()
-    }
-
     /// Whether a descriptor reference in submission window `window` should compare now. A second
     /// reference in the same window returns `false`.
     pub(crate) fn first_reference_in(&self, window: u64) -> bool {
