@@ -141,6 +141,10 @@ impl StubGpuHeapAllocator {
     fn retired_count(&self) -> usize {
         self.retired.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
+
+    fn alloc_count(&self) -> usize {
+        self.allocs.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 impl GuestGpuHeapAllocator for StubGpuHeapAllocator {
@@ -460,4 +464,255 @@ fn mem_graphics_routes_to_gpu_heap_while_mem_physical_stays_physical() {
     drop(_guard);
     drop(kernel);
     assert_eq!(alloc.retired_count(), 1);
+}
+
+#[test]
+fn rebar_eligibility_mode_parse_and_routing() {
+    use crate::gamecore::xmem_virtual_alloc_stats;
+    use crate::kernel::RebarEligibilityMode;
+
+    const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+    const MEM_TITLE: u32 = 0x4000_0000;
+    const MEM_4MB_PAGES: u32 = 0x8000_0000;
+
+    assert_eq!(
+        RebarEligibilityMode::parse("graphics"),
+        Some(RebarEligibilityMode::Graphics)
+    );
+    assert_eq!(
+        RebarEligibilityMode::parse(" WIDE "),
+        Some(RebarEligibilityMode::Wide)
+    );
+    assert_eq!(
+        RebarEligibilityMode::parse("All"),
+        Some(RebarEligibilityMode::All)
+    );
+    assert_eq!(RebarEligibilityMode::parse("unknown"), None);
+    assert_eq!(RebarEligibilityMode::Graphics.as_str(), "graphics");
+    assert_eq!(RebarEligibilityMode::Wide.as_str(), "wide");
+    assert_eq!(RebarEligibilityMode::All.as_str(), "all");
+    assert_eq!(
+        RebarEligibilityMode::from_u8(99),
+        RebarEligibilityMode::Graphics
+    );
+
+    let xmem_valloc = resolve_xmem_virtual_alloc();
+    let size = 2 * ALLOCATION_GRANULARITY;
+
+    // Graphics mode (default): plain commit and console hints do NOT enter virtual_alloc_graphics.
+    {
+        let (_dir, kernel, _spy) = make_kernel_with_spy();
+        let alloc = StubGpuHeapAllocator::new(0x7000_0000);
+        kernel.set_gpu_heap_allocator(Arc::clone(&alloc) as Arc<dyn GuestGpuHeapAllocator>);
+        assert_eq!(
+            kernel.rebar_eligibility_mode(),
+            RebarEligibilityMode::Graphics
+        );
+        let _guard = KernelContext::enter(&kernel);
+
+        let before = xmem_virtual_alloc_stats();
+        // Zero-size call must be ignored by telemetry.
+        // SAFETY: valid test call inside active KernelContext.
+        let zero = unsafe {
+            xmem_valloc(
+                std::ptr::null_mut(),
+                0,
+                MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(zero.is_null());
+
+        // Plain commit -> OS virtual memory in Graphics mode.
+        // SAFETY: valid test call inside active KernelContext.
+        let plain = unsafe {
+            xmem_valloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(plain, 0);
+        assert_ne!(plain, 0x7000_0000);
+        assert!(kernel.virtual_free(plain, 0, MEM_RELEASE));
+
+        // Console hint without MEM_GRAPHICS -> OS virtual memory in Graphics mode.
+        // SAFETY: valid test call inside active KernelContext.
+        let large = unsafe {
+            xmem_valloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_LARGE_PAGES | MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(large, 0);
+        assert_ne!(large, 0x7000_0000);
+        assert!(kernel.virtual_free(large, 0, MEM_RELEASE));
+
+        let delta = xmem_virtual_alloc_stats().saturating_sub(before);
+        assert!(delta.total_calls >= 2);
+        assert!(delta.mem_large_pages_calls >= 1);
+        assert!(delta.commit_plain_calls >= 2);
+        assert_eq!(alloc.alloc_count(), 0);
+    }
+
+    // Wide mode: console hints (LARGE_PAGES, 4MB_PAGES, TITLE) enter virtual_alloc_graphics;
+    // plain commit does not.
+    {
+        let (_dir, kernel, _spy) = make_kernel_with_spy();
+        let alloc = StubGpuHeapAllocator::new(0x7100_0000);
+        kernel.set_gpu_heap_allocator(Arc::clone(&alloc) as Arc<dyn GuestGpuHeapAllocator>);
+        kernel.set_rebar_eligibility_mode(RebarEligibilityMode::Wide);
+        let _guard = KernelContext::enter(&kernel);
+
+        let before = xmem_virtual_alloc_stats();
+        for (i, flag) in [MEM_LARGE_PAGES, MEM_4MB_PAGES, MEM_TITLE]
+            .into_iter()
+            .enumerate()
+        {
+            // SAFETY: valid test call inside active KernelContext.
+            let ptr = unsafe {
+                xmem_valloc(
+                    std::ptr::null_mut(),
+                    size,
+                    flag | MEM_RESERVE | MEM_COMMIT,
+                    0,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            assert_eq!(ptr, 0x7100_0000 + i * (size + ALLOCATION_GRANULARITY));
+            let info = kernel.query_virtual_allocation(ptr).unwrap();
+            assert!(info.is_gpu_coherent);
+            assert!(kernel.virtual_free(ptr, 0, MEM_RELEASE));
+        }
+
+        // Plain commit stays on OS memory in Wide mode.
+        // SAFETY: valid test call inside active KernelContext.
+        let plain = unsafe {
+            xmem_valloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(
+            !kernel
+                .query_virtual_allocation(plain)
+                .unwrap()
+                .is_gpu_coherent
+        );
+        assert!(kernel.virtual_free(plain, 0, MEM_RELEASE));
+
+        let delta = xmem_virtual_alloc_stats().saturating_sub(before);
+        assert!(delta.mem_large_pages_calls >= 1);
+        assert!(delta.mem_4mb_pages_calls >= 1);
+        assert!(delta.mem_title_calls >= 1);
+        assert!(delta.rebar_eligible_calls >= 3);
+        assert_eq!(alloc.alloc_count(), 3);
+    }
+
+    // All mode: plain commit enters virtual_alloc_graphics, while MEM_PHYSICAL, reserve-only,
+    // and preferred != 0 are still excluded.
+    {
+        let (_dir, kernel, _spy) = make_kernel_with_spy();
+        let alloc = StubGpuHeapAllocator::new(0x7500_0000);
+        kernel.set_gpu_heap_allocator(Arc::clone(&alloc) as Arc<dyn GuestGpuHeapAllocator>);
+        kernel.set_rebar_eligibility_mode(RebarEligibilityMode::All);
+        let _guard = KernelContext::enter(&kernel);
+
+        let before = xmem_virtual_alloc_stats();
+
+        // Plain commit -> ExternalGpuHeap.
+        // SAFETY: valid test call inside active KernelContext.
+        let plain = unsafe {
+            xmem_valloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_eq!(plain, 0x7500_0000);
+        assert!(
+            kernel
+                .query_virtual_allocation(plain)
+                .unwrap()
+                .is_gpu_coherent
+        );
+        assert!(kernel.virtual_free(plain, 0, MEM_RELEASE));
+
+        // Reserve-only -> OS memory.
+        // SAFETY: valid test call inside active KernelContext.
+        let reserve =
+            unsafe { xmem_valloc(std::ptr::null_mut(), size, MEM_RESERVE, 0, PAGE_READWRITE) }
+                as usize;
+        assert!(
+            !kernel
+                .query_virtual_allocation(reserve)
+                .unwrap()
+                .is_gpu_coherent
+        );
+        // Commit existing reserve with preferred != 0 -> OS memory.
+        // SAFETY: valid test call inside active KernelContext.
+        let committed_pref = unsafe {
+            xmem_valloc(
+                reserve as *mut std::ffi::c_void,
+                size,
+                MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_eq!(committed_pref, reserve);
+        assert!(kernel.virtual_free(reserve, 0, MEM_RELEASE));
+
+        // MEM_PHYSICAL reserve-only -> physical path.
+        // SAFETY: valid test call inside active KernelContext.
+        let phys = unsafe {
+            xmem_valloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_PHYSICAL | MEM_RESERVE,
+                0,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(kernel.query_virtual_allocation(phys).unwrap().is_physical);
+        assert!(kernel.virtual_free(phys, 0, MEM_RELEASE));
+
+        // MEM_PHYSICAL | MEM_COMMIT -> excluded from ExternalGpuHeap.
+        // SAFETY: valid test call inside active KernelContext.
+        let phys_commit = unsafe {
+            xmem_valloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_PHYSICAL | MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(
+            !kernel
+                .query_virtual_allocation(phys_commit)
+                .unwrap()
+                .is_gpu_coherent
+        );
+        assert!(kernel.virtual_free(phys_commit, 0, MEM_RELEASE));
+
+        let delta = xmem_virtual_alloc_stats().saturating_sub(before);
+        assert!(delta.commit_plain_calls >= 1);
+        assert!(delta.reserve_only_calls >= 1);
+        assert!(delta.preferred_nonzero_calls >= 1);
+        assert!(delta.mem_physical_calls >= 2);
+        assert!(delta.rebar_eligible_calls >= 1);
+        assert_eq!(alloc.alloc_count(), 1);
+    }
 }

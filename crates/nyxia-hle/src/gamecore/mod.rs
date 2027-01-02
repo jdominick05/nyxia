@@ -23,8 +23,8 @@ pub use self::xg_types::{
 };
 pub use self::xmem::{
     GuestLogicalExtent, GuestLogicalExtentSource, XMemTitleHookAllocOutcome,
-    XMemWorkingSetStatistics, query_xmem_logical_extent, xmem_alloc_guest,
-    xmem_alloc_through_title_hooks, xmem_free_guest,
+    XMemVirtualAllocStatsSnapshot, XMemWorkingSetStatistics, query_xmem_logical_extent,
+    xmem_alloc_guest, xmem_alloc_through_title_hooks, xmem_free_guest, xmem_virtual_alloc_stats,
 };
 pub(crate) use self::xmem::{
     PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, mapped_ranges_for_physical_write,

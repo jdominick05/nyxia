@@ -24,7 +24,7 @@ use super::pins::{PinOverlap, VirtualRangePin, VirtualRangePinBatch};
 use super::state::{VirtualAllocationInfo, VirtualMemoryState};
 use super::types::{
     ExternalGpuHeapBacking, GUEST_VA_LIMIT_40BIT, GuestGpuHeapAllocator, HostBackingKind,
-    VirtualAllocationOrigin,
+    RebarEligibilityMode, VirtualAllocationOrigin,
 };
 
 /// Whether every page of `[addr, end)` is committed and CPU-readable, or CPU-writable if
@@ -71,6 +71,22 @@ impl KernelContext {
     #[must_use]
     pub fn gpu_heap_allocator(&self) -> Option<&Arc<dyn GuestGpuHeapAllocator>> {
         self.gpu_heap_allocator.get()
+    }
+
+    /// Set the opt-in [`RebarEligibilityMode`] controlling which committed `XMemVirtualAlloc`
+    /// calls may route into [`Self::virtual_alloc_graphics`].
+    pub fn set_rebar_eligibility_mode(&self, mode: RebarEligibilityMode) {
+        self.rebar_eligibility_mode
+            .store(mode as u8, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Return the currently configured [`RebarEligibilityMode`].
+    #[must_use]
+    pub fn rebar_eligibility_mode(&self) -> RebarEligibilityMode {
+        RebarEligibilityMode::from_u8(
+            self.rebar_eligibility_mode
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     /// Attempt to satisfy a `MEM_GRAPHICS` virtual allocation from the installed

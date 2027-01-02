@@ -32,8 +32,8 @@ pub(crate) use launch::LaunchSessionTelemetry;
 pub(crate) use rebar::{
     DEFAULT_REBAR_BUDGET_MB, DEFAULT_REBAR_MIN_BYTES, DEFAULT_REBAR_MIN_HEADROOM_BYTES,
     DeferredRetirementHook, REBAR_ALLOC_ENV, REBAR_BUDGET_MB_ENV, REBAR_MIN_BYTES_ENV,
-    RebarAllocatorStatsSnapshot, RebarConfig, RebarGpuHeapAllocator, RebarSlabInfo, RebarSlabTable,
-    maybe_install_rebar_allocator,
+    REBAR_MODE_ENV, RebarAllocatorStatsSnapshot, RebarConfig, RebarGpuHeapAllocator, RebarSlabInfo,
+    RebarSlabTable, maybe_install_rebar_allocator,
 };
 pub(crate) use session::extract_raw_vk_instance;
 

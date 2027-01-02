@@ -769,10 +769,40 @@ impl BvhTelemetrySummary {
     }
 }
 
+/// Privacy-safe summary representation of `nyxia_hle::RebarEligibilityMode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RebarModeSummary {
+    #[default]
+    Graphics,
+    Wide,
+    All,
+}
+
+impl RebarModeSummary {
+    pub(crate) const fn from_hle(mode: nyxia_hle::RebarEligibilityMode) -> Self {
+        match mode {
+            nyxia_hle::RebarEligibilityMode::Graphics => Self::Graphics,
+            nyxia_hle::RebarEligibilityMode::Wide => Self::Wide,
+            nyxia_hle::RebarEligibilityMode::All => Self::All,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Graphics => "graphics",
+            Self::Wide => "wide",
+            Self::All => "all",
+        }
+    }
+}
+
 /// Privacy-safe snapshot of [`crate::runtime::RebarGpuHeapAllocator`] counters (`#1078`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RebarAllocatorSummary {
     pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) mode: RebarModeSummary,
     pub(crate) budget_bytes: u64,
     #[serde(default)]
     pub(crate) attempts: u64,
@@ -795,6 +825,7 @@ impl RebarAllocatorSummary {
     pub(crate) const fn disabled() -> Self {
         Self {
             enabled: false,
+            mode: RebarModeSummary::Graphics,
             budget_bytes: 0,
             attempts: 0,
             allocs: 0,
@@ -816,6 +847,7 @@ impl RebarAllocatorSummary {
         let s = alloc.stats();
         Self {
             enabled: true,
+            mode: RebarModeSummary::from_hle(alloc.mode()),
             budget_bytes: alloc.effective_budget_bytes(),
             attempts: s.attempts,
             allocs: s.allocs,
@@ -835,8 +867,9 @@ impl RebarAllocatorSummary {
     /// Format a concise `stderr` summary line for allocator counters.
     pub(crate) fn format_stderr_line(self) -> String {
         format!(
-            "[nyxia-rebar] enabled={} budget_mib={} attempts={} allocs={} bytes_mib={} live_mib={} peak_mib={} retires={} destroyed={} fallbacks(budget={},headroom={},va_ceiling={},small={},driver={})",
+            "[nyxia-rebar] enabled={} mode={} budget_mib={} attempts={} allocs={} bytes_mib={} live_mib={} peak_mib={} retires={} destroyed={} fallbacks(budget={},headroom={},va_ceiling={},small={},driver={})",
             self.enabled,
+            self.mode.as_str(),
             self.budget_bytes >> 20,
             self.attempts,
             self.allocs,
@@ -1039,5 +1072,48 @@ pub(crate) fn emit_rebar_telemetry_stderr(
         d3d12_trace_enabled,
     ) {
         eprintln!("{line}");
+    }
+}
+
+/// Format a single privacy-safe `[nyxia-xmem-flags]` teardown summary line.
+pub(crate) fn format_xmem_flags_stderr_line(s: nyxia_hle::XMemVirtualAllocStatsSnapshot) -> String {
+    format!(
+        "[nyxia-xmem-flags] total=({},{}MiB) graphics=({},{}MiB) physical=({},{}MiB) reserve_only=({},{}MiB) commit=({},{}MiB) preferred_nz=({},{}MiB) large_pages=({},{}MiB) pages_4mb=({},{}MiB) title=({},{}MiB) commit_plain=({},{}MiB) rebar_eligible=({},{}MiB)",
+        s.total_calls,
+        s.total_bytes >> 20,
+        s.mem_graphics_calls,
+        s.mem_graphics_bytes >> 20,
+        s.mem_physical_calls,
+        s.mem_physical_bytes >> 20,
+        s.reserve_only_calls,
+        s.reserve_only_bytes >> 20,
+        s.commit_calls,
+        s.commit_bytes >> 20,
+        s.preferred_nonzero_calls,
+        s.preferred_nonzero_bytes >> 20,
+        s.mem_large_pages_calls,
+        s.mem_large_pages_bytes >> 20,
+        s.mem_4mb_pages_calls,
+        s.mem_4mb_pages_bytes >> 20,
+        s.mem_title_calls,
+        s.mem_title_bytes >> 20,
+        s.commit_plain_calls,
+        s.commit_plain_bytes >> 20,
+        s.rebar_eligible_calls,
+        s.rebar_eligible_bytes >> 20,
+    )
+}
+
+/// Emit `[nyxia-xmem-flags]` alongside `[nyxia-rebar]` at session teardown.
+pub(crate) fn emit_xmem_flags_stderr(
+    snapshot: nyxia_hle::XMemVirtualAllocStatsSnapshot,
+    rebar_allocator: Option<RebarAllocatorSummary>,
+    shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
+    d3d12_trace_enabled: bool,
+) {
+    let rebar_enabled = rebar_allocator.is_some_and(|a| a.enabled);
+    let has_shadow_slabs = shadow_slabs_by_origin.is_some_and(|o| o.total_count() > 0);
+    if rebar_enabled || has_shadow_slabs || d3d12_trace_enabled {
+        eprintln!("{}", format_xmem_flags_stderr_line(snapshot));
     }
 }

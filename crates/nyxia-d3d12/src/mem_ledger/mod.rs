@@ -26,7 +26,8 @@ pub(crate) use self::blobs::{BlobLedger, PendingBlobCharge, PrivateCopyCharge, S
 pub(crate) use self::live::LiveObject;
 pub use self::live::LiveObjectWalk;
 pub use self::nonblocking::{
-    MemoryLedgerBusy, TryVirtualAllocationQuery, try_snapshot_memory_ledger,
+    MemoryLedgerBusy, TryAllocationOriginQuery, TryVirtualAllocationQuery,
+    try_snapshot_memory_ledger, try_snapshot_memory_ledger_with_origin,
 };
 pub(crate) use self::objects::register_shader_cache;
 pub use self::objects::{PendingFreeWalk, ShaderCacheWalk, ViewWalk};
@@ -35,7 +36,10 @@ pub use self::resource_textures::ResourceTextureWalk;
 pub(crate) use self::resource_textures::{
     ResourceTextureLedger, ResourceTextureTicket, TextureClass, TextureRecord,
 };
-pub use self::snapshot::{D3d12MemorySnapshot, InlineTextureWalk, snapshot_memory_ledger};
+pub use self::snapshot::{
+    D3d12MemorySnapshot, ImportedGuestWalk, InlineTextureWalk, snapshot_memory_ledger,
+    snapshot_memory_ledger_with_origin,
+};
 pub(crate) use self::snapshot::{
     DeviceProbe, InlineCacheLedger, InlineKeyFields, InlineLedgerEntry, register_device,
 };

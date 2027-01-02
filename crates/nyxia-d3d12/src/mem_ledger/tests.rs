@@ -110,6 +110,94 @@ fn guest_import_bytes_follow_marked_range_guards() {
     assert_eq!(bytes(), 0);
 }
 
+#[test]
+fn active_host_import_breakdown_splits_device_use_and_origin() {
+    use crate::exports::GuestAllocationOrigin;
+    use crate::mem_ledger::snapshot::aggregate_imported_guest;
+    use nyxia_os::write_track::DeviceUse;
+
+    let registry = ActiveHostImportRegistry::default();
+    let weak = registry.weak_imports();
+    assert!(weak.is_alive());
+
+    let mut placed = registry.try_reserve(0x10_0000, 0x4000).unwrap();
+    placed.mark_guest_import();
+    placed.used_as(DeviceUse::PlacedBuffer);
+
+    let mut uma = registry.try_reserve(0x20_0000, 0x8000).unwrap();
+    uma.mark_guest_import();
+    uma.used_as(DeviceUse::ClampedSlab);
+
+    let mut phys_other = registry.try_reserve(0x30_0000, 0x2000).unwrap();
+    phys_other.mark_guest_import();
+
+    let mut def_placed = registry.try_reserve(0x40_0000, 0x1000).unwrap();
+    def_placed.mark_guest_import();
+    def_placed.used_as(DeviceUse::PlacedBuffer);
+
+    let mut valloc_uma = registry.try_reserve(0x50_0000, 0x3000).unwrap();
+    valloc_uma.mark_guest_import();
+    valloc_uma.used_as(DeviceUse::ClampedSlab);
+
+    let mut gfx_other = registry.try_reserve(0x60_0000, 0x5000).unwrap();
+    gfx_other.mark_guest_import();
+
+    // Unmarked reservation must be excluded even when tagged with `used_as`.
+    let unmarked = registry.try_reserve(0x70_0000, 0x9000).unwrap();
+    unmarked.used_as(DeviceUse::PlacedBuffer);
+
+    let mut collected = Vec::new();
+    weak.collect_guest_imports(&mut collected);
+    assert_eq!(collected.len(), 6);
+
+    let mut try_collected = Vec::new();
+    assert!(weak.try_collect_guest_imports(&mut try_collected));
+    assert_eq!(try_collected, collected);
+
+    let walk = aggregate_imported_guest(
+        &collected,
+        Some(&|addr| match addr {
+            0x10_0000 => Some(GuestAllocationOrigin::XMemVirtualAlloc),
+            0x20_0000 => Some(GuestAllocationOrigin::XMemVirtualAlloc),
+            0x30_0000 => Some(GuestAllocationOrigin::MemPhysical),
+            0x40_0000 => Some(GuestAllocationOrigin::XMemAllocDefault),
+            0x50_0000 => Some(GuestAllocationOrigin::VirtualAlloc),
+            0x60_0000 => Some(GuestAllocationOrigin::XMemGraphics),
+            _ => None,
+        }),
+    );
+    assert_eq!(
+        walk,
+        ImportedGuestWalk {
+            placed_bytes: 0x5000,
+            uma_bytes: 0xb000,
+            other_use_bytes: 0x7000,
+            origin_xmem_va_bytes: 0xc000,
+            origin_mem_phys_bytes: 0x2000,
+            origin_xmem_def_bytes: 0x1000,
+            origin_valloc_bytes: 0x3000,
+            origin_other_bytes: 0x5000,
+        }
+    );
+
+    // Without origin callback, all bytes fall into origin_other_bytes while device-use stays intact.
+    let no_origin = aggregate_imported_guest(&collected, None);
+    assert_eq!(no_origin.placed_bytes, 0x5000);
+    assert_eq!(no_origin.uma_bytes, 0xb000);
+    assert_eq!(no_origin.other_use_bytes, 0x7000);
+    assert_eq!(no_origin.origin_other_bytes, 0x17000);
+
+    drop((
+        placed, uma, phys_other, def_placed, valloc_uma, gfx_other, unmarked,
+    ));
+    collected.clear();
+    weak.collect_guest_imports(&mut collected);
+    assert!(collected.is_empty());
+
+    drop(registry);
+    assert!(!weak.is_alive());
+}
+
 fn tiles(bitmap: &TileBitmap) -> (u32, usize) {
     let mut blocks = HashMap::new();
     bitmap.union_into(&mut blocks);

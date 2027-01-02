@@ -11,7 +11,7 @@ use crate::boot_summary::{
     GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary,
     ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
     emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, emit_xbox_pre_heaps_slot_calls,
-    render_boot_probe_stdout, write_summary_json,
+    emit_xmem_flags_stderr, render_boot_probe_stdout, write_summary_json,
 };
 #[cfg(windows)]
 use crate::pipeline_cache::current_exe_amd_pipeline_cache_warning;
@@ -1349,6 +1349,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut host_resources_outcome = None;
     let mut fssm_outcome = FssmShaderCompilationSummary::default();
     let mut wave67_outcomes = Wave67ProbeOutcomes::default();
+    let before_xmem_flags = nyxia_hle::xmem_virtual_alloc_stats();
     let mut pipeline_cache_outcome = None;
     let mut shader_cache_outcome = None;
     let mut vk_pipeline_feedback_outcome = None;
@@ -1517,6 +1518,12 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 summary.shadow_slabs_by_origin,
                 opts.d3d12_trace_enabled,
             );
+            emit_xmem_flags_stderr(
+                nyxia_hle::xmem_virtual_alloc_stats().saturating_sub(before_xmem_flags),
+                summary.rebar_allocator,
+                summary.shadow_slabs_by_origin,
+                opts.d3d12_trace_enabled,
+            );
             emit_pipeline_cache_zero_hit_warning(
                 summary.pipeline_cache.as_ref(),
                 summary.vk_pipeline_feedback.as_ref(),
@@ -1652,6 +1659,12 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             emit_rebar_telemetry_stderr(
                 summary.rebar_allocator,
                 summary.rebar_d3d12,
+                summary.shadow_slabs_by_origin,
+                opts.d3d12_trace_enabled,
+            );
+            emit_xmem_flags_stderr(
+                nyxia_hle::xmem_virtual_alloc_stats().saturating_sub(before_xmem_flags),
+                summary.rebar_allocator,
                 summary.shadow_slabs_by_origin,
                 opts.d3d12_trace_enabled,
             );

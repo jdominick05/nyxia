@@ -361,13 +361,70 @@ struct ExcludedRanges {
     entries: Vec<(u64, usize, usize)>,
 }
 
+/// Metadata stored per live host-imported reservation for non-overlap enforcement and
+/// periodic memory-ledger breakdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImportRangeMeta {
+    end: usize,
+    is_guest_import: bool,
+    used_as: nyxia_os::write_track::DeviceUse,
+}
+
+/// Weak handle into [`ActiveHostImportRegistry`]'s live range table used by the periodic
+/// memory ledger without keeping the registry alive.
+#[derive(Clone, Default)]
+pub(crate) struct WeakHostImportRegistry {
+    ranges: Weak<Mutex<BTreeMap<usize, ImportRangeMeta>>>,
+}
+
+impl WeakHostImportRegistry {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.ranges.strong_count() > 0
+    }
+
+    pub(crate) fn collect_guest_imports(
+        &self,
+        out: &mut Vec<(usize, u64, nyxia_os::write_track::DeviceUse)>,
+    ) {
+        let Some(ranges) = self.ranges.upgrade() else {
+            return;
+        };
+        let guard = ranges.lock().unwrap_or_else(|p| p.into_inner());
+        for (&base, meta) in guard.iter() {
+            if meta.is_guest_import {
+                out.push((base, meta.end.saturating_sub(base) as u64, meta.used_as));
+            }
+        }
+    }
+
+    pub(crate) fn try_collect_guest_imports(
+        &self,
+        out: &mut Vec<(usize, u64, nyxia_os::write_track::DeviceUse)>,
+    ) -> bool {
+        let Some(ranges) = self.ranges.upgrade() else {
+            return true;
+        };
+        let guard = match ranges.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        for (&base, meta) in guard.iter() {
+            if meta.is_guest_import {
+                out.push((base, meta.end.saturating_sub(base) as u64, meta.used_as));
+            }
+        }
+        true
+    }
+}
+
 /// Device-wide registry tracking live host-imported virtual address ranges `[base, end)`.
 ///
 /// Enforces Gantry's `import_host_buffer` non-overlap precondition across committed buffer
 /// imports, Xbox placed page-rounded buffer imports, and `UmaAutoImporter` windows.
 #[derive(Clone, Default)]
 pub struct ActiveHostImportRegistry {
-    ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
+    ranges: Arc<Mutex<BTreeMap<usize, ImportRangeMeta>>>,
     /// Chunk-aligned ranges barred from new host imports without holding `device_hold` or
     /// inflating `covered_bytes`/`end_at_or_below`/`next_start_above`.
     ///
@@ -443,10 +500,10 @@ impl ActiveHostImportRegistry {
         let ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
         let mut cursor = req_start;
         let mut gaps: Vec<(usize, usize)> = Vec::new();
-        if let Some((_, &r_e)) = ranges.range(..=req_start).next_back()
-            && r_e > cursor
+        if let Some((_, meta)) = ranges.range(..=req_start).next_back()
+            && meta.end > cursor
         {
-            let Some(next) = r_e.checked_next_multiple_of(chunk) else {
+            let Some(next) = meta.end.checked_next_multiple_of(chunk) else {
                 return Vec::new();
             };
             if next >= req_end {
@@ -454,10 +511,11 @@ impl ActiveHostImportRegistry {
             }
             cursor = next;
         }
-        for (&r_s, &r_e) in ranges.range((
+        for (&r_s, meta) in ranges.range((
             std::ops::Bound::Excluded(req_start),
             std::ops::Bound::Excluded(req_end),
         )) {
+            let r_e = meta.end;
             if r_e <= cursor {
                 continue;
             }
@@ -516,12 +574,19 @@ impl ActiveHostImportRegistry {
             return None;
         }
         let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, &prev_end)) = ranges.range(..end).next_back()
-            && prev_end > base
+        if let Some((_, prev)) = ranges.range(..end).next_back()
+            && prev.end > base
         {
             return None;
         }
-        ranges.insert(base, end);
+        ranges.insert(
+            base,
+            ImportRangeMeta {
+                end,
+                is_guest_import: false,
+                used_as: nyxia_os::write_track::DeviceUse::Other,
+            },
+        );
         drop(ranges);
         drop(excluded);
         Some(HostImportRangeGuard {
@@ -559,7 +624,8 @@ impl ActiveHostImportRegistry {
         }
         let excluded = self.excluded.lock().unwrap_or_else(|p| p.into_inner());
         let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
-        let mut start = if let Some((_, &prev_end)) = ranges.range(..=va).next_back() {
+        let mut start = if let Some((_, prev)) = ranges.range(..=va).next_back() {
+            let prev_end = prev.end;
             if prev_end > va {
                 return None;
             }
@@ -596,7 +662,14 @@ impl ActiveHostImportRegistry {
         {
             return None;
         }
-        ranges.insert(start, end);
+        ranges.insert(
+            start,
+            ImportRangeMeta {
+                end,
+                is_guest_import: false,
+                used_as: nyxia_os::write_track::DeviceUse::Other,
+            },
+        );
         drop(ranges);
         drop(excluded);
         Some((
@@ -620,7 +693,7 @@ impl ActiveHostImportRegistry {
         ranges
             .range(..=address)
             .next_back()
-            .map(|(_, &end)| end as u64)
+            .map(|(_, meta)| meta.end as u64)
     }
 
     /// Where the next live import above `address` starts.
@@ -641,8 +714,8 @@ impl ActiveHostImportRegistry {
         let ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
         ranges
             .iter()
-            .map(|(&from, &to)| {
-                (to as u64)
+            .map(|(&from, meta)| {
+                (meta.end as u64)
                     .min(end)
                     .saturating_sub((from as u64).max(start))
             })
@@ -652,6 +725,13 @@ impl ActiveHostImportRegistry {
     /// Weak handle to the live imported guest byte counter for the memory ledger.
     pub(crate) fn guest_import_counter(&self) -> Weak<AtomicU64> {
         Arc::downgrade(&self.guest_bytes)
+    }
+
+    /// Weak handle to the live import range map for periodic memory-ledger breakdowns.
+    pub(crate) fn weak_imports(&self) -> WeakHostImportRegistry {
+        WeakHostImportRegistry {
+            ranges: Arc::downgrade(&self.ranges),
+        }
     }
 }
 
@@ -691,7 +771,7 @@ impl Drop for NoImportRangeGuard {
 /// While it lives, write tracking reads the memory every time: every import of guest memory has
 /// one from before the host is handed it, as the card's writes raise no fault.
 pub struct HostImportRangeGuard {
-    ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
+    ranges: Arc<Mutex<BTreeMap<usize, ImportRangeMeta>>>,
     base: usize,
     guest_bytes: Arc<AtomicU64>,
     marked_guest_bytes: u64,
@@ -702,6 +782,10 @@ impl HostImportRangeGuard {
     /// Name what the device holds this import as, for the write-tracking cover line.
     pub(crate) fn used_as(&self, used_as: nyxia_os::write_track::DeviceUse) {
         self._device.used_as(used_as);
+        let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(meta) = ranges.get_mut(&self.base) {
+            meta.used_as = used_as;
+        }
     }
 
     /// Count this reservation as imported guest memory until the guard is released. Reservations
@@ -711,8 +795,11 @@ impl HostImportRangeGuard {
             return;
         }
         let end = {
-            let ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
-            ranges.get(&self.base).copied()
+            let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+            ranges.get_mut(&self.base).map(|meta| {
+                meta.is_guest_import = true;
+                meta.end
+            })
         };
         let Some(end) = end else {
             return;
