@@ -445,3 +445,206 @@ fn pages_are_watched_again_once_their_second_view_is_gone() {
     assert_eq!(tracked.unwatched_pages(), (0, 0));
     assert_eq!(tracked.take().expect("live").ranges, []);
 }
+
+#[test]
+fn placed_buffer_stays_excluded_when_overlap_gate_is_off() {
+    let _turn = turn();
+    let _gate = set_watch_placed_overlap_for_test(false);
+    let mapping = Mapping::new();
+    let tracked = mapping.track();
+    let per_chunk = CHUNK / platform::page_size();
+    let hold = device_hold(mapping.base() + CHUNK, 16);
+    assert!(platform::is_read_write(mapping.base() + CHUNK, CHUNK));
+    hold.used_as(DeviceUse::PlacedBuffer);
+    for _ in 0..2 {
+        assert_eq!(
+            as_pages(tracked.take().expect("live").ranges),
+            [per_chunk..2 * per_chunk]
+        );
+    }
+    assert_eq!(tracked.unwatched_pages(), (0, per_chunk));
+    assert_eq!(
+        tracked.cover(),
+        [Cover {
+            bytes: CHUNK..2 * CHUNK,
+            mapped_twice: false,
+            device: Some(DeviceUse::PlacedBuffer),
+        }]
+    );
+    drop(hold);
+    assert_eq!(
+        as_pages(tracked.take().expect("live").ranges),
+        [per_chunk..2 * per_chunk]
+    );
+    assert_eq!(tracked.unwatched_pages(), (0, 0));
+}
+
+#[test]
+fn placed_buffer_is_writable_during_import_then_watched_when_overlap_gate_is_on() {
+    let _turn = turn();
+    let _gate = set_watch_placed_overlap_for_test(true);
+    let mapping = Mapping::new();
+    let tracked = mapping.track();
+    let per_chunk = CHUNK / platform::page_size();
+
+    let hold = device_hold(mapping.base() + CHUNK, 16);
+    assert!(platform::is_read_write(mapping.base() + CHUNK, CHUNK));
+    assert_eq!(
+        as_pages(tracked.take().expect("live").ranges),
+        [per_chunk..2 * per_chunk]
+    );
+    assert_eq!(tracked.unwatched_pages(), (0, per_chunk));
+
+    hold.used_as(DeviceUse::PlacedBuffer);
+    // Repeated `used_as(PlacedBuffer)` must not double-count `placed_count`.
+    hold.used_as(DeviceUse::PlacedBuffer);
+    // Next `take` reports the freed chunk once and re-arms page protection.
+    assert_eq!(
+        as_pages(tracked.take().expect("live").ranges),
+        [per_chunk..2 * per_chunk]
+    );
+    assert_eq!(tracked.unwatched_pages(), (0, 0));
+    assert!(tracked.cover().is_empty());
+    assert_eq!(tracked.take().expect("live").ranges, []);
+
+    let before = faults();
+    mapping.write(per_chunk, 42);
+    assert_eq!(faults(), before + 1);
+    let taken = tracked.take().expect("live");
+    assert_eq!(taken.written_pages, 1);
+    assert_eq!(as_pages(taken.ranges), [per_chunk..per_chunk + 1]);
+}
+
+#[test]
+fn unrelated_device_hold_does_not_toggle_watched_placed_buffer() {
+    let _turn = turn();
+    let _gate = set_watch_placed_overlap_for_test(true);
+    let mapping = Mapping::new();
+    let tracked = mapping.track();
+    let per_chunk = CHUNK / platform::page_size();
+
+    let placed = device_hold(mapping.base(), 16);
+    placed.used_as(DeviceUse::PlacedBuffer);
+    assert_eq!(
+        as_pages(tracked.take().expect("live").ranges),
+        [0..per_chunk]
+    );
+    assert_eq!(tracked.take().expect("live").ranges, []);
+    assert!(!platform::is_read_write(mapping.base(), CHUNK));
+
+    // Holding an unrelated chunk must leave the watched placed-buffer chunk armed and clean.
+    let other = device_hold(mapping.base() + 2 * CHUNK, 16);
+    assert!(platform::is_read_write(mapping.base() + 2 * CHUNK, CHUNK));
+    assert!(!platform::is_read_write(mapping.base(), CHUNK));
+    assert_eq!(
+        as_pages(tracked.take().expect("live").ranges),
+        [2 * per_chunk..3 * per_chunk]
+    );
+    assert_eq!(tracked.unwatched_pages(), (0, per_chunk));
+    assert!(tracked.is_range_clean(0, 32));
+    drop(other);
+    assert_eq!(
+        as_pages(tracked.take().expect("live").ranges),
+        [2 * per_chunk..3 * per_chunk]
+    );
+    assert_eq!(tracked.unwatched_pages(), (0, 0));
+}
+
+#[test]
+fn placed_buffer_coheld_with_non_placed_stays_excluded_until_non_placed_drops() {
+    let _turn = turn();
+    let _gate = set_watch_placed_overlap_for_test(true);
+    let mapping = Mapping::new();
+    let tracked = mapping.track();
+    let per_chunk = CHUNK / platform::page_size();
+
+    for non_placed in [
+        DeviceUse::TitleOrderMirror,
+        DeviceUse::ClampedSlab,
+        DeviceUse::Other,
+    ] {
+        let non_placed_hold = device_hold(mapping.base() + CHUNK, 16);
+        if non_placed != DeviceUse::Other {
+            non_placed_hold.used_as(non_placed);
+        }
+        let placed = device_hold(mapping.base() + CHUNK, 16);
+        placed.used_as(DeviceUse::PlacedBuffer);
+
+        assert!(platform::is_read_write(mapping.base() + CHUNK, CHUNK));
+        assert_eq!(
+            as_pages(tracked.take().expect("live").ranges),
+            [per_chunk..2 * per_chunk]
+        );
+        assert_eq!(tracked.unwatched_pages(), (0, per_chunk));
+        if non_placed != DeviceUse::Other {
+            assert_eq!(
+                tracked.cover(),
+                [Cover {
+                    bytes: CHUNK..2 * CHUNK,
+                    mapped_twice: false,
+                    device: Some(non_placed),
+                }]
+            );
+        }
+
+        // Dropping the non-placed hold leaves only PlacedBuffer -> re-armed on next take.
+        drop(non_placed_hold);
+        assert_eq!(
+            as_pages(tracked.take().expect("live").ranges),
+            [per_chunk..2 * per_chunk]
+        );
+        assert_eq!(tracked.unwatched_pages(), (0, 0));
+        assert!(tracked.cover().is_empty());
+        assert_eq!(tracked.take().expect("live").ranges, []);
+
+        // Transitioning a PlacedBuffer hold back to non-placed excludes immediately.
+        placed.used_as(non_placed);
+        assert!(platform::is_read_write(mapping.base() + CHUNK, CHUNK));
+        assert_eq!(tracked.unwatched_pages(), (0, per_chunk));
+        drop(placed);
+        assert_eq!(
+            as_pages(tracked.take().expect("live").ranges),
+            [per_chunk..2 * per_chunk]
+        );
+        assert_eq!(tracked.unwatched_pages(), (0, 0));
+    }
+}
+
+#[test]
+fn dropping_placed_buffer_holds_cleans_up_counts() {
+    let _turn = turn();
+    let _gate = set_watch_placed_overlap_for_test(true);
+    let mapping = Mapping::new();
+    let tracked = mapping.track();
+    let chunk_addr = mapping.base() + CHUNK;
+    let backing = with_state(|state| *state.views.get(&chunk_addr).expect("section view"));
+
+    let first = device_hold(chunk_addr, 16);
+    first.used_as(DeviceUse::PlacedBuffer);
+    let second = device_hold(chunk_addr, 16);
+    second.used_as(DeviceUse::PlacedBuffer);
+    with_state(|state| {
+        let held = state.device_backing.get(&backing).expect("held");
+        assert_eq!(held.count, 2);
+        assert_eq!(held.placed_count, 2);
+    });
+
+    drop(first);
+    with_state(|state| {
+        let held = state.device_backing.get(&backing).expect("still held");
+        assert_eq!(held.count, 1);
+        assert_eq!(held.placed_count, 1);
+    });
+
+    drop(second);
+    with_state(|state| {
+        assert!(!state.device_backing.contains_key(&backing));
+    });
+    let per_chunk = CHUNK / platform::page_size();
+    assert_eq!(
+        as_pages(tracked.take().expect("live").ranges),
+        [per_chunk..2 * per_chunk]
+    );
+    assert_eq!(tracked.unwatched_pages(), (0, 0));
+    assert_eq!(tracked.take().expect("live").ranges, []);
+}

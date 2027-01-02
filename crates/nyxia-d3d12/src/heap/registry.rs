@@ -1474,6 +1474,11 @@ impl DescriptorRegistry {
             .find_heap_id(entry)
     }
 
+    /// Maximum eager reservation per growth step inside [`Self::collect_slot_changes`], matching
+    /// the descriptor scan block size so hot blocks skip repeated `RawVec::grow_one` reallocations
+    /// without over-allocating for sparse or large untracked scans.
+    const SLOT_SCAN_RESERVE_CAP: usize = 64;
+
     /// Scan a slice of readable, 32-byte-aligned `[AtomicU64; 4]` slots in `[start_slot..end_slot)`
     /// against `last_synced` (or unconditionally check magic tokens when `last_synced` is empty,
     /// e.g. non-shader-visible staging heaps during `CopyDescriptors*`).
@@ -1487,7 +1492,15 @@ impl DescriptorRegistry {
         cleared: &mut Vec<ClearedTokenCandidate>,
     ) {
         let use_last_synced = !last_synced.is_empty();
-        for i in 0..count {
+        let effective_count = if use_last_synced {
+            count.min(
+                u32::try_from(last_synced.len().saturating_sub(slots_base as usize))
+                    .unwrap_or(u32::MAX),
+            )
+        } else {
+            count
+        };
+        for i in 0..effective_count {
             let slot = slots_base + i;
             let prev = if use_last_synced {
                 // Before the slot, see `SyncedWords`.
@@ -1498,11 +1511,15 @@ impl DescriptorRegistry {
             } else {
                 0
             };
+            let remaining = (effective_count - i) as usize;
             // SAFETY: Caller guarantees `slots_ptr` covers `count` valid, 8-byte-aligned,
             // committed-readable `[AtomicU64; 4]` elements for the duration of this call.
             let cell = unsafe { &*slots_ptr.add(i as usize) };
             let mut clear = || {
                 if (use_last_synced && prev != 0) || (!use_last_synced && clear_untracked_owned) {
+                    if cleared.len() == cleared.capacity() {
+                        cleared.reserve(remaining.min(Self::SLOT_SCAN_RESERVE_CAP));
+                    }
                     cleared.push(ClearedTokenCandidate {
                         slot,
                         prev_w1: prev,
@@ -1534,6 +1551,9 @@ impl DescriptorRegistry {
                     continue;
                 }
             };
+            if changed.len() == changed.capacity() {
+                changed.reserve(remaining.min(Self::SLOT_SCAN_RESERVE_CAP));
+            }
             changed.push(ChangedTokenCandidate {
                 slot,
                 prev_w1: prev,
@@ -4408,5 +4428,72 @@ mod readable_placed_runs_tests {
             entry.slots.read().unwrap()[1],
             CpuDescriptorSlot::Shader(null)
         );
+    }
+
+    #[test]
+    fn collect_slot_changes_presizes_lazily_and_caps_reservation() {
+        let make_slots = |n: usize| -> Vec<[AtomicU64; 4]> {
+            (0..n)
+                .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+                .collect()
+        };
+        let make_synced = |n: usize, val: u64| -> Vec<AtomicU64> {
+            (0..n).map(|_| AtomicU64::new(val)).collect()
+        };
+
+        // Zero changes allocate neither vector.
+        let slots = make_slots(64);
+        let synced = make_synced(64, 0);
+        let mut changed = Vec::new();
+        let mut cleared = Vec::new();
+        DescriptorRegistry::collect_slot_changes(
+            slots.as_ptr(),
+            0,
+            64,
+            &synced,
+            false,
+            &mut changed,
+            &mut cleared,
+        );
+        assert!(changed.is_empty() && changed.capacity() == 0);
+        assert!(cleared.is_empty() && cleared.capacity() == 0);
+
+        // Full 64-slot block of changed tokens reserves 64 upfront; cleared stays unallocated.
+        for (i, slot) in slots.iter().enumerate() {
+            let tok = encode_xbox_desc_token((i + 1) as u32, 1);
+            for w in 0..4 {
+                slot[w].store(tok[w], Ordering::Relaxed);
+            }
+        }
+        DescriptorRegistry::collect_slot_changes(
+            slots.as_ptr(),
+            0,
+            64,
+            &synced,
+            false,
+            &mut changed,
+            &mut cleared,
+        );
+        assert_eq!(changed.len(), 64);
+        assert_eq!(changed.capacity(), 64);
+        assert!(cleared.is_empty() && cleared.capacity() == 0);
+
+        // Small tail call reserves only the remaining slot count, not the full cap.
+        let small_slots = make_slots(4);
+        let small_synced = make_synced(4, 1);
+        let mut small_changed = Vec::new();
+        let mut small_cleared = Vec::new();
+        DescriptorRegistry::collect_slot_changes(
+            small_slots.as_ptr(),
+            0,
+            4,
+            &small_synced,
+            false,
+            &mut small_changed,
+            &mut small_cleared,
+        );
+        assert!(small_changed.is_empty() && small_changed.capacity() == 0);
+        assert_eq!(small_cleared.len(), 4);
+        assert_eq!(small_cleared.capacity(), 4);
     }
 }
