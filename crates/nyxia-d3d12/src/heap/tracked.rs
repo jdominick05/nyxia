@@ -96,11 +96,10 @@ struct State {
 
 impl State {
     /// Print what keeps pages of the heap unwatched, at the start and where their number changes.
-    fn describe_cover(&mut self, slots: u32) {
+    fn describe_cover(&mut self, slots: u32, unwatched: usize) {
         let Some(writes) = &self.writes else {
             return;
         };
-        let (_, unwatched) = writes.unwatched_pages();
         if self.described != Some(unwatched) {
             self.described = Some(unwatched);
             let watched = writes.pages().saturating_sub(unwatched);
@@ -314,7 +313,10 @@ impl DescriptorRegistry {
                 entry.tracking.note_stale(0..count);
             }
             state.described = None;
-            state.describe_cover(count);
+            if let Some(writes) = &state.writes {
+                let (_, unwatched) = writes.unwatched_pages();
+                state.describe_cover(count, unwatched);
+            }
             return Some(visit(all, left));
         }
 
@@ -329,8 +331,11 @@ impl DescriptorRegistry {
             return whole.then(|| self.read_whole(host, entry, &mut state.budget));
         };
         let stale = std::mem::take(&mut *lock(&entry.tracking.stale));
-        let written: Vec<Range<u32>> =
-            merged(slots_of(&taken.ranges).chain(stale).collect(), count);
+        let written: Vec<Range<u32>> = if taken.ranges.is_empty() && stale.is_empty() {
+            Vec::new()
+        } else {
+            merged(slots_of(&taken.ranges).chain(stale).collect(), count)
+        };
         let take_took = take_began.elapsed();
         tracking.stats.written_slots.fetch_add(
             written
@@ -395,7 +400,7 @@ impl DescriptorRegistry {
         let total_pages = writes.pages();
         let watched_pages = total_pages.saturating_sub(unwatched);
         tracking.report(Some(&**writes));
-        state.describe_cover(count);
+        state.describe_cover(count, unwatched);
         if tracking.mode == WriteTrackingMode::On
             && let Some(wait) = state.budget.tracked_with_coverage(
                 tracked_took,
