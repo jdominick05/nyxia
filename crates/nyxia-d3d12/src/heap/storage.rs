@@ -665,6 +665,10 @@ impl<V> Default for SlotMap<V> {
     }
 }
 
+/// How far ahead `SlotMap::{insert_batch, remove_batch}` prefetches upcoming entries on x86_64.
+#[cfg(target_arch = "x86_64")]
+const SLOT_MAP_PREFETCH_AHEAD: usize = 8;
+
 impl<V> SlotMap<V> {
     #[inline]
     pub(crate) const fn new() -> Self {
@@ -743,6 +747,134 @@ impl<V> SlotMap<V> {
             self.len += 1;
         }
         old
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn prefetch_slot(&self, slot: u32) {
+        let page_idx = (slot >> SLOT_MAP_PAGE_SHIFT) as usize;
+        if let Some(page) = self.pages.get(page_idx).and_then(Option::as_deref) {
+            let offset = (slot as usize) & SLOT_MAP_PAGE_MASK;
+            // SAFETY: `offset < SLOT_MAP_PAGE_LEN`, strictly inside `page.entries`.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    page.entries.as_ptr().add(offset).cast(),
+                );
+            }
+        }
+    }
+
+    /// Insert a batch of `(slot, value)` pairs, caching the active 256-slot page across
+    /// consecutive same-page entries and prefetching upcoming entries on x86_64.
+    pub(crate) fn insert_batch(&mut self, items: &[(u32, V)])
+    where
+        V: Copy,
+    {
+        let total = items.len();
+        let mut idx = 0;
+        while idx < total {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&(next_slot, _)) = items.get(idx + SLOT_MAP_PREFETCH_AHEAD) {
+                self.prefetch_slot(next_slot);
+            }
+            let (slot, value) = items[idx];
+            let page_idx = (slot >> SLOT_MAP_PAGE_SHIFT) as usize;
+            if page_idx >= MAX_SLOT_MAP_PAGES {
+                idx += 1;
+                continue;
+            }
+            if page_idx >= self.pages.len() {
+                self.pages.resize_with(page_idx + 1, || None);
+            }
+            let freelist = &mut self.freelist;
+            let page = self.pages[page_idx].get_or_insert_with(|| {
+                freelist
+                    .pop()
+                    .unwrap_or_else(|| Box::new(SlotPage::new_uninit()))
+            });
+            let mut cur_slot = slot;
+            let mut cur_val = value;
+            loop {
+                let offset = (cur_slot as usize) & SLOT_MAP_PAGE_MASK;
+                if page.insert(offset, cur_slot, cur_val).is_none() {
+                    self.len += 1;
+                }
+                idx += 1;
+                if idx >= total {
+                    break;
+                }
+                #[cfg(target_arch = "x86_64")]
+                if let Some(&(next_slot, _)) = items.get(idx + SLOT_MAP_PREFETCH_AHEAD) {
+                    let np = (next_slot >> SLOT_MAP_PAGE_SHIFT) as usize;
+                    if np == page_idx {
+                        let no = (next_slot as usize) & SLOT_MAP_PAGE_MASK;
+                        // SAFETY: `no < SLOT_MAP_PAGE_LEN`, strictly inside `page.entries`.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                page.entries.as_ptr().add(no).cast(),
+                            );
+                        }
+                    }
+                }
+                let (ns, nv) = items[idx];
+                if (ns >> SLOT_MAP_PAGE_SHIFT) as usize != page_idx {
+                    break;
+                }
+                cur_slot = ns;
+                cur_val = nv;
+            }
+        }
+    }
+
+    /// Remove a batch of slots, caching the active 256-slot page across consecutive same-page
+    /// entries, deferring empty-page recycling until leaving the page, and prefetching upcoming
+    /// entries on x86_64.
+    pub(crate) fn remove_batch(&mut self, slots: &[u32]) {
+        if self.len == 0 {
+            return;
+        }
+        let total = slots.len();
+        let mut idx = 0;
+        while idx < total && self.len != 0 {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&next_slot) = slots.get(idx + SLOT_MAP_PREFETCH_AHEAD) {
+                self.prefetch_slot(next_slot);
+            }
+            let slot = slots[idx];
+            let page_idx = (slot >> SLOT_MAP_PAGE_SHIFT) as usize;
+            let became_empty =
+                if let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_deref_mut) {
+                    let mut cur_slot = slot;
+                    loop {
+                        let offset = (cur_slot as usize) & SLOT_MAP_PAGE_MASK;
+                        if page.remove(offset).is_some() {
+                            self.len -= 1;
+                        }
+                        idx += 1;
+                        if idx >= total || self.len == 0 {
+                            break;
+                        }
+                        let ns = slots[idx];
+                        if (ns >> SLOT_MAP_PAGE_SHIFT) as usize != page_idx {
+                            break;
+                        }
+                        cur_slot = ns;
+                    }
+                    page.is_empty()
+                } else {
+                    idx += 1;
+                    while idx < total && (slots[idx] >> SLOT_MAP_PAGE_SHIFT) as usize == page_idx {
+                        idx += 1;
+                    }
+                    false
+                };
+            if became_empty
+                && let Some(empty_page) = self.pages[page_idx].take()
+                && self.freelist.len() < SLOT_MAP_FREELIST_CAP
+            {
+                self.freelist.push(empty_page);
+            }
+        }
     }
 
     #[inline]
@@ -1563,43 +1695,87 @@ impl ViewSlots {
                     (Some(prev), Some(next)) => {
                         if let (Some((prev_page, prev_off)), Some((next_page, next_off))) =
                             (Self::direct_coords(prev), Self::direct_coords(next))
-                            && prev_page == next_page
                         {
-                            if prev_page >= self.pages.len() {
-                                self.pages.resize_with(prev_page + 1, || None);
-                            }
-                            let freelist = &mut self.freelist;
-                            let page = self.pages[prev_page].get_or_insert_with(|| {
-                                freelist.pop().unwrap_or_else(ViewSlotsPage::new_empty)
-                            });
-                            let prev_entry = &mut page.entries[prev_off];
-                            if !prev_entry.slots.is_empty()
-                                && prev_entry.generation == prev.generation()
-                                && prev_entry.slots.remove_and_check_empty(slot)
-                            {
-                                prev_entry.generation = 0;
-                                page.occupied -= 1;
-                                self.len -= 1;
-                            }
-                            let next_entry = &mut page.entries[next_off];
-                            let overflow_spill = if next_entry.slots.is_empty() {
-                                next_entry.generation = next.generation();
-                                next_entry.slots = SlotSet::single(slot);
-                                page.occupied += 1;
-                                self.len += 1;
-                                false
-                            } else if next_entry.generation == next.generation() {
-                                next_entry.slots.insert(slot);
-                                false
+                            if prev_page == next_page {
+                                if prev_page >= self.pages.len() {
+                                    self.pages.resize_with(prev_page + 1, || None);
+                                }
+                                let freelist = &mut self.freelist;
+                                let page = self.pages[prev_page].get_or_insert_with(|| {
+                                    freelist.pop().unwrap_or_else(ViewSlotsPage::new_empty)
+                                });
+                                let prev_entry = &mut page.entries[prev_off];
+                                if !prev_entry.slots.is_empty()
+                                    && prev_entry.generation == prev.generation()
+                                    && prev_entry.slots.remove_and_check_empty(slot)
+                                {
+                                    prev_entry.generation = 0;
+                                    page.occupied -= 1;
+                                    self.len -= 1;
+                                }
+                                let next_entry = &mut page.entries[next_off];
+                                let overflow_spill = if next_entry.slots.is_empty() {
+                                    next_entry.generation = next.generation();
+                                    next_entry.slots = SlotSet::single(slot);
+                                    page.occupied += 1;
+                                    self.len += 1;
+                                    false
+                                } else if next_entry.generation == next.generation() {
+                                    next_entry.slots.insert(slot);
+                                    false
+                                } else {
+                                    true
+                                };
+                                let became_empty = page.occupied == 0;
+                                if became_empty {
+                                    self.recycle_page(prev_page);
+                                }
+                                if overflow_spill {
+                                    self.insert_overflow_slot(next, slot);
+                                }
                             } else {
-                                true
-                            };
-                            let became_empty = page.occupied == 0;
-                            if became_empty {
-                                self.recycle_page(prev_page);
-                            }
-                            if overflow_spill {
-                                self.insert_overflow_slot(next, slot);
+                                let became_empty = if let Some(page) =
+                                    self.pages.get_mut(prev_page).and_then(Option::as_mut)
+                                {
+                                    let prev_entry = &mut page.entries[prev_off];
+                                    if !prev_entry.slots.is_empty()
+                                        && prev_entry.generation == prev.generation()
+                                        && prev_entry.slots.remove_and_check_empty(slot)
+                                    {
+                                        prev_entry.generation = 0;
+                                        page.occupied -= 1;
+                                        self.len -= 1;
+                                    }
+                                    page.occupied == 0
+                                } else {
+                                    false
+                                };
+                                if became_empty {
+                                    self.recycle_page(prev_page);
+                                }
+                                if next_page >= self.pages.len() {
+                                    self.pages.resize_with(next_page + 1, || None);
+                                }
+                                let freelist = &mut self.freelist;
+                                let page = self.pages[next_page].get_or_insert_with(|| {
+                                    freelist.pop().unwrap_or_else(ViewSlotsPage::new_empty)
+                                });
+                                let next_entry = &mut page.entries[next_off];
+                                let overflow_spill = if next_entry.slots.is_empty() {
+                                    next_entry.generation = next.generation();
+                                    next_entry.slots = SlotSet::single(slot);
+                                    page.occupied += 1;
+                                    self.len += 1;
+                                    false
+                                } else if next_entry.generation == next.generation() {
+                                    next_entry.slots.insert(slot);
+                                    false
+                                } else {
+                                    true
+                                };
+                                if overflow_spill {
+                                    self.insert_overflow_slot(next, slot);
+                                }
                             }
                             idx += 1;
                             continue;
@@ -4366,5 +4542,78 @@ mod slot_map_tests {
         }
         assert!(!map.has_entries());
         assert!(map.is_empty_fast());
+    }
+
+    #[test]
+    fn slot_map_insert_and_remove_batch_match_single_ops_and_recycle() {
+        let mut map = SlotMap::<u32>::new();
+        let page_len = SLOT_MAP_PAGE_LEN as u32;
+        let inserts = vec![
+            (0u32, 10),
+            (1, 11),
+            (255, 12),
+            (page_len, 20),
+            (page_len + 5, 21),
+            (page_len + 5, 22), // overwrite same slot in same page
+            (0, 100),           // overwrite earlier page
+            (super::MAX_DESCRIPTOR_HEAP_DESCRIPTORS, 999), // out of bounds ignored
+        ];
+        map.insert_batch(&inserts);
+        assert_eq!(map.len(), 5);
+        assert_eq!(map.get(&0), Some(&100));
+        assert_eq!(map.get(&1), Some(&11));
+        assert_eq!(map.get(&255), Some(&12));
+        assert_eq!(map.get(&page_len), Some(&20));
+        assert_eq!(map.get(&(page_len + 5)), Some(&22));
+        assert_eq!(map.get(&super::MAX_DESCRIPTOR_HEAP_DESCRIPTORS), None);
+        assert_eq!(map.allocated_pages(), 2);
+
+        // Removing absent/unallocated page slots must be a no-op; removing all occupied slots on
+        // page 1 must recycle it to the freelist.
+        map.remove_batch(&[
+            page_len * 5,
+            page_len * 5 + 1,
+            page_len,
+            page_len + 99,
+            page_len + 5,
+            1,
+        ]);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.allocated_pages(), 1);
+        assert_eq!(map.freelist_len(), 1);
+        assert_eq!(map.get(&0), Some(&100));
+        assert_eq!(map.get(&255), Some(&12));
+        assert_eq!(map.get(&1), None);
+        assert_eq!(map.get(&page_len), None);
+    }
+
+    #[test]
+    fn view_slots_apply_changes_cross_page_replace_and_recycle() {
+        use super::{SlotSet, TextureViewId, ViewSlots};
+        let mut vs = ViewSlots::default();
+        let v_a = TextureViewId::new(1, 1);
+        let v_b = TextureViewId::new(300, 2); // distinct page
+        let v_c = TextureViewId::new(600, 3); // distinct page
+        let v_c_other_gen = TextureViewId::new(600, 4); // overflow spill on same index
+
+        vs.apply_changes(&[(0, None, Some(v_a)), (1, None, Some(v_a))]);
+        assert_eq!(vs.len(), 1);
+        assert_eq!(vs.allocated_pages(), 1);
+
+        // Cross-page replace keeping old page live, then recycling it when last slot moves.
+        vs.apply_changes(&[
+            (0, Some(v_a), Some(v_b)),
+            (1, Some(v_a), Some(v_c)),
+            (2, None, Some(v_c_other_gen)),
+            (3, Some(v_b), Some(v_c)), // removing slot 3 from v_b is a no-op
+        ]);
+        assert!(!vs.contains_key(&v_a));
+        assert_eq!(vs.get(&v_b).map(SlotSet::len), Some(1));
+        assert_eq!(vs.get(&v_c).map(SlotSet::len), Some(2));
+        assert_eq!(vs.get(&v_c_other_gen).map(SlotSet::len), Some(1));
+        assert_eq!(vs.overflow_len(), 1);
+        assert_eq!(vs.allocated_pages(), 2); // v_a's page recycled and reused by v_c
+        assert_eq!(vs.freelist_len(), 0);
+        assert_eq!(vs.len(), 3);
     }
 }

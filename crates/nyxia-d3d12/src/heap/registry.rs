@@ -243,6 +243,16 @@ impl DeadBufferRanges {
         self.intervals.len()
     }
 
+    /// Overall `[min_start, max_end)` bounding span across all active disjoint dead intervals, or
+    /// `None` when empty. Hoisted outside batch resolution loops to skip `BTreeMap` lookups for
+    /// live addresses outside the dead span.
+    #[inline]
+    pub(super) fn bounding_span(&self) -> Option<(u64, u64)> {
+        let (&min_start, _) = self.intervals.first_key_value()?;
+        let (_, &max_end) = self.intervals.last_key_value()?;
+        Some((min_start, max_end))
+    }
+
     #[inline]
     pub(super) fn contains_address(&self, addr: u64) -> bool {
         if addr == 0 {
@@ -421,12 +431,13 @@ impl DescriptorTokenTable {
         }
     }
 
-    pub(super) fn resolve(
+    #[inline]
+    pub(super) fn resolve_ref(
         &self,
         token_id: u32,
         generation: u32,
         expected_heap_type: u32,
-    ) -> Option<DescriptorTokenRecord> {
+    ) -> Option<&DescriptorTokenRecord> {
         if generation != self.generation || token_id == 0 {
             return None;
         }
@@ -434,14 +445,17 @@ impl DescriptorTokenTable {
         if rec.generation != generation || rec.heap_type != expected_heap_type {
             return None;
         }
-        Some(*rec)
+        Some(rec)
     }
 
-    fn is_invalidated_token(&self, token_id: u32, generation: u32) -> bool {
-        if generation != self.generation || token_id == 0 {
-            return false;
-        }
-        matches!(self.records.get((token_id - 1) as usize), Some(None))
+    pub(super) fn resolve(
+        &self,
+        token_id: u32,
+        generation: u32,
+        expected_heap_type: u32,
+    ) -> Option<DescriptorTokenRecord> {
+        self.resolve_ref(token_id, generation, expected_heap_type)
+            .copied()
     }
 
     fn rebind_texture_view(&mut self, old_view: TextureViewId, new_view: TextureViewId) -> usize {
@@ -680,6 +694,98 @@ pub(super) struct ChangedTokenCandidate {
     pub(super) view: Option<[u64; 4]>,
 }
 
+#[derive(Clone, Copy)]
+struct ResolvedPayload {
+    desc: Descriptor,
+    uav_subresource: Option<UavTextureSubresource>,
+    buffer_view_meta: Option<BufferViewMeta>,
+}
+
+const CACHE_CLEARED: usize = usize::MAX;
+
+#[inline]
+fn is_dead_buffer_cached(
+    dead_map: Option<&DeadBufferRanges>,
+    dead_span: Option<(u64, u64)>,
+    last_bda: &mut Option<(u64, bool)>,
+    bda: u64,
+) -> bool {
+    let (Some(dead), Some((min_addr, max_end))) = (dead_map, dead_span) else {
+        return false;
+    };
+    if bda < min_addr || bda >= max_end {
+        return false;
+    }
+    if let Some((prev_bda, prev_dead)) = *last_bda
+        && prev_bda == bda
+    {
+        return prev_dead;
+    }
+    let is_dead = dead.contains_address(bda);
+    *last_bda = Some((bda, is_dead));
+    is_dead
+}
+
+#[inline]
+fn is_retired_texture_cached(
+    retired_set: Option<&HashSet<TextureViewId, FxBuildHasher>>,
+    last_view: &mut Option<(TextureViewId, bool)>,
+    view: TextureViewId,
+) -> bool {
+    let Some(retired) = retired_set else {
+        return false;
+    };
+    if let Some((prev_view, prev_retired)) = *last_view
+        && prev_view == view
+    {
+        return prev_retired;
+    }
+    let is_retired = retired.contains(&view);
+    *last_view = Some((view, is_retired));
+    is_retired
+}
+
+#[inline]
+fn classify_token_words(
+    slot: u32,
+    prev_w1: u64,
+    words: [u64; 4],
+) -> (Option<ChangedTokenCandidate>, Option<ClearedTokenCandidate>) {
+    let [_, w1, _, _] = words;
+    match decode_xbox_desc_token(words) {
+        Some((token_id, generation, packed_w1)) => (
+            Some(ChangedTokenCandidate {
+                slot,
+                prev_w1,
+                token_id,
+                generation,
+                packed_w1,
+                view: None,
+            }),
+            None,
+        ),
+        None if view_token::is_view_token(words) => (
+            Some(ChangedTokenCandidate {
+                slot,
+                prev_w1,
+                token_id: 0,
+                generation: 0,
+                packed_w1: w1,
+                view: Some(words),
+            }),
+            None,
+        ),
+        None => (
+            None,
+            Some(ClearedTokenCandidate {
+                slot,
+                prev_w1,
+                judged_w1: 0,
+            }),
+        ),
+    }
+}
+
 /// Address, first slot, slot count and pin of one readable run of a placed heap.
 type ReadableSlotRun = (
     usize,
@@ -879,15 +985,18 @@ impl DescriptorRegistry {
         u8::try_from(index + 1).ok()
     }
 
-    /// The record of a view that travels in its token, acquiring `formats_guard` lazily at most
-    /// once across a batch when any formatted view token is encountered.
-    fn view_record_with_formats<'a>(
+    /// Decode an inline buffer view token, acquiring `formats_guard` lazily at most once across a
+    /// batch when any formatted view token is encountered, and recording whether a non-zero buffer
+    /// descriptor was seen into `saw_buffer_desc` for batched latch updates.
+    #[inline]
+    fn decode_view_token_with_formats<'a>(
         &'a self,
         words: [u64; 4],
-        heap_type: u32,
+        is_cbv_srv_uav: bool,
         formats_guard: &mut Option<std::sync::RwLockReadGuard<'a, Vec<Format>>>,
-    ) -> Option<DescriptorTokenRecord> {
-        if heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+        saw_buffer_desc: &mut bool,
+    ) -> Option<(BufferView, Option<BufferViewMeta>)> {
+        if !is_cbv_srv_uav {
             return None;
         }
         // Most views have no format: they take no lock here. When a formatted view token appears,
@@ -901,15 +1010,9 @@ impl DescriptorRegistry {
         };
         let (view, buffer_view_meta) = view_token::decode(self.view_generation, words, formats)?;
         if view.address != 0 && view.size != 0 {
-            self.note_buffer_descriptor_present();
+            *saw_buffer_desc = true;
         }
-        Some(DescriptorTokenRecord {
-            generation: self.view_generation,
-            heap_type,
-            desc: Descriptor::Buffer(view),
-            uav_subresource: None,
-            buffer_view_meta,
-        })
+        Some((view, buffer_view_meta))
     }
 
     /// Table rows that hold a buffer view. A view its token can hold has none.
@@ -1147,29 +1250,30 @@ impl DescriptorRegistry {
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
             });
-        let retired_empty = retired.as_ref().is_none_or(|r| r.is_empty());
-        let has_dead_bufs = self.has_dead_buffer_ranges.load(Ordering::Acquire);
-        let dead_bufs = has_dead_bufs.then(|| {
-            self.dead_buffer_ranges
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-        });
-        let dead_empty = dead_bufs.as_ref().is_none_or(|d| d.is_empty());
-        if retired_empty && dead_empty {
+        let retired_set = retired.as_deref().filter(|r| !r.is_empty());
+        let dead_bufs = self
+            .has_dead_buffer_ranges
+            .load(Ordering::Acquire)
+            .then(|| {
+                self.dead_buffer_ranges
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+            });
+        let dead_map = dead_bufs.as_deref().filter(|d| !d.is_empty());
+        if retired_set.is_none() && dead_map.is_none() {
             return None;
         }
+        let dead_span = dead_map.and_then(DeadBufferRanges::bounding_span);
+        let mut last_tex_view: Option<(TextureViewId, bool)> = None;
+        let mut last_dead_bda: Option<(u64, bool)> = None;
         let mut mask: Option<Vec<bool>> = None;
         for (i, &slot) in snapshot.iter().enumerate() {
-            let is_retired_tex = !retired_empty
-                && retired
-                    .as_ref()
-                    .zip(slot_texture_view_id(slot))
-                    .is_some_and(|(r, view)| r.contains(&view));
-            let is_dead_buf = !dead_empty
-                && dead_bufs
-                    .as_ref()
-                    .zip(slot_buffer_bda(slot))
-                    .is_some_and(|(dead, bda)| dead.contains_address(bda));
+            let is_retired_tex = slot_texture_view_id(slot).is_some_and(|view| {
+                is_retired_texture_cached(retired_set, &mut last_tex_view, view)
+            });
+            let is_dead_buf = slot_buffer_bda(slot).is_some_and(|bda| {
+                is_dead_buffer_cached(dead_map, dead_span, &mut last_dead_bda, bda)
+            });
             if is_retired_tex || is_dead_buf {
                 let vec = mask.get_or_insert_with(|| vec![false; snapshot.len()]);
                 vec[i] = true;
@@ -1841,8 +1945,22 @@ impl DescriptorRegistry {
                             .unwrap_or_else(|p| p.into_inner())
                     });
                 let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+                let retired_set = retired.as_deref().filter(|r| !r.is_empty());
+                let dead_map = dead_bufs.as_deref().filter(|d| !d.is_empty());
+                let dead_span = dead_map.and_then(DeadBufferRanges::bounding_span);
+                let heap_type = entry.desc.ty;
+                let is_cbv_srv_uav = heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                let table_gen = table.generation;
+                let records = table.records.as_slice();
                 let mut view_formats = None;
-                let mut out = Vec::with_capacity(changed.len());
+                let mut saw_buffer_desc = false;
+                let mut last_tex_view: Option<(TextureViewId, bool)> = None;
+                let mut last_dead_bda: Option<(u64, bool)> = None;
+                // Store only `(key, out_idx)` (`CACHE_CLEARED` for cleared outcomes) so cache
+                // misses never copy ~140-byte `DescriptorTokenRecord` payloads on the stack.
+                let mut last_table: Option<(u32, u32, usize)> = None;
+                let mut last_view: Option<([u64; 4], usize)> = None;
+                let mut out: Vec<ResolvedMirrorEntry> = Vec::with_capacity(changed.len());
                 for (idx, c) in changed.iter().enumerate() {
                     #[cfg(all(target_arch = "x86_64", not(miri)))]
                     {
@@ -1855,58 +1973,163 @@ impl DescriptorRegistry {
                         }
                     }
                     let _ = idx;
-                    let found = match c.view {
-                        Some(words) => {
-                            self.view_record_with_formats(words, entry.desc.ty, &mut view_formats)
+                    if let Some(words) = c.view {
+                        if let Some((ref prev_words, cached_idx)) = last_view
+                            && prev_words[1] == words[1]
+                            && *prev_words == words
+                        {
+                            if cached_idx == CACHE_CLEARED {
+                                cleared.push(ClearedTokenCandidate {
+                                    slot: c.slot,
+                                    prev_w1: c.prev_w1,
+                                    judged_w1: c.packed_w1,
+                                });
+                            } else {
+                                let prev = &out[cached_idx];
+                                out.push(ResolvedMirrorEntry {
+                                    slot: c.slot,
+                                    prev_w1: c.prev_w1,
+                                    packed_w1: c.packed_w1,
+                                    desc: prev.desc,
+                                    uav_subresource: prev.uav_subresource,
+                                    buffer_view_meta: prev.buffer_view_meta,
+                                });
+                            }
+                            continue;
                         }
-                        None => table.resolve(c.token_id, c.generation, entry.desc.ty),
-                    };
-                    if let Some(rec) = found {
-                        let is_retired_tex = retired
-                            .as_ref()
-                            .zip(descriptor_texture_view_id(rec.desc))
-                            .is_some_and(|(r, v)| r.contains(&v));
-                        let is_dead_buf = dead_bufs
-                            .as_ref()
-                            .zip(descriptor_buffer_bda(rec.desc))
-                            .is_some_and(|(dead, bda)| dead.contains_address(bda));
-                        if is_retired_tex || is_dead_buf {
+                        if let Some((view, buffer_view_meta)) = self.decode_view_token_with_formats(
+                            words,
+                            is_cbv_srv_uav,
+                            &mut view_formats,
+                            &mut saw_buffer_desc,
+                        ) && !(view.address != 0
+                            && view.size != 0
+                            && is_dead_buffer_cached(
+                                dead_map,
+                                dead_span,
+                                &mut last_dead_bda,
+                                view.address,
+                            ))
+                        {
+                            let out_idx = out.len();
+                            out.push(ResolvedMirrorEntry {
+                                slot: c.slot,
+                                prev_w1: c.prev_w1,
+                                packed_w1: c.packed_w1,
+                                desc: Descriptor::Buffer(view),
+                                uav_subresource: None,
+                                buffer_view_meta,
+                            });
+                            last_view = Some((words, out_idx));
+                        } else {
+                            cleared.push(ClearedTokenCandidate {
+                                slot: c.slot,
+                                prev_w1: c.prev_w1,
+                                judged_w1: c.packed_w1,
+                            });
+                            last_view = Some((words, CACHE_CLEARED));
+                        }
+                        continue;
+                    }
+                    if let Some((lt_id, lt_gen, cached_idx)) = last_table
+                        && lt_id == c.token_id
+                        && lt_gen == c.generation
+                    {
+                        if cached_idx == CACHE_CLEARED {
                             cleared.push(ClearedTokenCandidate {
                                 slot: c.slot,
                                 prev_w1: c.prev_w1,
                                 judged_w1: c.packed_w1,
                             });
                         } else {
+                            let prev = &out[cached_idx];
                             out.push(ResolvedMirrorEntry {
                                 slot: c.slot,
                                 prev_w1: c.prev_w1,
                                 packed_w1: c.packed_w1,
-                                desc: rec.desc,
-                                uav_subresource: rec.uav_subresource,
-                                buffer_view_meta: rec.buffer_view_meta,
+                                desc: prev.desc,
+                                uav_subresource: prev.uav_subresource,
+                                buffer_view_meta: prev.buffer_view_meta,
                             });
                         }
-                    } else if table.is_invalidated_token(c.token_id, c.generation) {
-                        self.note_idle_token_reuse(c.token_id);
-                        cleared.push(ClearedTokenCandidate {
-                            slot: c.slot,
-                            prev_w1: c.prev_w1,
-                            judged_w1: c.packed_w1,
-                        });
+                        continue;
+                    }
+                    if c.generation == table_gen && c.token_id != 0 {
+                        match records.get((c.token_id - 1) as usize) {
+                            Some(Some(rec))
+                                if rec.generation == c.generation && rec.heap_type == heap_type =>
+                            {
+                                let is_retired_tex = descriptor_texture_view_id(rec.desc)
+                                    .is_some_and(|v| {
+                                        is_retired_texture_cached(
+                                            retired_set,
+                                            &mut last_tex_view,
+                                            v,
+                                        )
+                                    });
+                                let is_dead_buf = !is_retired_tex
+                                    && descriptor_buffer_bda(rec.desc).is_some_and(|bda| {
+                                        is_dead_buffer_cached(
+                                            dead_map,
+                                            dead_span,
+                                            &mut last_dead_bda,
+                                            bda,
+                                        )
+                                    });
+                                if is_retired_tex || is_dead_buf {
+                                    cleared.push(ClearedTokenCandidate {
+                                        slot: c.slot,
+                                        prev_w1: c.prev_w1,
+                                        judged_w1: c.packed_w1,
+                                    });
+                                    last_table = Some((c.token_id, c.generation, CACHE_CLEARED));
+                                } else {
+                                    let out_idx = out.len();
+                                    out.push(ResolvedMirrorEntry {
+                                        slot: c.slot,
+                                        prev_w1: c.prev_w1,
+                                        packed_w1: c.packed_w1,
+                                        desc: rec.desc,
+                                        uav_subresource: rec.uav_subresource,
+                                        buffer_view_meta: rec.buffer_view_meta,
+                                    });
+                                    last_table = Some((c.token_id, c.generation, out_idx));
+                                }
+                            }
+                            Some(None) => {
+                                self.note_idle_token_reuse(c.token_id);
+                                cleared.push(ClearedTokenCandidate {
+                                    slot: c.slot,
+                                    prev_w1: c.prev_w1,
+                                    judged_w1: c.packed_w1,
+                                });
+                                last_table = Some((c.token_id, c.generation, CACHE_CLEARED));
+                            }
+                            _ => {
+                                cleared.push(ClearedTokenCandidate {
+                                    slot: c.slot,
+                                    prev_w1: c.prev_w1,
+                                    judged_w1: c.packed_w1,
+                                });
+                                last_table = Some((c.token_id, c.generation, CACHE_CLEARED));
+                            }
+                        }
                     } else {
-                        // Neither known nor retired. The title replaced what the slot held, so
-                        // the old descriptor must not stay readable.
                         cleared.push(ClearedTokenCandidate {
                             slot: c.slot,
                             prev_w1: c.prev_w1,
                             judged_w1: c.packed_w1,
                         });
+                        last_table = Some((c.token_id, c.generation, CACHE_CLEARED));
                     }
                 }
                 drop(view_formats);
                 drop(table);
                 drop(dead_bufs);
                 drop(retired);
+                if saw_buffer_desc {
+                    self.note_buffer_descriptor_present();
+                }
                 out
             };
             cost.resolve = spent(resolving);
@@ -2024,6 +2247,184 @@ impl DescriptorRegistry {
     /// Maximum slot count handled by the inline `CopyDescriptors*` source-sync fast path.
     const COPY_SRC_FAST_PATH_MAX_SLOTS: u32 = 64;
 
+    /// Resolve and commit a single changed or cleared slot read directly from `sync_copy_source_range`
+    /// without re-pinning guest memory, re-scanning, or allocating `Vec`s.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_single_slot_sync(
+        &self,
+        host: &dyn HostGpu,
+        host_heap: DescriptorHeapId,
+        entry: &HeapEntry,
+        null_desc: Descriptor,
+        changed: Option<ChangedTokenCandidate>,
+        cleared: Option<ClearedTokenCandidate>,
+        source: &'static str,
+    ) -> bool {
+        let timing = crate::frame_cost::enabled();
+        let clock = || timing.then(Instant::now);
+        let spent = |start: Option<Instant>| start.map_or(Duration::ZERO, |at| at.elapsed());
+        let mut cost = crate::frame_cost::DescriptorMirrorCost::default();
+        let (mirrored_count, cleared_count, undisturbed);
+        {
+            let locking = clock();
+            let _scrub_guard = self.lock_scrub_read();
+            cost.lock = spent(locking);
+            let mut resolved_arr = [ResolvedMirrorEntry {
+                slot: 0,
+                prev_w1: 0,
+                packed_w1: 0,
+                desc: null_desc,
+                uav_subresource: None,
+                buffer_view_meta: None,
+            }];
+            let mut cleared_arr = [ClearedTokenCandidate {
+                slot: 0,
+                prev_w1: 0,
+                judged_w1: 0,
+            }];
+            let mut resolved_len = 0usize;
+            let mut cleared_len = 0usize;
+            if let Some(item) = cleared {
+                cleared_arr[0] = item;
+                cleared_len = 1;
+            }
+            if let Some(c) = changed {
+                let resolving = clock();
+                let mut saw_buffer_desc = false;
+                let retired = self
+                    .has_retired_texture_views
+                    .load(Ordering::Acquire)
+                    .then(|| {
+                        self.retired_texture_views
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                    });
+                let dead_bufs = self
+                    .has_dead_buffer_ranges
+                    .load(Ordering::Acquire)
+                    .then(|| {
+                        self.dead_buffer_ranges
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                    });
+                let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+                let payload = if let Some(words) = c.view {
+                    let mut view_formats = None;
+                    let is_cbv_srv_uav = entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                    let decoded = self.decode_view_token_with_formats(
+                        words,
+                        is_cbv_srv_uav,
+                        &mut view_formats,
+                        &mut saw_buffer_desc,
+                    );
+                    drop(view_formats);
+                    decoded
+                        .filter(|(view, _)| {
+                            !(view.address != 0
+                                && view.size != 0
+                                && dead_bufs
+                                    .as_deref()
+                                    .is_some_and(|dead| dead.contains_address(view.address)))
+                        })
+                        .map(|(view, buffer_view_meta)| ResolvedPayload {
+                            desc: Descriptor::Buffer(view),
+                            uav_subresource: None,
+                            buffer_view_meta,
+                        })
+                } else if c.generation == table.generation && c.token_id != 0 {
+                    match table.records.get((c.token_id - 1) as usize) {
+                        Some(Some(rec))
+                            if rec.generation == c.generation && rec.heap_type == entry.desc.ty =>
+                        {
+                            let is_retired_tex = retired
+                                .as_deref()
+                                .zip(descriptor_texture_view_id(rec.desc))
+                                .is_some_and(|(r, v)| r.contains(&v));
+                            let is_dead_buf = !is_retired_tex
+                                && dead_bufs
+                                    .as_deref()
+                                    .zip(descriptor_buffer_bda(rec.desc))
+                                    .is_some_and(|(dead, bda)| dead.contains_address(bda));
+                            if is_retired_tex || is_dead_buf {
+                                None
+                            } else {
+                                Some(ResolvedPayload {
+                                    desc: rec.desc,
+                                    uav_subresource: rec.uav_subresource,
+                                    buffer_view_meta: rec.buffer_view_meta,
+                                })
+                            }
+                        }
+                        Some(None) => {
+                            self.note_idle_token_reuse(c.token_id);
+                            None
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                drop(table);
+                drop(dead_bufs);
+                drop(retired);
+                if saw_buffer_desc {
+                    self.note_buffer_descriptor_present();
+                }
+                if let Some(p) = payload {
+                    resolved_arr[0] = ResolvedMirrorEntry {
+                        slot: c.slot,
+                        prev_w1: c.prev_w1,
+                        packed_w1: c.packed_w1,
+                        desc: p.desc,
+                        uav_subresource: p.uav_subresource,
+                        buffer_view_meta: p.buffer_view_meta,
+                    };
+                    resolved_len = 1;
+                } else {
+                    cleared_arr[0] = ClearedTokenCandidate {
+                        slot: c.slot,
+                        prev_w1: c.prev_w1,
+                        judged_w1: c.packed_w1,
+                    };
+                    cleared_len = 1;
+                }
+                cost.resolve = spent(resolving);
+            }
+            let target = Target {
+                host,
+                host_heap,
+                entry,
+                null: null_desc,
+                uses_last_synced: true,
+                timing,
+            };
+            let committed = target.commit_slices(
+                &mut resolved_arr[..resolved_len],
+                &mut cleared_arr[..cleared_len],
+                &mut cost,
+            );
+            mirrored_count = committed.mirrored;
+            cleared_count = committed.cleared;
+            undisturbed = committed.undisturbed;
+        }
+        crate::frame_cost::add_descriptor_mirror_cost(&cost);
+        crate::frame_cost::add_descriptor_slot_results(
+            mirrored_count,
+            cleared_count,
+            1u64.saturating_sub(mirrored_count + cleared_count),
+        );
+        if mirrored_count > 0 || cleared_count > 0 {
+            trace_xbox_desc_mirror(
+                self.find_heap_id(entry),
+                entry.trace_kind(),
+                mirrored_count,
+                cleared_count,
+                source,
+            );
+        }
+        undisturbed
+    }
+
     /// Mirror raw-copied Xbox descriptor tokens for a `CopyDescriptors*` source range, avoiding
     /// unnecessary allocations and kernel pins when slots are unchanged or write-tracked clean.
     pub(crate) fn sync_copy_source_range(
@@ -2037,8 +2438,8 @@ impl DescriptorRegistry {
             return true;
         }
         if count <= Self::COPY_SRC_FAST_PATH_MAX_SLOTS
-            && entry.host_heap_id().is_some()
-            && null_descriptor_for_heap(entry.desc.ty).is_some()
+            && let Some(host_heap) = entry.host_heap_id()
+            && let Some(null_desc) = null_descriptor_for_heap(entry.desc.ty)
             && let Some(end_slot) = start_slot.checked_add(count)
             && end_slot <= entry.desc.num_descriptors
         {
@@ -2051,6 +2452,40 @@ impl DescriptorRegistry {
                         && let Some(slot_slice) =
                             storage.get_range(start_slot as usize..end_slot as usize)
                     {
+                        if count == 1 {
+                            let prev = super::synced_words::load(&words_slice[0]);
+                            // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]`
+                            // wrapping `[AtomicU64; 4]` with identical size and alignment.
+                            let cell = unsafe {
+                                &*(&slot_slice[0]
+                                    as *const super::storage::CpuDescriptorSlotStorage)
+                                    .cast::<[AtomicU64; 4]>()
+                            };
+                            let w0 = cell[0].load(Ordering::Acquire);
+                            let w1 = cell[1].load(Ordering::Relaxed);
+                            let is_tok = is_token_word(w0);
+                            let mask = 0u64.wrapping_sub(u64::from(is_tok));
+                            if ((w1 & mask) ^ prev) == 0 {
+                                return true;
+                            }
+                            let (changed, cleared) = if !is_tok {
+                                (
+                                    None,
+                                    Some(ClearedTokenCandidate {
+                                        slot: start_slot,
+                                        prev_w1: prev,
+                                        judged_w1: 0,
+                                    }),
+                                )
+                            } else {
+                                let w2 = cell[2].load(Ordering::Relaxed);
+                                let w3 = cell[3].load(Ordering::Relaxed);
+                                classify_token_words(start_slot, prev, [w0, w1, w2, w3])
+                            };
+                            return self.commit_single_slot_sync(
+                                host, host_heap, entry, null_desc, changed, cleared, "copy_src",
+                            );
+                        }
                         let mut diff = 0u64;
                         for (cell, prev) in slot_slice.iter().zip(words_slice) {
                             // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]`
@@ -2072,7 +2507,7 @@ impl DescriptorRegistry {
                     }
                     if count == 1
                         && !last_synced.is_empty()
-                        && let Some(prev) = last_synced.get(start_slot as usize)
+                        && let Some(prev_word) = last_synced.get(start_slot as usize)
                         && let Some(off) =
                             (start_slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
                         && let Some(end_off) = off.checked_add(DESCRIPTOR_HANDLE_INCREMENT)
@@ -2112,11 +2547,34 @@ impl DescriptorRegistry {
                             // SAFETY: `slot_addr` is non-null, 8-byte aligned, inside `backing`,
                             // and verified committed/readable (pinned when a pinner is present).
                             let cell = unsafe { &*(slot_addr as *const [AtomicU64; 4]) };
-                            let diff = super::scan::slot_diff(cell, prev);
-                            drop(check_pin);
-                            if diff == 0 {
+                            let prev = super::synced_words::load(prev_word);
+                            let w0 = cell[0].load(Ordering::Acquire);
+                            let w1 = cell[1].load(Ordering::Relaxed);
+                            let is_tok = is_token_word(w0);
+                            let mask = 0u64.wrapping_sub(u64::from(is_tok));
+                            if ((w1 & mask) ^ prev) == 0 {
+                                drop(check_pin);
                                 return true;
                             }
+                            let (changed, cleared) = if !is_tok {
+                                drop(check_pin);
+                                (
+                                    None,
+                                    Some(ClearedTokenCandidate {
+                                        slot: start_slot,
+                                        prev_w1: prev,
+                                        judged_w1: 0,
+                                    }),
+                                )
+                            } else {
+                                let w2 = cell[2].load(Ordering::Relaxed);
+                                let w3 = cell[3].load(Ordering::Relaxed);
+                                drop(check_pin);
+                                classify_token_words(start_slot, prev, [w0, w1, w2, w3])
+                            };
+                            return self.commit_single_slot_sync(
+                                host, host_heap, entry, null_desc, changed, cleared, "copy_src",
+                            );
                         } else {
                             return false;
                         }
@@ -3551,5 +4009,404 @@ mod readable_placed_runs_tests {
                 "slot {i}"
             );
         }
+    }
+
+    #[test]
+    fn dead_buffer_ranges_bounding_span_matches_intervals() {
+        let mut dead = DeadBufferRanges::default();
+        assert_eq!(dead.bounding_span(), None);
+
+        dead.insert_range(0x2000, 0x1000);
+        assert_eq!(dead.bounding_span(), Some((0x2000, 0x3000)));
+        assert!(!dead.contains_address(0x1FFF));
+        assert!(dead.contains_address(0x2000));
+        assert!(dead.contains_address(0x2FFF));
+        assert!(!dead.contains_address(0x3000));
+
+        dead.insert_range(0x8000, 0x400);
+        assert_eq!(dead.bounding_span(), Some((0x2000, 0x8400)));
+        // Gap between disjoint intervals stays live.
+        assert!(!dead.contains_address(0x4000));
+        assert!(dead.contains_address(0x8200));
+        assert!(!dead.contains_address(0x8400));
+
+        dead.clear_live_range(0x2000, 0x1000);
+        assert_eq!(dead.bounding_span(), Some((0x8000, 0x8400)));
+        dead.clear_live_range(0x8000, 0x400);
+        assert_eq!(dead.bounding_span(), None);
+    }
+
+    #[test]
+    fn sync_heap_runs_mru_caches_repeated_table_and_inline_view_tokens() {
+        use crate::host_handle::{DeferredHostHandleReaper, OwnedDescriptorHeap};
+        use gantry_host_api::HostGpu;
+        use gantry_host_api::descriptor::{BufferView, DescriptorHeapDesc, DescriptorKind};
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::resource::{TextureDesc, TextureUsage, TextureViewDesc};
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let host_heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::ShaderResourceView,
+                count: 16,
+                shader_visible: true,
+            })
+            .expect("host heap");
+        let (storage, slots) = try_alloc_descriptor_heap_storage(16).expect("storage");
+        let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 16,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(OwnedDescriptorHeap::new(
+                Arc::clone(&host),
+                host_heap,
+                Arc::new(DeferredHostHandleReaper::new_detached()),
+            ))),
+            slots: RwLock::new(slots),
+            texture_view_slots: RwLock::default(),
+            buffer_bda_slots: RwLock::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: vec![0u64; 16].into(),
+            cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+            com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
+        });
+
+        let reg = DescriptorRegistry::new();
+        let usage = TextureUsage {
+            sampled: true,
+            ..TextureUsage::NONE
+        };
+        let tex = host
+            .create_texture(&TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, usage))
+            .expect("texture");
+        let live_view = host
+            .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .expect("live view");
+        let retired_view = host
+            .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .expect("retired view");
+
+        let live_tex_tok = reg
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Texture(live_view),
+                None,
+            )
+            .expect("live tex tok");
+        let retired_tex_tok = reg
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Texture(retired_view),
+                None,
+            )
+            .expect("retired tex tok");
+        let live_buf = BufferView::raw(0x1000, 64);
+        let dead_buf = BufferView::raw(0x5000, 64);
+        let live_buf_tok = reg
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Buffer(live_buf),
+                None,
+            )
+            .expect("live buf tok");
+        let dead_buf_tok = reg
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Buffer(dead_buf),
+                None,
+            )
+            .expect("dead buf tok");
+
+        // Mark `retired_view` as retired via `retire_unbound_texture_views` so
+        // `idle_retired_token_reuses` tracks it, and mark `[0x5000, 0x5100)` dead.
+        assert_eq!(
+            reg.retire_unbound_texture_views(&[vec![retired_view]]),
+            vec![true]
+        );
+        {
+            let mut dead = reg.dead_buffer_ranges.write().unwrap();
+            dead.insert_range(0x5000, 0x100);
+        }
+        reg.has_dead_buffer_ranges.store(true, Ordering::Release);
+
+        let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing else {
+            unreachable!();
+        };
+        // Pre-populate slots 3..6 and 9..12 with a live descriptor so retired/dead tokens actually
+        // replace live entries with `null` rather than short-circuiting on `Empty`.
+        for s in (3..6).chain(9..12) {
+            backing.get(s).unwrap().write_words(live_tex_tok);
+        }
+        assert!(reg.sync_heap_range(&*host, &entry, 0, 12, "test"));
+
+        // Consecutive duplicates across all four categories.
+        for s in 0..3 {
+            backing.get(s).unwrap().write_words(live_tex_tok);
+        }
+        for s in 3..6 {
+            backing.get(s).unwrap().write_words(retired_tex_tok);
+        }
+        for s in 6..9 {
+            backing.get(s).unwrap().write_words(live_buf_tok);
+        }
+        for s in 9..12 {
+            backing.get(s).unwrap().write_words(dead_buf_tok);
+        }
+
+        assert!(reg.sync_heap_range(&*host, &entry, 0, 12, "test"));
+        assert_eq!(reg.idle_retired_token_reuses(), 1);
+        let null = null_descriptor_for_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV).unwrap();
+        let mirrored = entry.slots.read().unwrap();
+        for s in 0..3 {
+            assert_eq!(
+                mirrored[s],
+                CpuDescriptorSlot::Shader(Descriptor::Texture(live_view)),
+                "live tex slot {s}"
+            );
+        }
+        for s in 3..6 {
+            assert_eq!(
+                mirrored[s],
+                CpuDescriptorSlot::Shader(null),
+                "retired tex slot {s}"
+            );
+        }
+        for s in 6..9 {
+            assert_eq!(
+                mirrored[s],
+                CpuDescriptorSlot::Shader(Descriptor::Buffer(live_buf)),
+                "live buf slot {s}"
+            );
+        }
+        for s in 9..12 {
+            assert_eq!(
+                mirrored[s],
+                CpuDescriptorSlot::Shader(null),
+                "dead buf slot {s}"
+            );
+        }
+        assert!(reg.has_any_buffer_descriptors());
+    }
+
+    #[test]
+    fn sync_copy_source_range_single_slot_changed_pins_once_and_mirrors_or_clears() {
+        use crate::host_handle::{DeferredHostHandleReaper, OwnedDescriptorHeap};
+        use crate::placement::PlacementBacking;
+        use gantry_host_api::HostGpu;
+        use gantry_host_api::descriptor::{BufferView, DescriptorHeapDesc, DescriptorKind};
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::resource::{TextureDesc, TextureUsage, TextureViewDesc};
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let host_heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::ShaderResourceView,
+                count: 4,
+                shader_visible: true,
+            })
+            .expect("host heap");
+        #[repr(C, align(32))]
+        struct AlignedSlot([AtomicU64; 4]);
+        let backing_buf = [
+            AlignedSlot([
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ]),
+            AlignedSlot([
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ]),
+        ];
+        let base = backing_buf.as_ptr() as usize;
+        assert_eq!(base % DESCRIPTOR_HANDLE_INCREMENT, 0);
+        let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 2,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(OwnedDescriptorHeap::new(
+                Arc::clone(&host),
+                host_heap,
+                Arc::new(DeferredHostHandleReaper::new_detached()),
+            ))),
+            slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 2]),
+            texture_view_slots: RwLock::default(),
+            buffer_bda_slots: RwLock::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: vec![0u64; 2].into(),
+            cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
+                address: base,
+                byte_len: 2 * DESCRIPTOR_HANDLE_INCREMENT,
+            }),
+            com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
+        });
+
+        let reg = DescriptorRegistry::new();
+        let pin_calls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        *reg.memory_pinner.write().unwrap() = Some(Arc::new(FallbackPinner {
+            pin_calls: Arc::clone(&pin_calls),
+            dropped: Arc::clone(&dropped),
+        }));
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let query_calls_cb = Arc::clone(&query_calls);
+        *reg.placed_range_query.write().unwrap() = Some(Arc::new(move |_| {
+            query_calls_cb.fetch_add(1, Ordering::Relaxed);
+            None
+        }));
+
+        let store_slot = |slot: usize, words: [u64; 4]| {
+            backing_buf[slot].0[3].store(words[3], Ordering::Relaxed);
+            backing_buf[slot].0[2].store(words[2], Ordering::Relaxed);
+            backing_buf[slot].0[1].store(words[1], Ordering::Relaxed);
+            backing_buf[slot].0[0].store(words[0], Ordering::Release);
+        };
+
+        // 1. Live table token (texture view) -> pins exactly once, never queries.
+        let usage = TextureUsage {
+            sampled: true,
+            ..TextureUsage::NONE
+        };
+        let tex = host
+            .create_texture(&TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, usage))
+            .expect("texture");
+        let view = host
+            .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .expect("view");
+        let tex_tok = reg
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Texture(view),
+                None,
+            )
+            .expect("tex tok");
+        store_slot(0, tex_tok);
+        assert!(reg.sync_copy_source_range(&*host, &entry, 0, 1));
+        assert_eq!(pin_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Shader(Descriptor::Texture(view))
+        );
+
+        // 2. Live inline buffer view token -> pins once more (total 2), mirrors buffer view.
+        let bv = BufferView::raw(0x2000, 128);
+        let buf_tok = reg
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Buffer(bv),
+                None,
+            )
+            .expect("buf tok");
+        store_slot(0, buf_tok);
+        assert!(reg.sync_copy_source_range(&*host, &entry, 0, 1));
+        assert_eq!(pin_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(bv))
+        );
+
+        // 3. Clearing the slot to zero -> pins once more (total 3), clears to null descriptor.
+        let null = null_descriptor_for_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV).unwrap();
+        store_slot(0, [0; 4]);
+        assert!(reg.sync_copy_source_range(&*host, &entry, 0, 1));
+        assert_eq!(pin_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Shader(null)
+        );
+    }
+
+    #[test]
+    fn sync_copy_source_range_single_slot_owned_changed_mirrors_and_clears() {
+        use crate::host_handle::{DeferredHostHandleReaper, OwnedDescriptorHeap};
+        use gantry_host_api::HostGpu;
+        use gantry_host_api::descriptor::{BufferView, DescriptorHeapDesc, DescriptorKind};
+        use gantry_host_api::mock::MockHost;
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let host_heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::ShaderResourceView,
+                count: 2,
+                shader_visible: true,
+            })
+            .expect("host heap");
+        let (storage, slots) = try_alloc_descriptor_heap_storage(2).expect("storage");
+        let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 2,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(OwnedDescriptorHeap::new(
+                Arc::clone(&host),
+                host_heap,
+                Arc::new(DeferredHostHandleReaper::new_detached()),
+            ))),
+            slots: RwLock::new(slots),
+            texture_view_slots: RwLock::default(),
+            buffer_bda_slots: RwLock::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: vec![0u64; 2].into(),
+            cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+            com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
+        });
+
+        let reg = DescriptorRegistry::new();
+        let bv = BufferView::raw(0x3000, 64);
+        let tok = reg
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Buffer(bv),
+                None,
+            )
+            .expect("tok");
+        let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing else {
+            unreachable!();
+        };
+        backing.get(1).unwrap().write_words(tok);
+        assert!(reg.sync_copy_source_range(&*host, &entry, 1, 1));
+        assert_eq!(
+            entry.slots.read().unwrap()[1],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(bv))
+        );
+        // Repeat unchanged hits fast path cleanly.
+        assert!(reg.sync_copy_source_range(&*host, &entry, 1, 1));
+        // Clear to null.
+        let null = null_descriptor_for_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV).unwrap();
+        backing.get(1).unwrap().write_words([0; 4]);
+        assert!(reg.sync_copy_source_range(&*host, &entry, 1, 1));
+        assert_eq!(
+            entry.slots.read().unwrap()[1],
+            CpuDescriptorSlot::Shader(null)
+        );
     }
 }
