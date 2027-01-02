@@ -1719,6 +1719,20 @@ impl PipelinePrewarmPool {
             .map(|(_, job)| job.target)
     }
 
+    /// Snapshot of queue/worker idle state for test failure diagnostics.
+    #[cfg(test)]
+    pub(crate) fn idle_debug_state(&self) -> (usize, usize, usize, usize, bool) {
+        let expected_workers = self.workers.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let q = self.shared.lock();
+        (
+            q.jobs.len(),
+            q.in_flight,
+            q.parked_idle_workers,
+            expected_workers,
+            q.shutdown,
+        )
+    }
+
     /// Block until the queue is empty, no job is running, and every spawned worker has returned to
     /// the empty-queue idle wait (guaranteeing no worker retains a stale sampled throttle limit
     /// across phase transitions), or `timeout` elapses.

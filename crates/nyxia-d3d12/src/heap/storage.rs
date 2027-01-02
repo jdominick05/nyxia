@@ -839,6 +839,13 @@ impl SlotSet {
     }
 
     #[inline]
+    pub(crate) const fn single(slot: u32) -> Self {
+        let mut slots = [0u32; SLOT_SET_INLINE_CAP];
+        slots[0] = slot;
+        Self::Inline(slots, 1)
+    }
+
+    #[inline]
     pub(crate) fn insert(&mut self, slot: u32) -> bool {
         match self {
             Self::Empty => {
@@ -870,6 +877,7 @@ impl SlotSet {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn remove(&mut self, slot: u32) -> bool {
         match self {
@@ -904,6 +912,50 @@ impl SlotSet {
                     *self = Self::Inline(slots, len as u8);
                 }
                 true
+            }
+        }
+    }
+
+    /// Remove `slot` if present and return `true` iff the set became empty as a result.
+    #[inline]
+    fn remove_and_check_empty(&mut self, slot: u32) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Inline(slots, len_byte) => {
+                let len = *len_byte as usize;
+                if len == 1 {
+                    if slots[0] == slot {
+                        *self = Self::Empty;
+                        return true;
+                    }
+                    return false;
+                }
+                let Some(pos) = slots[..len].iter().position(|&existing| existing == slot) else {
+                    return false;
+                };
+                let last = len - 1;
+                slots[pos] = slots[last];
+                slots[last] = 0;
+                *len_byte = last as u8;
+                false
+            }
+            Self::Many(set) => {
+                if !set.remove(&slot) {
+                    return false;
+                }
+                let len = set.len();
+                if len == 0 {
+                    *self = Self::Empty;
+                    return true;
+                }
+                if len <= SLOT_SET_DEMOTE_LEN {
+                    let mut slots = [0u32; SLOT_SET_INLINE_CAP];
+                    for (dst, &val) in slots.iter_mut().zip(set.iter()) {
+                        *dst = val;
+                    }
+                    *self = Self::Inline(slots, len as u8);
+                }
+                false
             }
         }
     }
@@ -1207,7 +1259,7 @@ impl ViewSlots {
             }
             if !has_overflow {
                 entry.generation = view.generation();
-                entry.slots.insert(slot);
+                entry.slots = SlotSet::single(slot);
                 page.occupied += 1;
                 self.len += 1;
                 return;
@@ -1225,7 +1277,7 @@ impl ViewSlots {
             .get_or_insert_with(|| freelist.pop().unwrap_or_else(ViewSlotsPage::new_empty));
         let entry = &mut page.entries[offset];
         entry.generation = view.generation();
-        entry.slots.insert(slot);
+        entry.slots = SlotSet::single(slot);
         page.occupied += 1;
         self.len += 1;
     }
@@ -1238,8 +1290,7 @@ impl ViewSlots {
         {
             let entry = &mut page.entries[offset];
             if !entry.slots.is_empty() && entry.generation == view.generation() {
-                entry.slots.remove(slot);
-                if entry.slots.is_empty() {
+                if entry.slots.remove_and_check_empty(slot) {
                     entry.generation = 0;
                     page.occupied -= 1;
                     self.len -= 1;
@@ -1252,12 +1303,10 @@ impl ViewSlots {
         }
         if !self.overflow.is_empty()
             && let hash_map::Entry::Occupied(mut occ) = self.overflow.entry(view)
+            && occ.get_mut().remove_and_check_empty(slot)
         {
-            occ.get_mut().remove(slot);
-            if occ.get().is_empty() {
-                occ.remove();
-                self.len -= 1;
-            }
+            occ.remove();
+            self.len -= 1;
         }
     }
 
@@ -1351,12 +1400,15 @@ impl ViewSlots {
     }
 
     /// Apply a batch of `(slot, old_view, new_view)` transitions, prefetching upcoming direct
-    /// entries on x86_64 to hide L2/L3 cache latency across large live view sets.
+    /// entries on x86_64 and reusing one page borrow across consecutive same-page direct inserts
+    /// and removes while `overflow` is empty.
     pub(crate) fn apply_changes(
         &mut self,
         changes: &[(u32, Option<TextureViewId>, Option<TextureViewId>)],
     ) {
-        for idx in 0..changes.len() {
+        let total = changes.len();
+        let mut idx = 0;
+        while idx < total {
             #[cfg(target_arch = "x86_64")]
             if let Some(&(_, next_old, next_new)) = changes.get(idx + VIEW_SLOTS_PREFETCH_AHEAD) {
                 if let Some(view) = next_old {
@@ -1367,13 +1419,220 @@ impl ViewSlots {
                 }
             }
             let (slot, old_view, new_view) = changes[idx];
+            if old_view == new_view {
+                idx += 1;
+                continue;
+            }
+            if self.overflow.is_empty() {
+                match (old_view, new_view) {
+                    (None, Some(first_view)) => {
+                        if let Some((page_idx, offset)) = Self::direct_coords(first_view) {
+                            if page_idx >= self.pages.len() {
+                                self.pages.resize_with(page_idx + 1, || None);
+                            }
+                            let freelist = &mut self.freelist;
+                            let page = self.pages[page_idx].get_or_insert_with(|| {
+                                freelist.pop().unwrap_or_else(ViewSlotsPage::new_empty)
+                            });
+                            let mut cur_offset = offset;
+                            let mut cur_view = first_view;
+                            let mut cur_slot = slot;
+                            let mut overflow_spill = None;
+                            loop {
+                                let entry = &mut page.entries[cur_offset];
+                                if entry.slots.is_empty() {
+                                    entry.generation = cur_view.generation();
+                                    entry.slots = SlotSet::single(cur_slot);
+                                    page.occupied += 1;
+                                    self.len += 1;
+                                } else if entry.generation == cur_view.generation() {
+                                    entry.slots.insert(cur_slot);
+                                } else {
+                                    overflow_spill = Some((cur_view, cur_slot));
+                                    idx += 1;
+                                    break;
+                                }
+                                idx += 1;
+                                if idx >= total {
+                                    break;
+                                }
+                                #[cfg(target_arch = "x86_64")]
+                                if let Some(&(_, None, Some(nv))) =
+                                    changes.get(idx + VIEW_SLOTS_PREFETCH_AHEAD)
+                                    && let Some((np, no)) = Self::direct_coords(nv)
+                                    && np == page_idx
+                                {
+                                    // SAFETY: `no < VIEW_SLOTS_PAGE_SIZE`, inside `page.entries`.
+                                    unsafe {
+                                        std::arch::x86_64::_mm_prefetch::<
+                                            { std::arch::x86_64::_MM_HINT_T0 },
+                                        >(
+                                            page.entries.as_ptr().add(no).cast()
+                                        );
+                                    }
+                                }
+                                let (ns, no_old, no_new) = changes[idx];
+                                if let (None, Some(nv)) = (no_old, no_new)
+                                    && let Some((np, no)) = Self::direct_coords(nv)
+                                    && np == page_idx
+                                {
+                                    cur_slot = ns;
+                                    cur_view = nv;
+                                    cur_offset = no;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some((spill_view, spill_slot)) = overflow_spill {
+                                self.insert_overflow_slot(spill_view, spill_slot);
+                            }
+                            continue;
+                        }
+                    }
+                    (Some(first_view), None) => {
+                        if let Some((page_idx, offset)) = Self::direct_coords(first_view) {
+                            let became_empty = if let Some(page) =
+                                self.pages.get_mut(page_idx).and_then(Option::as_mut)
+                            {
+                                let mut cur_offset = offset;
+                                let mut cur_view = first_view;
+                                let mut cur_slot = slot;
+                                loop {
+                                    let entry = &mut page.entries[cur_offset];
+                                    if !entry.slots.is_empty()
+                                        && entry.generation == cur_view.generation()
+                                        && entry.slots.remove_and_check_empty(cur_slot)
+                                    {
+                                        entry.generation = 0;
+                                        page.occupied -= 1;
+                                        self.len -= 1;
+                                    }
+                                    idx += 1;
+                                    if idx >= total || page.occupied == 0 {
+                                        break;
+                                    }
+                                    #[cfg(target_arch = "x86_64")]
+                                    if let Some(&(_, Some(ov), None)) =
+                                        changes.get(idx + VIEW_SLOTS_PREFETCH_AHEAD)
+                                        && let Some((np, no)) = Self::direct_coords(ov)
+                                        && np == page_idx
+                                    {
+                                        // SAFETY: `no < VIEW_SLOTS_PAGE_SIZE`, inside `page.entries`.
+                                        unsafe {
+                                            std::arch::x86_64::_mm_prefetch::<
+                                                { std::arch::x86_64::_MM_HINT_T0 },
+                                            >(
+                                                page.entries.as_ptr().add(no).cast()
+                                            );
+                                        }
+                                    }
+                                    let (ns, no_old, no_new) = changes[idx];
+                                    if let (Some(ov), None) = (no_old, no_new)
+                                        && let Some((np, no)) = Self::direct_coords(ov)
+                                        && np == page_idx
+                                    {
+                                        cur_slot = ns;
+                                        cur_view = ov;
+                                        cur_offset = no;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                page.occupied == 0
+                            } else {
+                                idx += 1;
+                                while idx < total {
+                                    let (_, no_old, no_new) = changes[idx];
+                                    if let (Some(ov), None) = (no_old, no_new)
+                                        && let Some((np, _)) = Self::direct_coords(ov)
+                                        && np == page_idx
+                                    {
+                                        idx += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                false
+                            };
+                            if became_empty {
+                                self.recycle_page(page_idx);
+                            }
+                            continue;
+                        }
+                    }
+                    (Some(prev), Some(next)) => {
+                        if let (Some((prev_page, prev_off)), Some((next_page, next_off))) =
+                            (Self::direct_coords(prev), Self::direct_coords(next))
+                            && prev_page == next_page
+                        {
+                            if prev_page >= self.pages.len() {
+                                self.pages.resize_with(prev_page + 1, || None);
+                            }
+                            let freelist = &mut self.freelist;
+                            let page = self.pages[prev_page].get_or_insert_with(|| {
+                                freelist.pop().unwrap_or_else(ViewSlotsPage::new_empty)
+                            });
+                            let prev_entry = &mut page.entries[prev_off];
+                            if !prev_entry.slots.is_empty()
+                                && prev_entry.generation == prev.generation()
+                                && prev_entry.slots.remove_and_check_empty(slot)
+                            {
+                                prev_entry.generation = 0;
+                                page.occupied -= 1;
+                                self.len -= 1;
+                            }
+                            let next_entry = &mut page.entries[next_off];
+                            let overflow_spill = if next_entry.slots.is_empty() {
+                                next_entry.generation = next.generation();
+                                next_entry.slots = SlotSet::single(slot);
+                                page.occupied += 1;
+                                self.len += 1;
+                                false
+                            } else if next_entry.generation == next.generation() {
+                                next_entry.slots.insert(slot);
+                                false
+                            } else {
+                                true
+                            };
+                            let became_empty = page.occupied == 0;
+                            if became_empty {
+                                self.recycle_page(prev_page);
+                            }
+                            if overflow_spill {
+                                self.insert_overflow_slot(next, slot);
+                            }
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    (None, None) => unreachable!(),
+                }
+            }
             self.apply_change(slot, old_view, new_view);
+            idx += 1;
         }
     }
 }
 
 /// Coarse address-region bucket shift for [`BufferBdaSlots`] (`1 << 22` = 4 MiB per bucket).
-const BDA_BUCKET_SHIFT: u32 = 22;
+pub(super) const BDA_BUCKET_SHIFT: u32 = 22;
+/// Sentinel representing an absent or zero buffer device address bucket in [`BdaBucketChange`].
+/// Safe because `bda_bucket(addr) = addr >> BDA_BUCKET_SHIFT` is strictly `< (1 << 42)`.
+pub(super) const NO_BDA_BUCKET: u64 = u64::MAX;
+
+/// Pre-bucketed `(slot, old_bucket -> new_bucket)` transition for
+/// [`BufferBdaSlots::apply_bucket_changes`].
+///
+/// Stores 4 MiB bucket keys directly (using [`NO_BDA_BUCKET`] for absent/zero) so batch commit
+/// skips repeated `bda_bucket_opt` shifts and shrinks each scratch entry from 40 to 24 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BdaBucketChange {
+    pub(super) slot: u32,
+    pub(super) old_bucket: u64,
+    pub(super) new_bucket: u64,
+}
+
+const _: () = assert!(size_of::<BdaBucketChange>() <= 24);
 /// Inline capacity for [`BucketSlots`] before promoting to a [`PagedSlotBitSet`].
 const BUCKET_SLOTS_INLINE_CAP: usize = 8;
 /// Demote [`BucketSlots::Bitset`] back to [`BucketSlots::Inline`] only at or below this count so
@@ -1898,6 +2157,141 @@ impl BufferBdaSlots {
             }
         }
         i
+    }
+
+    fn drain_bucket_changes_raw(
+        bucket: &mut BucketSlots,
+        key: u64,
+        changes: &[BdaBucketChange],
+        mut i: usize,
+    ) -> usize {
+        while i < changes.len() {
+            let c = changes[i];
+            if c.old_bucket == c.new_bucket {
+                i += 1;
+                continue;
+            }
+            if c.old_bucket == NO_BDA_BUCKET && c.new_bucket == key {
+                bucket.insert(c.slot);
+            } else if c.old_bucket == key && c.new_bucket == NO_BDA_BUCKET {
+                bucket.remove(c.slot);
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    fn skip_absent_bucket_removes_raw(
+        key: u64,
+        changes: &[BdaBucketChange],
+        mut i: usize,
+    ) -> usize {
+        while i < changes.len() {
+            let c = changes[i];
+            if c.old_bucket == c.new_bucket
+                || (c.old_bucket == key && c.new_bucket == NO_BDA_BUCKET)
+            {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        i
+    }
+
+    /// Apply a batch of pre-bucketed [`BdaBucketChange`] transitions without re-computing
+    /// `bda_bucket_opt` inside inner loops.
+    pub(super) fn apply_bucket_changes(&mut self, changes: &[BdaBucketChange]) {
+        let mut i = 0;
+        while i < changes.len() {
+            let c = changes[i];
+            let p = c.old_bucket;
+            let n = c.new_bucket;
+            if p == n {
+                i += 1;
+                continue;
+            }
+            let key = if p == NO_BDA_BUCKET {
+                n
+            } else if n == NO_BDA_BUCKET {
+                p
+            } else {
+                let run_start = i;
+                let mut run_end = i + 1;
+                while run_end < changes.len() {
+                    let next = changes[run_end];
+                    if next.old_bucket == next.new_bucket
+                        || (next.old_bucket == p && next.new_bucket == n)
+                    {
+                        run_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if run_end == run_start + 1 {
+                    self.remove_slot_in_bucket(p, c.slot);
+                    self.insert_slot_in_bucket(n, c.slot);
+                } else {
+                    let mut any_valid_insert = false;
+                    if let btree_map::Entry::Occupied(mut occ) = self.buckets.entry(p) {
+                        let bucket = occ.get_mut();
+                        for &item in &changes[run_start..run_end] {
+                            if item.old_bucket == p && item.new_bucket == n {
+                                bucket.remove(item.slot);
+                                any_valid_insert |= item.slot < MAX_DESCRIPTOR_HEAP_DESCRIPTORS;
+                            }
+                        }
+                        if bucket.is_empty() {
+                            occ.remove();
+                        }
+                    } else {
+                        any_valid_insert = changes[run_start..run_end].iter().any(|&item| {
+                            item.slot < MAX_DESCRIPTOR_HEAP_DESCRIPTORS
+                                && item.old_bucket == p
+                                && item.new_bucket == n
+                        });
+                    }
+                    if any_valid_insert {
+                        let bucket = self.buckets.entry(n).or_default();
+                        for &item in &changes[run_start..run_end] {
+                            if item.slot < MAX_DESCRIPTOR_HEAP_DESCRIPTORS
+                                && item.old_bucket == p
+                                && item.new_bucket == n
+                            {
+                                bucket.insert(item.slot);
+                            }
+                        }
+                    }
+                }
+                i = run_end;
+                continue;
+            };
+            let remove_empty = match self.buckets.entry(key) {
+                btree_map::Entry::Occupied(mut occ) => {
+                    let bucket = occ.get_mut();
+                    i = Self::drain_bucket_changes_raw(bucket, key, changes, i);
+                    if bucket.is_empty() {
+                        occ.remove();
+                    }
+                    false
+                }
+                btree_map::Entry::Vacant(vac) => {
+                    if n != NO_BDA_BUCKET {
+                        let bucket = vac.insert(BucketSlots::default());
+                        i = Self::drain_bucket_changes_raw(bucket, key, changes, i);
+                        bucket.is_empty()
+                    } else {
+                        i = Self::skip_absent_bucket_removes_raw(key, changes, i + 1);
+                        false
+                    }
+                }
+            };
+            if remove_empty {
+                self.buckets.remove(&key);
+            }
+        }
     }
 
     /// Apply a batch of `(slot, old_bda, new_bda)` transitions while skipping same-bucket
@@ -3262,6 +3656,7 @@ mod buffer_bda_slots_tests {
     #[test]
     fn apply_changes_matches_single_apply_change_reference() {
         let mut batched = BufferBdaSlots::default();
+        let mut batched_raw = BufferBdaSlots::default();
         let mut single = BufferBdaSlots::default();
         let mut slot_state: BTreeMap<u32, u64> = BTreeMap::new();
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -3303,17 +3698,29 @@ mod buffer_bda_slots_tests {
             }
         }
 
+        let raw_changes: Vec<super::BdaBucketChange> = changes
+            .iter()
+            .map(|&(slot, prev, next)| super::BdaBucketChange {
+                slot,
+                old_bucket: super::bda_bucket_opt(prev).unwrap_or(super::NO_BDA_BUCKET),
+                new_bucket: super::bda_bucket_opt(next).unwrap_or(super::NO_BDA_BUCKET),
+            })
+            .collect();
         batched.apply_changes(&changes);
+        batched_raw.apply_bucket_changes(&raw_changes);
         for &(slot, prev, next) in &changes {
             single.apply_change(slot, prev, next);
         }
 
         let batched_buckets: BTreeSet<u64> = batched.bucket_keys().copied().collect();
+        let raw_buckets: BTreeSet<u64> = batched_raw.bucket_keys().copied().collect();
         let single_buckets: BTreeSet<u64> = single.bucket_keys().copied().collect();
         assert_eq!(batched_buckets, single_buckets);
+        assert_eq!(raw_buckets, single_buckets);
         for key in batched_buckets {
             let addr = key << BDA_BUCKET_SHIFT;
             assert_eq!(batched.bucket_slots(addr), single.bucket_slots(addr));
+            assert_eq!(batched_raw.bucket_slots(addr), single.bucket_slots(addr));
         }
 
         let mut expected_by_bucket: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
@@ -3659,6 +4066,44 @@ mod view_slots_tests {
 
         assert_eq!(sorted_snapshot(&batched), sorted_snapshot(&single));
         assert_eq!(batched.len(), single.len());
+    }
+
+    #[test]
+    fn view_slots_apply_changes_handles_same_page_runs_missing_page_and_overflow_spill() {
+        let mut batched = ViewSlots::default();
+        let mut single = ViewSlots::default();
+        let v = |idx: u32, g: u32| TextureViewId::new(idx, g);
+        let changes = vec![
+            // Remove run on absent page (page 5).
+            (1, Some(v(5 * 256 + 1, 1)), None),
+            (2, Some(v(5 * 256 + 2, 1)), None),
+            // Same-page insert run (page 0).
+            (10, None, Some(v(1, 1))),
+            (11, None, Some(v(2, 1))),
+            (12, None, Some(v(2, 1))),
+            (13, None, Some(v(3, 1))),
+            // Same-page (Some -> Some) swap.
+            (10, Some(v(1, 1)), Some(v(4, 1))),
+            // Same-page remove run that empties and recycles page 0 after draining.
+            (11, Some(v(2, 1)), None),
+            (12, Some(v(2, 1)), None),
+            (13, Some(v(3, 1)), None),
+            (10, Some(v(4, 1)), None),
+            // Re-insert into recycled page 0, then trigger same-index/diff-gen overflow spill.
+            (20, None, Some(v(5, 1))),
+            (21, None, Some(v(5, 2))),
+            (22, None, Some(v(6, 1))),
+            // Overflow now non-empty: ensure subsequent swap and remove match reference.
+            (21, Some(v(5, 2)), Some(v(7, 1))),
+            (20, Some(v(5, 1)), None),
+        ];
+        batched.apply_changes(&changes);
+        for &(slot, old_v, new_v) in &changes {
+            single.apply_change(slot, old_v, new_v);
+        }
+        assert_eq!(batched.len(), single.len());
+        assert_eq!(batched.overflow_len(), single.overflow_len());
+        assert_eq!(sorted_snapshot(&batched), sorted_snapshot(&single));
     }
 }
 

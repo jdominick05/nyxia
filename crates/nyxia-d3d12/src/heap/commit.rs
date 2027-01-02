@@ -5,6 +5,7 @@
 //! none of them holds the mirror or a side table across a host call. The caller holds the slots in
 //! the heap's `order` throughout, which is what keeps two commits of one slot apart.
 
+use std::mem::MaybeUninit;
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,8 @@ use crate::frame_cost::DescriptorMirrorCost;
 
 use super::registry::{ClearedTokenCandidate, ResolvedMirrorEntry};
 use super::storage::{
-    BufferViewMeta, CpuDescriptorSlot, HeapEntry, SlotMap, UavTextureSubresource, bda_bucket_opt,
-    slot_buffer_bda, slot_texture_view_id,
+    BDA_BUCKET_SHIFT, BdaBucketChange, BufferViewMeta, CpuDescriptorSlot, HeapEntry, NO_BDA_BUCKET,
+    SlotMap, UavTextureSubresource,
 };
 use super::synced_words;
 
@@ -34,11 +35,55 @@ pub(super) struct Committed {
 #[derive(Default)]
 struct RecordScratch {
     tex_changes: Vec<(u32, Option<TextureViewId>, Option<TextureViewId>)>,
-    bda_changes: Vec<(u32, Option<u64>, Option<u64>)>,
+    bda_changes: Vec<BdaBucketChange>,
     uav_inserts: Vec<(u32, UavTextureSubresource)>,
     buf_meta_inserts: Vec<(u32, BufferViewMeta)>,
     uav_remove_slots: Vec<u32>,
     buf_remove_slots: Vec<u32>,
+}
+
+/// Extract `(texture_view_id, bda_bucket, is_buffer)` from a [`Descriptor`] in a single match.
+#[inline]
+fn descriptor_meta(desc: Descriptor) -> (Option<TextureViewId>, u64, bool) {
+    match desc {
+        Descriptor::Texture(view) | Descriptor::StorageTexture(view) => {
+            (Some(view), NO_BDA_BUCKET, false)
+        }
+        Descriptor::Buffer(view) => {
+            let bucket = if view.address != 0 && view.size != 0 {
+                view.address >> BDA_BUCKET_SHIFT
+            } else {
+                NO_BDA_BUCKET
+            };
+            (None, bucket, true)
+        }
+        _ => (None, NO_BDA_BUCKET, false),
+    }
+}
+
+/// Extract `(texture_view_id, bda_bucket, is_buffer)` from a [`CpuDescriptorSlot`] in a single
+/// match.
+#[inline]
+fn slot_meta(slot: CpuDescriptorSlot) -> (Option<TextureViewId>, u64, bool) {
+    match slot {
+        CpuDescriptorSlot::Shader(desc) => descriptor_meta(desc),
+        _ => (None, NO_BDA_BUCKET, false),
+    }
+}
+
+/// Prefetch an upcoming `last_synced` word on x86_64.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn prefetch_word(words: &[std::sync::atomic::AtomicU64], slot: u32) {
+    let idx = slot as usize;
+    if idx < words.len() {
+        // SAFETY: `idx < words.len()`, strictly inside the live `words` slice.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                words.as_ptr().add(idx).cast(),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +127,76 @@ struct HostWriteScratch {
     accepted_resolved: Vec<ResolvedMirrorEntry>,
     accepted_cleared: Vec<ClearedTokenCandidate>,
     record: RecordScratch,
+}
+
+impl HostWriteScratch {
+    /// Trim any vector that grew past `cap` (e.g. from an oversized test batch) while keeping
+    /// steady-state `<= PIECE_SLOTS` allocations untouched across `commit_all` calls.
+    fn trim_to_cap(&mut self, cap: usize) {
+        fn trim<T>(v: &mut Vec<T>, cap: usize) {
+            if v.capacity() > cap {
+                v.clear();
+                v.shrink_to(cap);
+            }
+        }
+        trim(&mut self.run, cap);
+        trim(&mut self.run_descs, cap);
+        trim(&mut self.run_spans, cap);
+        trim(&mut self.split_stack, cap);
+        trim(&mut self.refused, cap);
+        trim(&mut self.combined, cap);
+        trim(&mut self.combined_refused, cap);
+        trim(&mut self.resolved_kept_mask, cap);
+        trim(&mut self.accepted_resolved, cap);
+        trim(&mut self.accepted_cleared, cap);
+        trim(&mut self.record.tex_changes, cap);
+        trim(&mut self.record.bda_changes, cap);
+        trim(&mut self.record.uav_inserts, cap);
+        trim(&mut self.record.buf_meta_inserts, cap);
+        trim(&mut self.record.uav_remove_slots, cap);
+        trim(&mut self.record.buf_remove_slots, cap);
+    }
+}
+
+/// Maximum per-vector capacity retained in the thread-local [`HostWriteScratch`] between
+/// `commit_all` calls so bursty callers never retain unbounded memory per thread.
+const MAX_RETAINED_SCRATCH_SLOTS: usize = PIECE_SLOTS;
+
+thread_local! {
+    static COMMIT_SCRATCH: std::cell::RefCell<Option<HostWriteScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Panic-safe and re-entrancy-safe borrow guard over the thread-local [`HostWriteScratch`].
+struct ScratchGuard(Option<HostWriteScratch>);
+
+impl ScratchGuard {
+    #[inline]
+    fn acquire() -> Self {
+        let scratch = COMMIT_SCRATCH
+            .with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()))
+            .unwrap_or_default();
+        Self(Some(scratch))
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut HostWriteScratch {
+        self.0.as_mut().expect("scratch live until drop")
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let Some(mut scratch) = self.0.take() else {
+            return;
+        };
+        scratch.trim_to_cap(MAX_RETAINED_SCRATCH_SLOTS);
+        let _ = COMMIT_SCRATCH.with(|slot| {
+            if let Ok(mut cached) = slot.try_borrow_mut() {
+                *cached = Some(scratch);
+            }
+        });
+    }
 }
 
 /// The host side of one commit.
@@ -191,18 +306,22 @@ impl HostWrites<'_> {
             return (true, 0);
         }
         self.run_descs.clear();
+        self.run_descs.reserve(items.len());
         self.run_spans.clear();
         let mut next = 0;
         while next < items.len() {
-            let start = next;
-            let first = slot(&items[start]);
+            let first = slot(&items[next]);
+            let mut prev = first;
             let desc_start = self.run_descs.len();
-            self.run_descs.push(descriptor(&items[start]));
+            self.run_descs.push(descriptor(&items[next]));
             next += 1;
-            while next < items.len()
-                && first.checked_add((next - start) as u32) == Some(slot(&items[next]))
-            {
+            while next < items.len() {
+                let cur = slot(&items[next]);
+                if prev.checked_add(1) != Some(cur) {
+                    break;
+                }
                 self.run_descs.push(descriptor(&items[next]));
+                prev = cur;
                 next += 1;
             }
             self.run_spans
@@ -240,18 +359,21 @@ impl HostWrites<'_> {
             return (false, kept);
         }
         {
-            // 256 runs * 24 bytes = 6 KiB on 64-bit stacks, keeping scattered pieces allocation-free.
-            const STACK_BATCH_RUNS: usize = 256;
-            let mut stack_runs: [(u32, &[Descriptor]); STACK_BATCH_RUNS] =
-                [(0, &[]); STACK_BATCH_RUNS];
+            // 512 uninitialized run entries on the stack (no zero-fill memset) keep scattered
+            // pieces up to 512 runs allocation-free.
+            const STACK_BATCH_RUNS: usize = 512;
+            let mut stack_runs: [MaybeUninit<(u32, &[Descriptor])>; STACK_BATCH_RUNS] =
+                [const { MaybeUninit::uninit() }; STACK_BATCH_RUNS];
             let heap_runs: Vec<(u32, &[Descriptor])>;
-            let batch_runs: &[(u32, &[Descriptor])] = if self.run_spans.len() <= STACK_BATCH_RUNS {
+            let span_count = self.run_spans.len();
+            let batch_runs: &[(u32, &[Descriptor])] = if span_count <= STACK_BATCH_RUNS {
                 for (dst, &(first, desc_start, desc_end)) in
                     stack_runs.iter_mut().zip(self.run_spans.iter())
                 {
-                    *dst = (first, &self.run_descs[desc_start..desc_end]);
+                    dst.write((first, &self.run_descs[desc_start..desc_end]));
                 }
-                &stack_runs[..self.run_spans.len()]
+                // SAFETY: Every element in `stack_runs[..span_count]` was just initialized above.
+                unsafe { std::slice::from_raw_parts(stack_runs.as_ptr().cast(), span_count) }
             } else {
                 heap_runs = self
                     .run_spans
@@ -421,8 +543,9 @@ fn slot_already_clear(
     })
 }
 
-/// Keep the slots that still need writing. Returns `(undisturbed, kept_resolved, kept_cleared)`
-/// where `undisturbed` is `false` when another sync has brought a slot to something else than the
+/// Keep the slots that still need writing. Returns
+/// `(undisturbed, kept_resolved, kept_cleared, resolved_sorted, cleared_sorted)` where
+/// `undisturbed` is `false` when another sync has brought a slot to something else than the
 /// scan read. Mostly it brought it to the same: threads sync the tables they bind while a
 /// submission scans the whole heap.
 fn choose(
@@ -431,7 +554,7 @@ fn choose(
     uses_last_synced: bool,
     resolved: &mut [ResolvedMirrorEntry],
     cleared: &mut [ClearedTokenCandidate],
-) -> (bool, usize, usize) {
+) -> (bool, usize, usize, bool, bool) {
     if !uses_last_synced {
         let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
         let uavs = entry.has_uav_subresources().then(|| {
@@ -454,31 +577,68 @@ fn choose(
             resolved,
             cleared,
         );
-        return (true, kept_resolved, kept_cleared);
+        let resolved_sorted = resolved[..kept_resolved]
+            .windows(2)
+            .all(|w| w[0].slot <= w[1].slot);
+        let cleared_sorted = cleared[..kept_cleared]
+            .windows(2)
+            .all(|w| w[0].slot <= w[1].slot);
+        return (
+            true,
+            kept_resolved,
+            kept_cleared,
+            resolved_sorted,
+            cleared_sorted,
+        );
     }
     let mut undisturbed = true;
     let words = entry.last_synced.as_slice();
-    let word = |slot: u32| {
-        words
-            .get(slot as usize)
-            .map_or(0, synced_words::load_relaxed)
-    };
-    let kept_resolved = retain_in_place(resolved, |item| {
-        let now = word(item.slot);
+    let mut kept_resolved = 0usize;
+    let mut resolved_sorted = true;
+    let mut prev_resolved_slot = 0u32;
+    for i in 0..resolved.len() {
+        #[cfg(target_arch = "x86_64")]
+        if i + SLOT_PREFETCH_AHEAD < resolved.len() {
+            prefetch_word(words, resolved[i + SLOT_PREFETCH_AHEAD].slot);
+        }
+        let item = resolved[i];
+        let now = words
+            .get(item.slot as usize)
+            .map_or(0, synced_words::load_relaxed);
         undisturbed &= now == item.prev_w1 || now == item.packed_w1;
-        now == item.prev_w1
-    });
+        if now == item.prev_w1 {
+            if kept_resolved > 0 && item.slot < prev_resolved_slot {
+                resolved_sorted = false;
+            }
+            prev_resolved_slot = item.slot;
+            if kept_resolved != i {
+                resolved[kept_resolved] = item;
+            }
+            kept_resolved += 1;
+        }
+    }
     // Filter `cleared` by `last_synced` before taking any side-table read locks.
-    let mut kept_cleared = retain_in_place(cleared, |item| {
-        let now = word(item.slot);
+    let mut kept_cleared = 0usize;
+    for i in 0..cleared.len() {
+        #[cfg(target_arch = "x86_64")]
+        if i + SLOT_PREFETCH_AHEAD < cleared.len() {
+            prefetch_word(words, cleared[i + SLOT_PREFETCH_AHEAD].slot);
+        }
+        let item = cleared[i];
+        let now = words
+            .get(item.slot as usize)
+            .map_or(0, synced_words::load_relaxed);
         if now != item.prev_w1 {
             undisturbed &= now == item.judged_w1;
-            return false;
+            continue;
         }
-        true
-    });
+        if kept_cleared != i {
+            cleared[kept_cleared] = item;
+        }
+        kept_cleared += 1;
+    }
     if kept_cleared == 0 {
-        return (undisturbed, kept_resolved, 0);
+        return (undisturbed, kept_resolved, 0, resolved_sorted, true);
     }
     // One Acquire fence pairs with the Release fence in `record` (and Release stores elsewhere)
     // before reading `slots` or any side table.
@@ -490,6 +650,8 @@ fn choose(
     let mut uavs = None;
     let mut buffers = None;
     let mut write_idx = 0;
+    let mut cleared_sorted = true;
+    let mut prev_cleared_slot = 0u32;
     for read_idx in 0..kept_cleared {
         #[cfg(target_arch = "x86_64")]
         if read_idx + SLOT_PREFETCH_AHEAD < kept_cleared {
@@ -533,13 +695,23 @@ fn choose(
             }
             continue;
         }
+        if write_idx > 0 && item.slot < prev_cleared_slot {
+            cleared_sorted = false;
+        }
+        prev_cleared_slot = item.slot;
         if write_idx != read_idx {
             cleared[write_idx] = item;
         }
         write_idx += 1;
     }
     kept_cleared = write_idx;
-    (undisturbed, kept_resolved, kept_cleared)
+    (
+        undisturbed,
+        kept_resolved,
+        kept_cleared,
+        resolved_sorted,
+        cleared_sorted,
+    )
 }
 
 /// Record the written slots in the CPU mirror and its side tables.
@@ -608,31 +780,35 @@ fn record(
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn apply_slot(
+    fn apply_slot_with_meta(
         slots: &mut [CpuDescriptorSlot],
         written_tracker: Option<&crate::heap::WrittenSlotTracker>,
         written_run_start: &mut u32,
         written_run_len: &mut u32,
         tex_changes: &mut Vec<(u32, Option<TextureViewId>, Option<TextureViewId>)>,
-        bda_changes: &mut Vec<(u32, Option<u64>, Option<u64>)>,
+        bda_changes: &mut Vec<BdaBucketChange>,
         slot: u32,
         descriptor: Descriptor,
-    ) -> Option<CpuDescriptorSlot> {
+        new_view: Option<TextureViewId>,
+        new_bucket: u64,
+    ) -> Option<(Option<TextureViewId>, bool)> {
         let current = slots.get_mut(slot as usize)?;
-        let old = *current;
-        let new = CpuDescriptorSlot::Shader(descriptor);
-        let (old_view, new_view) = (slot_texture_view_id(old), slot_texture_view_id(new));
-        let (old_bda, new_bda) = (slot_buffer_bda(old), slot_buffer_bda(new));
-        *current = new;
+        let (old_view, old_bucket, old_is_buffer) = slot_meta(*current);
+        *current = CpuDescriptorSlot::Shader(descriptor);
         note_written_slot(written_tracker, written_run_start, written_run_len, slot);
         if old_view != new_view {
             tex_changes.push((slot, old_view, new_view));
         }
-        if bda_bucket_opt(old_bda) != bda_bucket_opt(new_bda) {
-            bda_changes.push((slot, old_bda, new_bda));
+        if old_bucket != new_bucket {
+            bda_changes.push(BdaBucketChange {
+                slot,
+                old_bucket,
+                new_bucket,
+            });
         }
-        Some(old)
+        Some((old_view, old_is_buffer))
     }
 
     let (mut written_run_start, mut written_run_len) = (0u32, 0u32);
@@ -641,7 +817,8 @@ fn record(
         if let Some(next) = resolved.get(idx + SLOT_PREFETCH_AHEAD) {
             prefetch_slot(&slots, next.slot);
         }
-        let Some(old) = apply_slot(
+        let (new_view, new_bucket, _) = descriptor_meta(item.desc);
+        let Some((old_view, old_is_buffer)) = apply_slot_with_meta(
             &mut slots,
             written_tracker,
             &mut written_run_start,
@@ -650,17 +827,19 @@ fn record(
             &mut scratch.bda_changes,
             item.slot,
             item.desc,
+            new_view,
+            new_bucket,
         ) else {
             continue;
         };
         if let Some(subresource) = item.uav_subresource {
             scratch.uav_inserts.push((item.slot, subresource));
-        } else if has_uavs && slot_texture_view_id(old).is_some() {
+        } else if has_uavs && old_view.is_some() {
             scratch.uav_remove_slots.push(item.slot);
         }
         if let Some(meta) = item.buffer_view_meta {
             scratch.buf_meta_inserts.push((item.slot, meta));
-        } else if has_buf_meta && matches!(old, CpuDescriptorSlot::Shader(Descriptor::Buffer(_))) {
+        } else if has_buf_meta && old_is_buffer {
             scratch.buf_remove_slots.push(item.slot);
         }
     }
@@ -669,12 +848,13 @@ fn record(
         &mut written_run_start,
         &mut written_run_len,
     );
+    let (null_view, null_bucket, _) = descriptor_meta(null);
     for (idx, item) in cleared.iter().enumerate() {
         #[cfg(target_arch = "x86_64")]
         if let Some(next) = cleared.get(idx + SLOT_PREFETCH_AHEAD) {
             prefetch_slot(&slots, next.slot);
         }
-        let Some(old) = apply_slot(
+        let Some((old_view, old_is_buffer)) = apply_slot_with_meta(
             &mut slots,
             written_tracker,
             &mut written_run_start,
@@ -683,14 +863,16 @@ fn record(
             &mut scratch.bda_changes,
             item.slot,
             null,
+            null_view,
+            null_bucket,
         ) else {
             continue;
         };
         // Invariant: side-table entries are paired with matching slot kinds under `SlotOrder`
         // (see `HeapEntry::set_uav_subresource` / `HeapEntry::set_buffer_view_meta`).
-        if has_uavs && slot_texture_view_id(old).is_some() {
+        if has_uavs && old_view.is_some() {
             scratch.uav_remove_slots.push(item.slot);
-        } else if has_buf_meta && matches!(old, CpuDescriptorSlot::Shader(Descriptor::Buffer(_))) {
+        } else if has_buf_meta && old_is_buffer {
             scratch.buf_remove_slots.push(item.slot);
         }
     }
@@ -712,7 +894,7 @@ fn record(
             .buffer_bda_slots
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        buffer_bdas.apply_changes(&scratch.bda_changes);
+        buffer_bdas.apply_bucket_changes(&scratch.bda_changes);
     }
 
     // Because `SlotOrder` and `slots.write()` are held, acquire each touched side table's write
@@ -827,10 +1009,62 @@ fn empty_refused(
 
 /// Slots a commit holds in `SlotOrder` at once.
 ///
-/// Sized larger so multi-run pieces batch cleanly through [`HostGpu::write_descriptor_runs`]
-/// (amortising host lock acquisition and timeline polling) while still bounding `SlotOrder`
-/// hold time.
-const PIECE_SLOTS: usize = 4096;
+/// Sized so large per-frame descriptor batches (~60k slots) acquire `SlotOrder`, `slots.write()`,
+/// side-table write locks, and [`HostGpu::write_descriptor_runs`] 4x fewer times than 4,096-slot
+/// pieces while still bounding per-piece lock hold time and scratch memory.
+const PIECE_SLOTS: usize = 16384;
+
+/// Acquire the `SlotOrder` stripes covering `resolved` and `cleared` slots using shift/mask
+/// deduplication and early exit once all 64 stripes are set.
+///
+/// Matches `SlotOrder`'s striping (`SLOTS_PER_BLOCK = 64`, `LOCKS = 64`) so large pieces skip
+/// per-slot division and stop scanning as soon as every stripe bit is covered.
+fn acquire_piece_order<'a>(
+    order: &'a super::SlotOrder,
+    resolved: &[ResolvedMirrorEntry],
+    cleared: &[ClearedTokenCandidate],
+) -> super::SomeSlots<'a> {
+    const STRIPE_SHIFT: u32 = 6; // matches SlotOrder::SLOTS_PER_BLOCK = 64
+    const STRIPE_MASK: u32 = 63; // matches SlotOrder::LOCKS = 64
+    const ALL_STRIPES_RANGE: (u32, u32) = (0, 64 * 64);
+
+    let mut mask = 0u64;
+    let mut last_stripe = u32::MAX;
+    for item in resolved {
+        let stripe = (item.slot >> STRIPE_SHIFT) & STRIPE_MASK;
+        if stripe != last_stripe {
+            last_stripe = stripe;
+            mask |= 1u64 << stripe;
+            if mask == u64::MAX {
+                return order.ranges(std::iter::once(ALL_STRIPES_RANGE));
+            }
+        }
+    }
+    for item in cleared {
+        let stripe = (item.slot >> STRIPE_SHIFT) & STRIPE_MASK;
+        if stripe != last_stripe {
+            last_stripe = stripe;
+            mask |= 1u64 << stripe;
+            if mask == u64::MAX {
+                return order.ranges(std::iter::once(ALL_STRIPES_RANGE));
+            }
+        }
+    }
+    struct StripeMaskIter(u64);
+    impl Iterator for StripeMaskIter {
+        type Item = u32;
+        #[inline]
+        fn next(&mut self) -> Option<u32> {
+            if self.0 == 0 {
+                return None;
+            }
+            let bit = self.0.trailing_zeros();
+            self.0 &= self.0 - 1;
+            Some(bit)
+        }
+    }
+    order.ranges(StripeMaskIter(mask).map(|stripe| (stripe << STRIPE_SHIFT, 1)))
+}
 
 /// Where the slots of a sync go.
 #[derive(Clone, Copy)]
@@ -871,9 +1105,13 @@ impl Target<'_> {
         mut cleared: Vec<ClearedTokenCandidate>,
         cost: &mut DescriptorMirrorCost,
     ) -> Committed {
-        let mut scratch = HostWriteScratch::default();
+        if resolved.is_empty() && cleared.is_empty() {
+            return Committed::NOTHING;
+        }
+        let mut scratch_guard = ScratchGuard::acquire();
+        let scratch = scratch_guard.get_mut();
         if resolved.len() + cleared.len() <= PIECE_SLOTS {
-            return self.commit_piece(&mut resolved, &mut cleared, &mut scratch, cost);
+            return self.commit_piece(&mut resolved, &mut cleared, scratch, cost);
         }
         let mut all = Committed::NOTHING;
         let mut r_idx = 0;
@@ -884,7 +1122,7 @@ impl Target<'_> {
             all.add(&self.commit_piece(
                 &mut resolved[r_idx..r_idx + r_take],
                 &mut cleared[c_idx..c_idx + c_take],
-                &mut scratch,
+                scratch,
                 cost,
             ));
             r_idx += r_take;
@@ -903,9 +1141,7 @@ impl Target<'_> {
         let clock = || self.timing.then(Instant::now);
         let spent = |start: Option<Instant>| start.map_or(Duration::ZERO, |at| at.elapsed());
         let locking = clock();
-        let resolved_slots = resolved.iter().map(|item| item.slot);
-        let cleared_slots = cleared.iter().map(|item| item.slot);
-        let _ordered = self.entry.order.some(resolved_slots.chain(cleared_slots));
+        let _ordered = acquire_piece_order(&self.entry.order, resolved, cleared);
         cost.lock += spent(locking);
         let committing = clock();
         let done = commit_with_scratch(
@@ -971,7 +1207,7 @@ fn commit_with_scratch(
     scratch: &mut HostWriteScratch,
     cost: &mut DescriptorMirrorCost,
 ) -> (Committed, usize, usize) {
-    let (mut undisturbed, resolved_len, cleared_len) =
+    let (mut undisturbed, resolved_len, cleared_len, resolved_sorted, cleared_sorted) =
         choose(entry, null, uses_last_synced, resolved, cleared);
     let resolved = &mut resolved[..resolved_len];
     let cleared = &mut cleared[..cleared_len];
@@ -1005,8 +1241,6 @@ fn commit_with_scratch(
         assert!(resolved.len() <= u32::MAX as usize && cleared.len() <= u32::MAX as usize);
         scratch.combined.clear();
         scratch.combined.reserve(resolved.len() + cleared.len());
-        let resolved_sorted = resolved.windows(2).all(|w| w[0].slot <= w[1].slot);
-        let cleared_sorted = cleared.windows(2).all(|w| w[0].slot <= w[1].slot);
         if resolved_sorted && cleared_sorted {
             let (mut ri, mut ci) = (0usize, 0usize);
             while ri < resolved.len() && ci < cleared.len() {
@@ -1615,7 +1849,7 @@ mod tests {
             prev_w1: 2,
             judged_w1: 99,
         }];
-        let (undisturbed, _, kept_cleared) =
+        let (undisturbed, _, kept_cleared, _, _) =
             choose(&entry, null, true, &mut resolved, &mut cleared);
         assert!(!undisturbed);
         assert_eq!(kept_cleared, 0);
@@ -1633,7 +1867,7 @@ mod tests {
                 judged_w1: 0,
             },
         ];
-        let (undisturbed, _, kept_cleared) =
+        let (undisturbed, _, kept_cleared, _, _) =
             choose(&entry, null, true, &mut resolved, &mut cleared);
         assert!(undisturbed);
         cleared.truncate(kept_cleared);
@@ -1644,7 +1878,7 @@ mod tests {
 
         // Removing slot 3's meta allows `choose` to drop it and advance `last_synced`.
         entry.set_buffer_view_meta(3, None);
-        let (undisturbed, _, kept_cleared) =
+        let (undisturbed, _, kept_cleared, _, _) =
             choose(&entry, null, true, &mut resolved, &mut cleared);
         assert!(undisturbed);
         cleared.truncate(kept_cleared);
@@ -2719,7 +2953,7 @@ mod tests {
             assert_eq!(entry.get_buffer_view_meta(slot), None);
             assert_eq!(entry.last_synced.get(slot as usize), Some(0));
         }
-        assert_eq!(PIECE_SLOTS, 4096);
+        assert_eq!(PIECE_SLOTS, 16384);
     }
 
     #[test]
@@ -2822,6 +3056,7 @@ mod tests {
         let (entry, _host_heap) = make_test_heap(&host, 4);
         let null = Descriptor::Buffer(BufferView::raw(0, 0));
 
+        use super::super::storage::bda_bucket_opt;
         let bda_a = BUCKET_BYTES * 2 + 0x100;
         let bda_same_bucket = BUCKET_BYTES * 2 + 0x2000;
         let bda_next_bucket = BUCKET_BYTES * 3 + 0x100;
@@ -3146,7 +3381,7 @@ mod tests {
                 judged_w1: 0,
             },
         ];
-        let (undisturbed, kept_resolved, kept_cleared) =
+        let (undisturbed, kept_resolved, kept_cleared, _, _) =
             choose(&entry, null, true, &mut resolved, &mut cleared);
         assert!(!undisturbed);
         assert_eq!(kept_resolved, 0);
@@ -3169,14 +3404,14 @@ mod tests {
             prev_w1: 0,
             judged_w1: 0,
         }];
-        let (undisturbed, _, kept_oob) = choose(&entry, null, true, &mut resolved, &mut oob);
+        let (undisturbed, _, kept_oob, _, _) = choose(&entry, null, true, &mut resolved, &mut oob);
         assert!(undisturbed);
         assert_eq!(kept_oob, 0);
     }
 
     #[test]
     fn write_runs_handles_more_than_32_and_more_than_256_scattered_runs() {
-        for run_count in [64usize, 300usize] {
+        for run_count in [64usize, 300usize, 600usize] {
             let host = BatchSpyHost::new(false);
             let heap = host
                 .create_descriptor_heap(&DescriptorHeapDesc::new(
@@ -3288,7 +3523,7 @@ mod tests {
             prev_w1: 0,
             judged_w1: 0,
         }];
-        let (undisturbed, _, kept_cleared) = choose(
+        let (undisturbed, _, kept_cleared, _, _) = choose(
             &entry,
             null,
             true,
@@ -3302,7 +3537,7 @@ mod tests {
             prev_w1: 0,
             judged_w1: 0,
         }];
-        let (_, _, kept_untracked) = choose(
+        let (_, _, kept_untracked, _, _) = choose(
             &entry,
             null,
             false,
@@ -3345,5 +3580,139 @@ mod tests {
         );
         assert!(!entry.has_buffer_view_meta());
         assert!(!entry.has_uav_subresources());
+    }
+
+    #[test]
+    fn acquire_piece_order_matches_stripe_exclusion_for_partial_and_saturated_pieces() {
+        let order = super::super::SlotOrder::default();
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+        let make_res = |slot: u32| ResolvedMirrorEntry {
+            slot,
+            prev_w1: 0,
+            packed_w1: 1,
+            desc: null,
+            uav_subresource: None,
+            buffer_view_meta: None,
+        };
+        let make_clr = |slot: u32| ClearedTokenCandidate {
+            slot,
+            prev_w1: 1,
+            judged_w1: 0,
+        };
+
+        // Partial stripes: blocks overlapping stripe 3 while leaving stripe 2 unblocked.
+        let held_partial = acquire_piece_order(
+            &order,
+            &[make_res(5), make_res(6)],
+            &[make_clr(3 * 64 + 10)],
+        );
+        let order_ref = &order;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            // Disjoint stripe 2 proceeds immediately.
+            let _free = order_ref.some(std::iter::once(2 * 64 + 1));
+            drop(_free);
+            // Overlapping stripe 3 waits until `held_partial` drops.
+            scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                let _g = order_ref.some(std::iter::once(3 * 64 + 10));
+                let _ = done_tx.send(());
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("contender started");
+            assert!(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_millis(50))
+                    .is_err(),
+                "partial piece must block stripe 3"
+            );
+            drop(held_partial);
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("contender proceeds after partial drop");
+        });
+        // Saturated piece covering all 64 stripes (early exit path) blocks a contending writer
+        // on stripe 0 until released, then lets it proceed immediately.
+        let all_res: Vec<ResolvedMirrorEntry> = (0..(64u32 * 64 + 512)).map(make_res).collect();
+        let held_full = acquire_piece_order(&order, &all_res, &[]);
+        let order_ref = &order;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                let _g = order_ref.some(std::iter::once(63 * 64 + 7));
+                let _ = done_tx.send(());
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("contender started");
+            assert!(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_millis(50))
+                    .is_err(),
+                "saturated piece must block stripe 63"
+            );
+            drop(held_full);
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("contender proceeds after drop");
+        });
+
+        // Empty input does not deadlock or panic.
+        drop(acquire_piece_order(&order, &[], &[]));
+    }
+
+    #[test]
+    fn commit_all_empty_and_thread_local_scratch_reuse_work_cleanly() {
+        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(BatchSpyHost::new_large());
+        let (entry, host_heap) = make_test_heap(&host, 16);
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+        let target = Target {
+            host: &*host,
+            host_heap,
+            entry: &entry,
+            null,
+            uses_last_synced: true,
+            timing: false,
+        };
+        let mut cost = DescriptorMirrorCost::default();
+        let empty = target.commit_all(Vec::new(), Vec::new(), &mut cost);
+        assert!(empty.undisturbed);
+        assert_eq!(empty.mirrored, 0);
+        assert_eq!(empty.cleared, 0);
+        assert_eq!(cost.host_writes, 0);
+
+        // Run `choose` on unsorted vs sorted inputs and verify returned sortedness flags.
+        let mut unsorted_r = vec![
+            ResolvedMirrorEntry {
+                slot: 5,
+                prev_w1: 0,
+                packed_w1: 1,
+                desc: null,
+                uav_subresource: None,
+                buffer_view_meta: None,
+            },
+            ResolvedMirrorEntry {
+                slot: 2,
+                prev_w1: 0,
+                packed_w1: 2,
+                desc: null,
+                uav_subresource: None,
+                buffer_view_meta: None,
+            },
+        ];
+        let mut empty_c = Vec::new();
+        let (_, kept_r, _, r_sorted, c_sorted) =
+            choose(&entry, null, true, &mut unsorted_r, &mut empty_c);
+        assert_eq!(kept_r, 2);
+        assert!(!r_sorted);
+        assert!(c_sorted);
+        unsorted_r.reverse();
+        let (_, kept_r, _, r_sorted, _) = choose(&entry, null, true, &mut unsorted_r, &mut empty_c);
+        assert_eq!(kept_r, 2);
+        assert!(r_sorted);
     }
 }
