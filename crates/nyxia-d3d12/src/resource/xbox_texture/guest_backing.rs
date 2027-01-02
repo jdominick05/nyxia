@@ -1536,6 +1536,7 @@ impl XboxTextureGuestBacking {
     /// For tiled textures, checks each subresource individually: already-populated subresources
     /// upload immediately (avoiding any future submit-time scans), while zero or unreadable
     /// subresources are recorded in `pending_unpopulated` when `track_pending_if_zero` is true.
+    #[cfg(test)]
     pub(crate) fn upload_initial_or_mark_pending(
         &self,
         host: &Arc<dyn HostGpu>,

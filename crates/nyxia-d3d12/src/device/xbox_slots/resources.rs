@@ -1011,11 +1011,9 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
                         | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
                     == 0;
-                let _ = backing.upload_initial_or_mark_pending(
-                    &dev.state.host,
-                    allow_initial_upload,
-                    track_pending_if_zero,
-                );
+                if allow_initial_upload && !track_pending_if_zero {
+                    backing.mark_gpu_writable();
+                }
                 let initial_sub0_state = backing.tracked_state(0).unwrap_or(tex_desc.initial_state);
                 let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
                     texture_addrs.remove(resource_location, tex_id);
@@ -1030,13 +1028,20 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     MemoryClass::Device,
                     resource_location,
                     &dev.state.upload_tracker,
-                    backing,
+                    Arc::clone(&backing),
                     on_drop,
                     Arc::clone(&dev.state.deferred_texture_reaper),
                 );
                 res.state
                     .inner
                     .set_tracked_texture_state(initial_sub0_state);
+                if allow_initial_upload {
+                    dev.state.upload_tracker.queue_placed_first_upload(
+                        &dev.state.host,
+                        &backing,
+                        track_pending_if_zero,
+                    );
+                }
                 res
             } else {
                 let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {

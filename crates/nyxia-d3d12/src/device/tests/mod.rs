@@ -11281,7 +11281,8 @@ fn xbox_placed_texture_alloc_info_initial_upload_map_unmap_and_barriers() {
     assert!(host.ops().b2t_copies.is_empty());
     unsafe { release_com(rt_tex) };
 
-    // Non-zero placed texture uploads initial texels automatically (Undefined -> CopyDest -> Common).
+    // Non-zero placed texture defers its initial upload onto `UploadTracker::first_uploads`
+    // and transitions Undefined -> CopyDest -> Common when flushed.
     host.ops().b2t_copies.clear();
     host.ops().barriers.clear();
     let mut live_tex: *mut c_void = std::ptr::null_mut();
@@ -11294,6 +11295,11 @@ fn xbox_placed_texture_alloc_info_initial_upload_map_unmap_and_barriers() {
         ),
         S_OK
     );
+    assert!(host.ops().b2t_copies.is_empty());
+    xbox_dev
+        .state
+        .upload_tracker
+        .flush_first_uploads(&xbox_dev.state.host);
     assert_eq!(host.ops().b2t_copies.len(), 2);
     assert_eq!(host.ops().barriers[0].before, ResourceState::Undefined);
     assert_eq!(host.ops().barriers[0].after, ResourceState::CopyDest);
