@@ -30,7 +30,7 @@ const STAGING_LARGE_ROUND_STEP: u64 = 1024 * 1024;
 
 /// Maximum number of completed upload command lists retained per [`CommandListKind`] in
 /// [`XboxTextureStagingReaper`].
-pub(crate) const MAX_POOLED_CMDLISTS_PER_KIND: usize = 16;
+pub(crate) const MAX_POOLED_CMDLISTS_PER_KIND: usize = 64;
 
 /// Maximum number of reusable host `Vec<u8>` snapshot buffers retained for detiled texture uploads.
 pub(crate) const MAX_POOLED_SNAPSHOT_BUFFERS: usize = 8;

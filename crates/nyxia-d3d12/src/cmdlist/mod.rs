@@ -513,7 +513,316 @@ fn upsert_retire_ticket(
     }
 }
 
+/// Per-command-list flags inspected under a single `recording` lock during the pre-validation
+/// pass of `queue_execute_command_lists`.
+#[derive(Default)]
+pub(crate) struct SubmitPreScanEntry {
+    pub(crate) uses_directly_indexed_heap: bool,
+    pub(crate) has_bound_table_ranges: bool,
+    pub(crate) has_value_waits: bool,
+    /// Bound shader-visible heap IDs when `uses_directly_indexed_heap` is `true` and
+    /// `collect_heap_ids` was requested; `None` means unknown (fall back to scanning all heaps).
+    pub(crate) bound_shader_visible_heap_ids:
+        Option<std::collections::HashSet<gantry_host_api::DescriptorHeapId>>,
+}
+
+/// Combined frame-inspector snapshot captured under a single `recording` mutex lock.
+pub(crate) struct FrameInspectSnapshot {
+    pub(crate) ops: ReplaySnapshot,
+    pub(crate) skips: Vec<crate::frame_inspect::LocalSkipEvent>,
+    pub(crate) indirects: Vec<crate::frame_inspect::LocalIndirectCapture>,
+    pub(crate) heaps: crate::frame_inspect::HeapLookup,
+}
+
+/// Consolidated per-command-list submission metadata snapshot for the deferred `value_sync`
+/// path, acquired under a single `recording` mutex lock.
+pub(crate) struct DeferredSubmitMeta {
+    pub(crate) pending_rbs: Vec<PendingB4g4r4a4Readback>,
+    pub(crate) pending_uma_copies: Vec<PendingGuestUmaCopy>,
+    pub(crate) pending_query_resolves: Vec<PendingQueryResolve>,
+    pub(crate) xbox_texture_transitions: Vec<(
+        Arc<crate::resource::XboxTextureGuestBacking>,
+        Option<u32>,
+        gantry_host_api::resource::ResourceState,
+    )>,
+    pub(crate) texture_state_transitions: Vec<(
+        Weak<ResourceInner>,
+        gantry_host_api::resource::ResourceState,
+    )>,
+    pub(crate) has_scratch: bool,
+    pub(crate) split_compute: bool,
+    pub(crate) submitted_reset_gen: u64,
+    pub(crate) retained_handles: RetainedCommandListHandles,
+    pub(crate) frame_inspect: Option<FrameInspectSnapshot>,
+}
+
+/// Consolidated per-command-list submission metadata snapshot for the direct submit path,
+/// acquired under a single `recording` mutex lock.
+pub(crate) struct DirectSubmitMeta {
+    pub(crate) pending_rbs: Vec<PendingB4g4r4a4Readback>,
+    pub(crate) pending_uma_copies: Vec<PendingGuestUmaCopy>,
+    pub(crate) pending_query_resolves: Vec<PendingQueryResolve>,
+    pub(crate) pending_bop_writes: Vec<PendingBottomOfPipeWrite>,
+    pub(crate) has_split_compute_segments: bool,
+    pub(crate) has_scratch: bool,
+    pub(crate) has_pending_va_table_uploads: bool,
+    pub(crate) has_recorded_rt_timestamps: bool,
+    pub(crate) has_diag_psb_uma_admitted: bool,
+    pub(crate) mutating_shadow_subranges: Vec<MutatingShadowSubrange>,
+    pub(crate) traversal_roots: Vec<u64>,
+    pub(crate) telemetry_shaders: Vec<crate::rt_control::TelemetryShader>,
+}
+
+/// Post-submit side effects returned by [`CommandListState::finish_direct_list_after_submit`]
+/// after releasing the `recording` mutex.
+pub(crate) struct DirectPostSubmitResult {
+    pub(crate) frame_inspect: Option<FrameInspectSnapshot>,
+    pub(crate) last_drawn_rtv0: Option<Weak<ResourceInner>>,
+}
+
 impl CommandListState {
+    fn snapshot_retained_handles_locked(guard: &Recording) -> RetainedCommandListHandles {
+        RetainedCommandListHandles {
+            _cbv_srv_uav_heaps: guard.retained_cbv_srv_uav_heaps.clone(),
+            _compute_pipelines: guard.retained_compute_pipelines.clone(),
+            _graphics_pipelines: guard.retained_graphics_pipelines.clone(),
+            _mesh_pipelines: guard.retained_mesh_pipelines.clone(),
+            _descriptor_heaps: guard.retained_descriptor_heaps.clone(),
+            _root_signatures: guard.retained_root_signatures.clone(),
+        }
+    }
+
+    fn collect_bound_shader_visible_heap_ids_locked(
+        guard: &Recording,
+    ) -> Option<std::collections::HashSet<gantry_host_api::DescriptorHeapId>> {
+        let mut ids = std::collections::HashSet::new();
+        for heap in &guard.retained_descriptor_heaps {
+            ids.insert(heap.id());
+        }
+        for heap in &guard.descriptor_heaps {
+            ids.insert(heap.id());
+        }
+        for heap in &guard.retained_cbv_srv_uav_heaps {
+            if let Some(id) = heap.host_heap_id() {
+                ids.insert(id);
+            }
+        }
+        if let Some(heap) = guard.bound_cbv_srv_uav_heap.as_ref()
+            && let Some(id) = heap.host_heap_id()
+        {
+            ids.insert(id);
+        }
+        for bound in guard.compute_root.tables.values() {
+            if let Some(id) = bound.heap.host_heap_id() {
+                ids.insert(id);
+            }
+        }
+        for bound in guard.graphics_root.tables.values() {
+            if let Some(id) = bound.heap.host_heap_id() {
+                ids.insert(id);
+            }
+        }
+        (!ids.is_empty()).then_some(ids)
+    }
+
+    /// Snapshot pre-validation flags for `queue_execute_command_lists` under a single `recording`
+    /// mutex lock.
+    pub(crate) fn pre_scan_for_submit(&self, collect_heap_ids: bool) -> SubmitPreScanEntry {
+        let heap_roots = collect_heap_ids && self.host.features().descriptor_heap_roots;
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let uses_directly_indexed_heap = guard.uses_directly_indexed_heap;
+        let bound_shader_visible_heap_ids = if uses_directly_indexed_heap && heap_roots {
+            Self::collect_bound_shader_visible_heap_ids_locked(&guard)
+        } else {
+            None
+        };
+        SubmitPreScanEntry {
+            uses_directly_indexed_heap,
+            has_bound_table_ranges: !guard.bound_table_ranges.is_empty(),
+            has_value_waits: guard.has_value_sync
+                && guard.segments.iter().any(|s| !s.value_waits.is_empty()),
+            bound_shader_visible_heap_ids,
+        }
+    }
+
+    /// Snapshot all per-list metadata needed to enqueue onto `ValueSyncScheduler` and increment
+    /// `deferred_in_flight` under a single `recording` mutex lock.
+    pub(crate) fn snapshot_deferred_submit_meta(
+        &self,
+        capture_frame_inspect: bool,
+    ) -> DeferredSubmitMeta {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.deferred_in_flight = guard.deferred_in_flight.saturating_add(1);
+        let submitted_reset_gen = guard.reset_gen;
+        let frame_inspect = if capture_frame_inspect {
+            let ops = guard.replay_log.snapshot_flat();
+            let skips = guard.local_skip_events.clone();
+            let indirects = guard.local_indirect_captures.clone();
+            let heaps = self.collect_heaps_for_ops(ops.iter(), &guard);
+            Some(FrameInspectSnapshot {
+                ops,
+                skips,
+                indirects,
+                heaps,
+            })
+        } else {
+            None
+        };
+        DeferredSubmitMeta {
+            pending_rbs: guard.pending_b4g4r4a4_readbacks.clone(),
+            pending_uma_copies: guard.pending_uma_copies.clone(),
+            pending_query_resolves: guard.pending_query_resolves.clone(),
+            xbox_texture_transitions: guard.pending_xbox_texture_transitions.clone(),
+            texture_state_transitions: guard.pending_texture_state_transitions.clone(),
+            has_scratch: !guard.scratch_buffers.is_empty()
+                || !guard.inline_upload_blocks.is_empty(),
+            split_compute: guard.has_split_compute_segments,
+            submitted_reset_gen,
+            retained_handles: Self::snapshot_retained_handles_locked(&guard),
+            frame_inspect,
+        }
+    }
+
+    /// Snapshot all per-list pre-submit metadata needed by the direct submission path under a
+    /// single `recording` mutex lock.
+    pub(crate) fn snapshot_direct_submit_meta(&self) -> DirectSubmitMeta {
+        let diag_validate = self.rt_control.diag_validate_enabled();
+        let bvh_telemetry = self.rt_control.bvh_telemetry_enabled();
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let has_diag_psb_uma_admitted = guard.diag_psb_uma_admitted_in_list;
+        let mutating_shadow_subranges = if diag_validate && has_diag_psb_uma_admitted {
+            guard.recorded_mutating_shadow_subranges.clone()
+        } else {
+            Vec::new()
+        };
+        let traversal_roots = if diag_validate {
+            guard.recorded_traversal_roots.clone()
+        } else {
+            Vec::new()
+        };
+        let telemetry_shaders = if bvh_telemetry {
+            guard.telemetry_shaders.clone()
+        } else {
+            Vec::new()
+        };
+        DirectSubmitMeta {
+            pending_rbs: guard.pending_b4g4r4a4_readbacks.clone(),
+            pending_uma_copies: guard.pending_uma_copies.clone(),
+            pending_query_resolves: guard.pending_query_resolves.clone(),
+            pending_bop_writes: guard.pending_bop_writes.clone(),
+            has_split_compute_segments: guard.has_split_compute_segments,
+            has_scratch: !guard.scratch_buffers.is_empty()
+                || !guard.inline_upload_blocks.is_empty(),
+            has_pending_va_table_uploads: !guard.pending_va_table_uploads.is_empty(),
+            has_recorded_rt_timestamps: !guard.recorded_rt_timestamps.is_empty(),
+            has_diag_psb_uma_admitted,
+            mutating_shadow_subranges,
+            traversal_roots,
+            telemetry_shaders,
+        }
+    }
+
+    /// Perform all post-submit state transitions, scratch ticket tracking, VA-table upload
+    /// publication, RT timestamp commit/release, and optional diagnostic snapshots for the direct
+    /// timeline submission path under a single `recording` mutex lock.
+    ///
+    /// When `was_replayed` is `true` and `discard_now` is `false` (mixed direct + replayed batch),
+    /// recorded `pending_va_table_uploads` are left in place so callers can run
+    /// [`Self::discard_recorded_uploads_after_replay`] after every non-replayed list has
+    /// committed.
+    pub(crate) fn finish_direct_list_after_submit(
+        &self,
+        reaper: &Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+        was_replayed: bool,
+        discard_now: bool,
+        capture_frame_inspect: bool,
+        capture_last_rtv0: bool,
+    ) -> DirectPostSubmitResult {
+        let (
+            va_uploads_to_commit,
+            va_uploads_to_drop,
+            rt_timestamps,
+            frame_inspect,
+            last_drawn_rtv0,
+        ) = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            guard.transition_recording_epoch_to_submitted(reaper, ticket);
+            let rt_timestamps = std::mem::take(&mut guard.recorded_rt_timestamps);
+            let (va_uploads_to_commit, va_uploads_to_drop) = if !was_replayed {
+                (
+                    std::mem::take(&mut guard.pending_va_table_uploads),
+                    Vec::new(),
+                )
+            } else if discard_now {
+                (
+                    Vec::new(),
+                    std::mem::take(&mut guard.pending_va_table_uploads),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            for (backing, sub_opt, after) in &guard.pending_xbox_texture_transitions {
+                backing.update_tracked_state_range(*sub_opt, *after);
+            }
+            for (inner_weak, after) in &guard.pending_texture_state_transitions {
+                if let Some(inner) = inner_weak.upgrade() {
+                    inner.set_tracked_texture_state(*after);
+                }
+            }
+            if !guard.scratch_buffers.is_empty() || !guard.inline_upload_blocks.is_empty() {
+                upsert_retire_ticket(
+                    &mut guard.scratch_retire_tickets,
+                    Arc::clone(reaper),
+                    ticket,
+                );
+            }
+            let frame_inspect = if capture_frame_inspect {
+                let ops = guard.replay_log.snapshot_flat();
+                let skips = guard.local_skip_events.clone();
+                let indirects = guard.local_indirect_captures.clone();
+                let heaps = self.collect_heaps_for_ops(ops.iter(), &guard);
+                Some(FrameInspectSnapshot {
+                    ops,
+                    skips,
+                    indirects,
+                    heaps,
+                })
+            } else {
+                None
+            };
+            let last_drawn_rtv0 = if capture_last_rtv0 {
+                guard.last_drawn_rtv0.clone()
+            } else {
+                None
+            };
+            (
+                va_uploads_to_commit,
+                va_uploads_to_drop,
+                rt_timestamps,
+                frame_inspect,
+                last_drawn_rtv0,
+            )
+        };
+        drop(va_uploads_to_drop);
+        if !rt_timestamps.is_empty()
+            && let Some(collector) = self.rt_timestamps.as_ref()
+        {
+            if was_replayed {
+                collector.release_unsubmitted_slots(&rt_timestamps);
+            } else {
+                collector.commit_submitted_slots(rt_timestamps, reaper, ticket);
+            }
+        }
+        for upload in va_uploads_to_commit {
+            upload.commit_after_submit();
+        }
+        DirectPostSubmitResult {
+            frame_inspect,
+            last_drawn_rtv0,
+        }
+    }
+
     /// Re-zero the inline-header scratchpad so `[this + 0x18]` and `[this + 0x30]` stay `0`
     /// across command-list reuse.
     fn zero_inline_header_scratch(&self) {
@@ -576,6 +885,7 @@ impl CommandListState {
     /// Transition any active recording epoch pin held by this command list to the submitted queue
     /// `(reaper, ticket)` so resources retired while this list was open/unsubmitted remain
     /// protected until `ticket` completes.
+    #[cfg(test)]
     pub(crate) fn transition_recording_epoch_to_submitted(
         &self,
         reaper: &Arc<crate::queue::ScratchBufferReaper>,
@@ -596,25 +906,12 @@ impl CommandListState {
         Some(ReplayEpochPinGuard::from_pinned(Some(timeline), epoch))
     }
 
-    /// Clone all retained pipeline, heap, and root-signature `Arc` handles so a subsequent
-    /// `Reset()` cannot drop them while deferred segments remain queued.
-    pub(crate) fn snapshot_retained_handles(&self) -> RetainedCommandListHandles {
-        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        RetainedCommandListHandles {
-            _cbv_srv_uav_heaps: guard.retained_cbv_srv_uav_heaps.clone(),
-            _compute_pipelines: guard.retained_compute_pipelines.clone(),
-            _graphics_pipelines: guard.retained_graphics_pipelines.clone(),
-            _mesh_pipelines: guard.retained_mesh_pipelines.clone(),
-            _descriptor_heaps: guard.retained_descriptor_heaps.clone(),
-            _root_signatures: guard.retained_root_signatures.clone(),
-        }
-    }
-
     pub(crate) fn buffer_addrs(&self) -> Arc<BufferAddressRegistry> {
         Arc::clone(&self.buffer_addrs)
     }
 
     /// Register an in-flight deferred submission and return the current `reset_gen`.
+    #[cfg(test)]
     pub(crate) fn begin_deferred_submission(&self) -> u64 {
         let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         guard.deferred_in_flight = guard.deferred_in_flight.saturating_add(1);
@@ -796,6 +1093,7 @@ impl CommandListState {
 
     /// Return whether this command list split one or more `Compute` segments after reaching
     /// [`COMPUTE_SEGMENT_MAX_DISPATCHES`].
+    #[cfg(test)]
     pub(crate) fn has_split_compute_segments(&self) -> bool {
         self.recording
             .lock()
@@ -804,6 +1102,7 @@ impl CommandListState {
     }
 
     /// Return whether any segment in this command list holds a `PendingValueWait`.
+    #[cfg(test)]
     pub(crate) fn has_value_waits(&self) -> bool {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         guard.has_value_sync && guard.segments.iter().any(|s| !s.value_waits.is_empty())
@@ -880,45 +1179,12 @@ impl CommandListState {
         )
     }
 
-    /// Snapshot Xbox placed texture state transitions without mutating tracked state yet.
-    pub(crate) fn snapshot_xbox_texture_transitions(
-        &self,
-    ) -> Vec<(
-        Arc<crate::resource::XboxTextureGuestBacking>,
-        Option<u32>,
-        gantry_host_api::resource::ResourceState,
-    )> {
-        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        guard.pending_xbox_texture_transitions.clone()
-    }
-
-    /// Snapshot per-resource subresource-0 texture state transitions without mutating state yet.
-    pub(crate) fn snapshot_texture_state_transitions(
-        &self,
-    ) -> Vec<(
-        Weak<ResourceInner>,
-        gantry_host_api::resource::ResourceState,
-    )> {
-        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        guard.pending_texture_state_transitions.clone()
-    }
-
     /// Return whether this command list holds temporary scratch buffers or slot-148 inline upload
     /// blocks requiring timeline-fence retirement after queue submission.
+    #[cfg(test)]
     pub(crate) fn has_scratch_buffers(&self) -> bool {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         !guard.scratch_buffers.is_empty() || !guard.inline_upload_blocks.is_empty()
-    }
-
-    /// Return whether this command list carries uncommitted device-local VA->BDA table uploads
-    /// awaiting publication after `HostGpu::submit` succeeds (`#933` / `#934`).
-    pub(crate) fn has_pending_va_table_uploads(&self) -> bool {
-        !self
-            .recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pending_va_table_uploads
-            .is_empty()
     }
 
     /// Publish all recorded device-local VA->BDA table uploads after `HostGpu::submit` succeeds.
@@ -964,17 +1230,6 @@ impl CommandListState {
         }
     }
 
-    /// Return whether this command list carries recorded internal RT GPU timestamp slots
-    /// awaiting submission fence tracking (`#937`).
-    pub(crate) fn has_recorded_rt_timestamps(&self) -> bool {
-        !self
-            .recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .recorded_rt_timestamps
-            .is_empty()
-    }
-
     #[cfg(test)]
     pub(crate) fn inject_rt_timestamp_submitted_without_tickets_for_test(&self, slot_index: u32) {
         let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
@@ -995,39 +1250,10 @@ impl CommandListState {
             .len()
     }
 
-    /// Transition recorded RT GPU timestamp slots into `InFlight` tied to `(reaper, ticket)`
-    /// strictly AFTER `HostGpu::submit` succeeds.
-    /// Free the slots recorded into this list when only a replay of it was submitted: they are
-    /// never executed.
-    pub(crate) fn release_unexecuted_rt_timestamps(&self) {
-        let recorded = {
-            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut guard.recorded_rt_timestamps)
-        };
-        if let Some(collector) = self.rt_timestamps.as_ref() {
-            collector.release_unsubmitted_slots(&recorded);
-        }
-    }
-
-    pub(crate) fn commit_rt_timestamps_for_submit(
-        &self,
-        reaper: &Arc<crate::queue::ScratchBufferReaper>,
-        ticket: u64,
-    ) {
-        let recorded: Vec<crate::rt_control::RecordedRtTimestamp> = {
-            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut guard.recorded_rt_timestamps)
-        };
-        if !recorded.is_empty()
-            && let Some(collector) = self.rt_timestamps.as_ref()
-        {
-            collector.commit_submitted_slots(recorded, reaper, ticket);
-        }
-    }
-
     /// Record that this command list's current scratch buffers or inline upload blocks were
     /// submitted on `reaper`'s queue at monotonic timeline `ticket`. Repeated submissions on the
     /// same queue advance `ticket` in place to the latest submission.
+    #[cfg(test)]
     pub(crate) fn record_scratch_retire(
         &self,
         reaper: Arc<crate::queue::ScratchBufferReaper>,
@@ -1096,14 +1322,6 @@ impl CommandListState {
                     depth: 1,
                 },
             });
-    }
-
-    /// Snapshot any pending texture-to-buffer `DXGI_FORMAT_B4G4R4A4_UNORM` readback repacks
-    /// recorded on this command list so resubmission enqueues them per submission without
-    /// blocking `ExecuteCommandLists`.
-    pub(crate) fn snapshot_pending_b4g4r4a4_readbacks(&self) -> Vec<PendingB4g4r4a4Readback> {
-        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        guard.pending_b4g4r4a4_readbacks.clone()
     }
 
     /// Apply recorded Xbox placed texture state transitions after `HostGpu::submit` succeeds.
@@ -1206,34 +1424,7 @@ impl CommandListState {
             return None;
         }
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        let mut ids = std::collections::HashSet::new();
-        for heap in &guard.retained_descriptor_heaps {
-            ids.insert(heap.id());
-        }
-        for heap in &guard.descriptor_heaps {
-            ids.insert(heap.id());
-        }
-        for heap in &guard.retained_cbv_srv_uav_heaps {
-            if let Some(id) = heap.host_heap_id() {
-                ids.insert(id);
-            }
-        }
-        if let Some(heap) = guard.bound_cbv_srv_uav_heap.as_ref()
-            && let Some(id) = heap.host_heap_id()
-        {
-            ids.insert(id);
-        }
-        for bound in guard.compute_root.tables.values() {
-            if let Some(id) = bound.heap.host_heap_id() {
-                ids.insert(id);
-            }
-        }
-        for bound in guard.graphics_root.tables.values() {
-            if let Some(id) = bound.heap.host_heap_id() {
-                ids.insert(id);
-            }
-        }
-        (!ids.is_empty()).then_some(ids)
+        Self::collect_bound_shader_visible_heap_ids_locked(&guard)
     }
 
     /// Snapshot every unique shader-visible `CBV_SRV_UAV` [`HeapEntry`] referenced by this
@@ -1270,6 +1461,7 @@ impl CommandListState {
 
     /// Snapshot pending bottom-of-pipe guest-memory writes so closed command-list resubmission
     /// re-triggers them after each execution completes on the GPU.
+    #[cfg(test)]
     pub(crate) fn snapshot_pending_bop_writes(&self) -> Vec<PendingBottomOfPipeWrite> {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         guard.pending_bop_writes.clone()
@@ -1351,29 +1543,8 @@ impl CommandListState {
             })
     }
 
-    /// Whether any draw/dispatch recorded since the last `Reset` was admitted via
-    /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` (`#1009`).
-    pub(crate) fn has_diag_psb_uma_admitted(&self) -> bool {
-        self.recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .diag_psb_uma_admitted_in_list
-    }
-
-    /// Snapshot the per-command-list bounded mutating shadow subranges recorded since the last
-    /// `Reset` (`ClearState` keeps already-recorded dispatches) while `NYXIA_RT_DIAG_VALIDATE`
-    /// was enabled (`#1016`).
-    pub(crate) fn snapshot_recorded_mutating_shadow_subranges(
-        &self,
-    ) -> Vec<MutatingShadowSubrange> {
-        self.recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .recorded_mutating_shadow_subranges
-            .clone()
-    }
-
     /// Instrumented shaders dispatched by this list (`NYXIA_RT_BVH_TELEMETRY=1`).
+    #[cfg(test)]
     pub(crate) fn telemetry_shaders(&self) -> Vec<crate::rt_control::TelemetryShader> {
         self.recording
             .lock()
@@ -1385,6 +1556,7 @@ impl CommandListState {
     /// Snapshot candidate TLAS root guest VAs harvested from active BVH software traversal
     /// dispatches on this command list since creation or last `Reset` (`ClearState` keeps
     /// already-recorded dispatches) (`#1067`).
+    #[cfg(test)]
     pub(crate) fn snapshot_recorded_traversal_roots(&self) -> Vec<u64> {
         self.recording
             .lock()

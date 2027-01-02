@@ -976,6 +976,17 @@ impl ValueSyncScheduler {
             Single(Box<QueuedWork>),
             SegmentBatch(Vec<DeferredSegment>),
         }
+        let mut post_drain_queues: Vec<(usize, QueueSubmitContext, Arc<ScratchBufferReaper>)> =
+            Vec::new();
+        let mut record_post_drain =
+            |submitted: Option<(QueueSubmitContext, Arc<ScratchBufferReaper>)>| {
+                if let Some((ctx, reaper)) = submitted {
+                    let key = Arc::as_ptr(&reaper) as usize;
+                    if !post_drain_queues.iter().any(|(k, _, _)| *k == key) {
+                        post_drain_queues.push((key, ctx, reaper));
+                    }
+                }
+            };
         loop {
             let now = Instant::now();
             let candidate = {
@@ -1126,8 +1137,24 @@ impl ValueSyncScheduler {
                 break;
             };
             match pick {
-                DrainPick::Single(work) => execute_queued_work(*work, self),
-                DrainPick::SegmentBatch(batch) => execute_queued_segment_batch(batch, self),
+                DrainPick::Single(work) => record_post_drain(execute_queued_work(*work, self)),
+                DrainPick::SegmentBatch(batch) => {
+                    record_post_drain(execute_queued_segment_batch(batch, self));
+                }
+            }
+        }
+        // Run deferred reaping once per unique queue/tracker after draining all ready batches
+        // (preserving lock order: `drain_lock` held, outside `state`, `timeline`, and
+        // `submit_gate`).
+        let mut reaped_trackers: Vec<usize> = Vec::new();
+        for (_, ctx, reaper) in post_drain_queues {
+            reaper.reap_completed();
+            ctx.harvest_rt_timestamps();
+            let tracker_key = Arc::as_ptr(&ctx.upload_tracker) as usize;
+            if !reaped_trackers.contains(&tracker_key) {
+                reaped_trackers.push(tracker_key);
+                ctx.upload_tracker.reap_deferred(&*ctx.host);
+                ctx.upload_tracker.evict_idle_inline_textures(&ctx.host);
             }
         }
     }
@@ -1179,7 +1206,10 @@ impl ValueSyncScheduler {
     }
 }
 
-fn execute_queued_work(work: QueuedWork, scheduler: &ValueSyncScheduler) {
+fn execute_queued_work(
+    work: QueuedWork,
+    scheduler: &ValueSyncScheduler,
+) -> Option<(QueueSubmitContext, Arc<ScratchBufferReaper>)> {
     match work.kind {
         QueuedWorkKind::Segment(seg) => execute_queued_segment_batch(vec![seg], scheduler),
         QueuedWorkKind::Signal {
@@ -1188,6 +1218,7 @@ fn execute_queued_work(work: QueuedWork, scheduler: &ValueSyncScheduler) {
             value,
         } => {
             execute_queued_signal(&queue_ctx, &fence, value);
+            None
         }
         QueuedWorkKind::Wait {
             queue_ctx,
@@ -1195,11 +1226,15 @@ fn execute_queued_work(work: QueuedWork, scheduler: &ValueSyncScheduler) {
             value,
         } => {
             execute_queued_wait(&queue_ctx, &fence, value);
+            None
         }
     }
 }
 
-fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSyncScheduler) {
+fn execute_queued_segment_batch(
+    batch: Vec<DeferredSegment>,
+    scheduler: &ValueSyncScheduler,
+) -> Option<(QueueSubmitContext, Arc<ScratchBufferReaper>)> {
     let mut entries: Vec<(DeferredSegment, CommandListId)> = Vec::with_capacity(batch.len());
     for mut seg in batch {
         if let Some(cmd_id) = seg.cmd_id.take() {
@@ -1207,14 +1242,14 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
         }
     }
     let Some(first) = entries.first() else {
-        return;
+        return None;
     };
     let ctx = first.0.queue_ctx.clone();
     if ctx.quiet_exit() {
         for (_, seg_cmd) in &entries {
             ctx.host.destroy_command_list(*seg_cmd);
         }
-        return;
+        return None;
     }
 
     // Acquire a distinct pooled barrier command list immediately before each segment that carried
@@ -1296,13 +1331,13 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
 
     // Count unique lists in this batch for diagnostics and to know accurately which lists will
     // reach `remaining_segments == 0` when this batch submits.
-    let mut shared_counts: Vec<(usize, usize)> = Vec::new();
+    let mut shared_counts: Vec<(usize, &SharedListSubmissionMeta, usize)> = Vec::new();
     for (seg, _) in &entries {
         let ptr = Arc::as_ptr(&seg.shared) as usize;
-        if let Some((_, count)) = shared_counts.iter_mut().find(|(p, _)| *p == ptr) {
+        if let Some((_, _, count)) = shared_counts.iter_mut().find(|(p, _, _)| *p == ptr) {
             *count += 1;
         } else {
-            shared_counts.push((ptr, 1));
+            shared_counts.push((ptr, &seg.shared, 1));
         }
     }
     let batch_list_count = shared_counts.len() as u32;
@@ -1341,7 +1376,7 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
                     Some(true),
                     &error,
                 );
-                return;
+                return None;
             }
         }
     }
@@ -1353,7 +1388,7 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
             true,
             Some(super::CmdlistTicket::Ready),
         );
-        return;
+        return None;
     };
     if tl.reaper.is_failed() {
         drop(tl_guard);
@@ -1368,47 +1403,32 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
             Some(true),
             &GpuError::DeviceLost,
         );
-        return;
+        return None;
     }
 
-    let mut checked_shared: Vec<usize> = Vec::new();
     let mut may_need_worker = entries.iter().any(|(seg, _)| !seg.bop_writes.is_empty());
     if !may_need_worker {
-        for (seg, _) in &entries {
-            let ptr = Arc::as_ptr(&seg.shared) as usize;
-            if checked_shared.contains(&ptr) {
-                continue;
-            }
-            checked_shared.push(ptr);
-            let batch_count = shared_counts
-                .iter()
-                .find(|(p, _)| *p == ptr)
-                .map_or(0, |&(_, c)| c);
-            let completes_list =
-                batch_count >= seg.shared.remaining_segments.load(Ordering::Acquire);
+        for &(_, shared, batch_count) in &shared_counts {
+            let completes_list = batch_count >= shared.remaining_segments.load(Ordering::Acquire);
             if !completes_list {
                 continue;
             }
-            let may_need_deferred_retire = seg
-                .shared
+            let may_need_deferred_retire = shared
                 .cl_for_epoch_and_scratch
                 .as_ref()
                 .is_some_and(|cl| cl.state.has_deferred_reset_buffers_for_worker());
             if may_need_deferred_retire
-                || !seg
-                    .shared
+                || !shared
                     .pending_rbs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .is_empty()
-                || !seg
-                    .shared
+                || !shared
                     .pending_uma_copies
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .is_empty()
-                || !seg
-                    .shared
+                || !shared
                     .pending_query_resolves
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1440,7 +1460,7 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
                     Some(true),
                     &error,
                 );
-                return;
+                return None;
             }
         }
     }
@@ -1541,10 +1561,6 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
                 ret.extra_tickets.push((Arc::clone(&reaper), ticket));
                 ret.wait_and_retire_sync(&ctx.host);
             }
-            reaper.reap_completed();
-            ctx.harvest_rt_timestamps();
-            ctx.upload_tracker.reap_deferred(&*ctx.host);
-            ctx.upload_tracker.evict_idle_inline_textures(&ctx.host);
             crate::trace::record_completed_gpu_submission();
             trace_queue_submit_ok(
                 QueueDiagOperation::ExecuteCommandLists,
@@ -1553,6 +1569,7 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
                 id_count,
                 None,
             );
+            Some((ctx, reaper))
         }
         Err(error) => {
             if matches!(error, GpuError::DeviceLost) {
@@ -1573,6 +1590,7 @@ fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSy
                 Some(true),
                 &error,
             );
+            None
         }
     }
 }
