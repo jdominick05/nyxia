@@ -1384,12 +1384,7 @@ mod tests {
         assert_eq!(entry.last_reconciled_shadow_gen(), 0);
         assert!(entry.has_shadow_patched_slots());
         assert_eq!(
-            entry
-                .buffer_bda_slots
-                .read()
-                .unwrap()
-                .get(&bda)
-                .map(|s| s.iter().collect::<Vec<_>>()),
+            entry.buffer_bda_slots.read().unwrap().bucket_slots(bda),
             Some(vec![0u32])
         );
         assert_eq!(entry.get_buffer_view_meta(0), Some(buf_meta));
@@ -1428,12 +1423,7 @@ mod tests {
         );
         assert_eq!(entry.get_uav_subresource(1), Some(uav_sub));
         assert_eq!(
-            entry
-                .buffer_bda_slots
-                .read()
-                .unwrap()
-                .get(&bda)
-                .map(|s| s.iter().collect::<Vec<_>>()),
+            entry.buffer_bda_slots.read().unwrap().bucket_slots(bda),
             Some(vec![0u32])
         );
         assert_eq!(entry.get_buffer_view_meta(0), Some(buf_meta));
@@ -1467,14 +1457,13 @@ mod tests {
             &mut scratch,
         );
         assert_eq!(entry.get_buffer_view_meta(0), None);
-        assert!(!entry.buffer_bda_slots.read().unwrap().contains_key(&bda));
+        assert!(!entry.buffer_bda_slots.read().unwrap().contains_slot(bda, 0));
         assert_eq!(
             entry
                 .buffer_bda_slots
                 .read()
                 .unwrap()
-                .get(&(bda + 128))
-                .map(|s| s.iter().collect::<Vec<_>>()),
+                .bucket_slots(bda + 128),
             Some(vec![1u32])
         );
         assert_eq!(entry.get_buffer_view_meta(1), Some(buf_meta_2));
@@ -1749,12 +1738,7 @@ mod tests {
         assert_eq!(committed.mirrored, (PIECE_SLOTS + 32) as u64);
         assert_eq!(committed.cleared, 32);
         assert_eq!(
-            entry
-                .buffer_bda_slots
-                .read()
-                .unwrap()
-                .get(&bda)
-                .map(super::super::storage::SlotSet::len),
+            entry.buffer_bda_slots.read().unwrap().bucket_len(bda),
             Some(PIECE_SLOTS + 32)
         );
         for slot in (PIECE_SLOTS + 32) as u32..total {

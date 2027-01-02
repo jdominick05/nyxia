@@ -2635,8 +2635,8 @@ impl DescriptorRegistry {
                     continue;
                 }
                 for &(base, end) in &valid {
-                    index.for_each_in_range(base, end, |_, slot_set| {
-                        matching.extend(slot_set);
+                    index.for_each_in_range(base, end, |slot| {
+                        matching.push(slot);
                     });
                 }
             }
@@ -2714,7 +2714,17 @@ impl DescriptorRegistry {
                     continue;
                 }
                 for &(base, end) in &valid {
-                    index.remove_range(base, end, &mut matching);
+                    index.remove_range(
+                        base,
+                        end,
+                        |s| {
+                            slots
+                                .get(s as usize)
+                                .and_then(|slot| slot_buffer_bda(*slot))
+                                .is_some_and(|bda| base <= bda && bda < end)
+                        },
+                        &mut matching,
+                    );
                 }
             }
             if matching.is_empty() {
