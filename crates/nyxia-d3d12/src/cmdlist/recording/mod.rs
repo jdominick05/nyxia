@@ -86,9 +86,9 @@ pub(super) fn trace_cmdlist_resubmit(ops: usize, empty: bool, status: &str) {
 
 /// Maximum compute dispatches recorded into one `CommandListKind::Compute` segment before
 /// splitting onto a fresh segment so chunked queue submission can insert WDDM preemption
-/// boundaries without CPU `wait_fence` stalls. Raised to 512 to reduce segment-split and
-/// `vkQueueSubmit` overhead on compute-heavy frames.
-pub(crate) const COMPUTE_SEGMENT_MAX_DISPATCHES: u32 = 512;
+/// boundaries without CPU `wait_fence` stalls. Raised to 2048 to reduce segment-split and
+/// `vkQueueSubmit2` overhead on compute-heavy frames.
+pub(crate) const COMPUTE_SEGMENT_MAX_DISPATCHES: u32 = 2048;
 
 /// Which pipeline phase was most recently bound on the active host command-list segment.
 ///
@@ -1555,8 +1555,10 @@ pub(super) struct Recording {
     pub(super) replay_log: ReplayLog,
     /// Reusable scratch buffer for assembling `ColorAttachment` slices in `ensure_pass_open`.
     pub(super) pass_colors_scratch: Vec<ColorAttachment>,
-    /// `true` when at least one `CommandListKind::Compute` segment was split via
-    /// [`Self::split_compute_segment`] since creation or the last `Reset`.
+    /// `true` when at least one `CommandListKind::Compute` segment was split for the dispatch
+    /// budget via [`Self::split_compute_segment`] since creation or the last `Reset`.
+    /// Push-constant reset splits (`stale_unbound`) leave this `false` so they do not force
+    /// dispatch-budget submission chunking across the batch.
     pub(super) has_split_compute_segments: bool,
     /// `true` once a `Write32/64BitValueBottomOfPipeX` was recorded on the active segment and no
     /// subsequent GPU work or `Wait*ValueX` has split onto a fresh segment yet.

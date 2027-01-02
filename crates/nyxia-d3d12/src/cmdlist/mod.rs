@@ -1103,6 +1103,13 @@ impl CommandListState {
             .has_split_compute_segments
     }
 
+    /// Force a dispatch-budget compute segment split for unit tests.
+    #[cfg(test)]
+    pub(crate) fn split_compute_segment_for_test(&self) -> Option<CommandListId> {
+        let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        rec.split_compute_segment(&*self.host)
+    }
+
     /// Return whether any segment in this command list holds a `PendingValueWait`.
     #[cfg(test)]
     pub(crate) fn has_value_waits(&self) -> bool {

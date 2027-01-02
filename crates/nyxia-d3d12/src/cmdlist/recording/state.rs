@@ -1306,6 +1306,14 @@ impl Recording {
         &mut self,
         host: &dyn HostGpu,
     ) -> Option<CommandListId> {
+        self.split_compute_segment_inner(host, true)
+    }
+
+    fn split_compute_segment_inner(
+        &mut self,
+        host: &dyn HostGpu,
+        dispatch_budget_split: bool,
+    ) -> Option<CommandListId> {
         if self.closed {
             return None;
         }
@@ -1326,7 +1334,9 @@ impl Recording {
             }
         }
         let next_id = self.ensure_segment_kind(host, CommandListKind::Compute)?;
-        self.has_split_compute_segments = true;
+        if dispatch_budget_split {
+            self.has_split_compute_segments = true;
+        }
         Some(next_id)
     }
 
@@ -1412,6 +1422,9 @@ impl Recording {
     /// segment if the current segment reached [`COMPUTE_SEGMENT_MAX_DISPATCHES`] or if any param
     /// in `zero_unbound_params` was previously written on the active segment (guaranteeing an
     /// all-zero host push-constant shadow `[0, 0, 0, 0]` under pinned Gantry `VkHost`, `#1036`).
+    ///
+    /// Only dispatch-budget overflow sets `has_split_compute_segments`; push-constant reset splits
+    /// (`stale_unbound`) open a clean segment without forcing dispatch-budget submission chunking.
     pub(in crate::cmdlist) fn ensure_compute_segment_for_dispatch_with_zero_params(
         &mut self,
         host: &dyn HostGpu,
@@ -1420,13 +1433,14 @@ impl Recording {
         let stale_unbound = zero_unbound_params
             .iter()
             .any(|p| self.segment_bound_descriptor_params.contains(p));
-        let needs_split = self.active_segment().is_some_and(|seg| {
-            seg.kind.allows_compute()
-                && !seg.ended
-                && (seg.dispatch_count >= COMPUTE_SEGMENT_MAX_DISPATCHES || stale_unbound)
-        });
-        if needs_split {
-            self.split_compute_segment(host)
+        let (active_open_compute, over_dispatch_budget) = match self.active_segment() {
+            Some(seg) if seg.kind.allows_compute() && !seg.ended => {
+                (true, seg.dispatch_count >= COMPUTE_SEGMENT_MAX_DISPATCHES)
+            }
+            _ => (false, false),
+        };
+        if over_dispatch_budget || (active_open_compute && stale_unbound) {
+            self.split_compute_segment_inner(host, over_dispatch_budget)
         } else {
             self.ensure_segment_kind(host, CommandListKind::Compute)
         }
