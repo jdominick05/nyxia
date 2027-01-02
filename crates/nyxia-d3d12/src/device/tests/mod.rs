@@ -11362,6 +11362,11 @@ fn xbox_placed_texture_alloc_info_initial_upload_map_unmap_and_barriers() {
     assert_eq!(mapped_ptr as usize, guest_nonzero.as_ptr() as usize);
     guest_nonzero[0..4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
     unsafe { ((*live_res.vtbl).unmap)(live_tex, 0, std::ptr::null()) };
+    assert!(host.ops().b2t_copies.is_empty());
+    xbox_dev
+        .state
+        .upload_tracker
+        .flush_first_uploads(&xbox_dev.state.host);
     assert_eq!(host.ops().b2t_copies.len(), 2);
     assert_eq!(host.ops().barriers[0].before, ResourceState::Common);
     assert_eq!(host.ops().barriers[0].after, ResourceState::CopyDest);
@@ -11405,6 +11410,11 @@ fn xbox_placed_texture_alloc_info_initial_upload_map_unmap_and_barriers() {
         S_OK
     );
     unsafe { ((*live_res.vtbl).unmap)(live_tex, 0, std::ptr::null()) };
+    assert!(host.ops().barriers.is_empty());
+    xbox_dev
+        .state
+        .upload_tracker
+        .flush_first_uploads(&xbox_dev.state.host);
     assert_eq!(host.ops().barriers[0].before, ResourceState::Common);
     assert_eq!(host.ops().barriers[0].after, ResourceState::CopyDest);
     assert_eq!(host.ops().barriers[2].before, ResourceState::CopyDest);
@@ -11428,6 +11438,11 @@ fn xbox_placed_texture_alloc_info_initial_upload_map_unmap_and_barriers() {
     );
     guest_nonzero[0..4].copy_from_slice(&[0x05, 0x06, 0x07, 0x08]);
     unsafe { ((*live_res.vtbl).unmap)(live_tex, 0, std::ptr::null()) };
+    assert!(host.ops().b2t_copies.is_empty());
+    xbox_dev
+        .state
+        .upload_tracker
+        .flush_first_uploads(&xbox_dev.state.host);
     assert_eq!(host.ops().b2t_copies.len(), 2);
     assert_eq!(host.ops().barriers[0].before, ResourceState::ShaderResource);
     assert_eq!(host.ops().barriers[0].after, ResourceState::CopyDest);

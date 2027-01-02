@@ -2418,13 +2418,20 @@ fn xbox_committed_texture_map_unmap_and_post_unmap_flush() {
         );
         assert_eq!(mapped_ptr as usize, addr, "{label}: Map ptr mismatch");
 
-        // Write initial pixel bytes and Unmap -> uploads initial bytes.
+        // Write initial pixel bytes and Unmap -> queues batched upload; flushing uploads initial
+        // bytes.
         let initial = [0x11u8, 0x22, 0x33, 0x44];
         unsafe { std::ptr::copy_nonoverlapping(initial.as_ptr(), mapped_ptr.cast::<u8>(), 4) };
         resource_unmap(res);
+        assert!(
+            host.copied_b2t.lock().unwrap().is_empty(),
+            "{label}: Unmap must defer upload until flush"
+        );
+        let dev = unsafe { &*(dev_ptr as *const nyxia_d3d12::device::ID3D12Device) };
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
         {
             let copies = host.copied_b2t.lock().unwrap();
-            assert_eq!(copies.len(), 1, "{label}: Unmap must upload");
+            assert_eq!(copies.len(), 1, "{label}: flush after Unmap must upload");
             assert_eq!(
                 &copies[0].1[0..4],
                 &initial,

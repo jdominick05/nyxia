@@ -3603,9 +3603,12 @@ mod uma_placed_sync_tests {
         );
         assert_eq!(mapped as usize, guest.addr());
 
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
         let initial = [0x10u8, 0x20, 0x30, 0x40];
         guest.write_bytes(0, &initial);
         unsafe { ((*res.vtbl).unmap)(res_ptr, 0, std::ptr::null()) };
+        assert!(host.copied_b2t.lock().unwrap().is_empty());
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
         {
             let copies = host.copied_b2t.lock().unwrap();
             assert_eq!(copies.len(), 1);
@@ -3615,7 +3618,6 @@ mod uma_placed_sync_tests {
         // Write updated pixels after Unmap and flush via queue submission.
         let updated = [0xFEu8, 0xED, 0xFA, 0xCE];
         guest.write_bytes(0, &updated);
-        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
         dev.state.upload_tracker.flush_all_mapped().unwrap();
         {
             let copies = host.copied_b2t.lock().unwrap();

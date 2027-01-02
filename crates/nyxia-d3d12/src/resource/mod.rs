@@ -1529,13 +1529,15 @@ impl ResourceInner {
                     } else {
                         Vec::new()
                     };
-                    if !targets.is_empty() {
+                    if !targets.is_empty()
+                        && let Err(targets) = backing.try_queue_unmap_upload(targets)
+                    {
                         let _ = backing.upload_subresources(&self.host, &targets);
                         self.current_texture_state(); // takes over what the upload did
                     }
                 }
-                // Notify unconditionally after `map_count` decrements (and any synchronous upload
-                // completes) so GPU-writable textures return to dormant and non-writable textures
+                // Notify unconditionally after `map_count` decrements (and any queued or fallback
+                // upload) so GPU-writable textures return to dormant and non-writable textures
                 // remain properly classified.
                 backing.notify_tracker_reclassify();
                 return;

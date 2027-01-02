@@ -199,6 +199,9 @@ pub(crate) struct XboxTextureGuestBacking {
     /// committed readable prefix length did not grow.
     dstorage_dirty: AtomicBool,
     tracker_binding: OnceLock<Arc<TrackerBinding>>,
+    /// Optional weak sink linking placed/committed Xbox textures back to the owning
+    /// [`super::super::UploadTracker`]'s batched first-upload queue for deferred `Unmap` uploads.
+    unmap_sink: OnceLock<super::super::upload::UnmapUploadSink>,
     destroyed: AtomicBool,
     /// Coordinates [`super::TextureUploadBatch`] recording/submission against
     /// [`Self::destroy_host_resources`] without holding any mutex across `HostGpu` calls or
@@ -284,6 +287,7 @@ impl XboxTextureGuestBacking {
             unreferred: AtomicBool::new(false),
             dstorage_dirty: AtomicBool::new(false),
             tracker_binding: OnceLock::new(),
+            unmap_sink: OnceLock::new(),
             destroyed: AtomicBool::new(false),
             batch_gate: (Mutex::new(BatchGateState::default()), Condvar::new()),
             #[cfg(test)]
@@ -427,6 +431,48 @@ impl XboxTextureGuestBacking {
             return Ok(None);
         }
         self.prepare_dirty_upload(host, true, None)
+    }
+
+    /// Attach the owning `UploadTracker`'s deferred `Unmap` batch queue (called once at
+    /// registration when the tracker is bound to a live host).
+    #[inline]
+    pub(in super::super) fn attach_unmap_sink(&self, sink: super::super::upload::UnmapUploadSink) {
+        let _ = self.unmap_sink.set(sink);
+    }
+
+    /// Queue `targets` onto the owning `UploadTracker`'s batched upload list.
+    ///
+    /// Returns `Ok(())` when the upload was queued (or skipped because the backing is already
+    /// destroyed), or `Err(targets)` when no live bound `UploadTracker` is attached so the caller
+    /// can fall back to synchronous upload.
+    pub(crate) fn try_queue_unmap_upload(
+        self: &Arc<Self>,
+        targets: Vec<usize>,
+    ) -> Result<(), Vec<usize>> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(sink) = self.unmap_sink.get() else {
+            return Err(targets);
+        };
+        sink.queue_unmap(self, targets)
+    }
+
+    /// [`Self::upload_subresources`] for a deferred `Resource::Unmap` entry on the shared batch
+    /// upload list.
+    pub(crate) fn prepare_unmap_upload(
+        self: &Arc<Self>,
+        host: &Arc<dyn HostGpu>,
+        targets: &[usize],
+        owner_resource: Option<Arc<super::super::ResourceInner>>,
+    ) -> GpuResult<Option<PreparedTextureUpload>> {
+        // The same order against `destroy_host_resources` as in `prepare_first_upload`.
+        self.first_upload
+            .store(FIRST_UPLOAD_RUNNING, Ordering::SeqCst);
+        if self.destroyed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.prepare_upload_from_subs(host, targets, None, false, owner_resource)
     }
 
     #[cfg(test)]
