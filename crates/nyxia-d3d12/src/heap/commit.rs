@@ -359,9 +359,9 @@ impl HostWrites<'_> {
             return (false, kept);
         }
         {
-            // 512 uninitialized run entries on the stack (no zero-fill memset) keep scattered
-            // pieces up to 512 runs allocation-free.
-            const STACK_BATCH_RUNS: usize = 512;
+            // 1024 uninitialized run entries on the stack (no zero-fill memset) keep scattered
+            // pieces up to 1024 runs allocation-free.
+            const STACK_BATCH_RUNS: usize = 1024;
             let mut stack_runs: [MaybeUninit<(u32, &[Descriptor])>; STACK_BATCH_RUNS] =
                 [const { MaybeUninit::uninit() }; STACK_BATCH_RUNS];
             let heap_runs: Vec<(u32, &[Descriptor])>;
@@ -902,43 +902,27 @@ fn record(
     if !scratch.uav_inserts.is_empty() {
         let mut uavs = entry.uav_subresources.write_tracked();
         let had_existing = !uavs.is_empty();
-        for &(slot, subresource) in &scratch.uav_inserts {
-            uavs.insert(slot, subresource);
-        }
-        if had_existing {
-            for &slot in &scratch.uav_remove_slots {
-                uavs.remove(&slot);
-            }
+        uavs.insert_batch(&scratch.uav_inserts);
+        if had_existing && !scratch.uav_remove_slots.is_empty() {
+            uavs.remove_batch(&scratch.uav_remove_slots);
         }
     } else if !scratch.uav_remove_slots.is_empty() && entry.has_uav_subresources() {
         let mut uavs = entry.uav_subresources.write_tracked();
-        if !uavs.is_empty() {
-            for &slot in &scratch.uav_remove_slots {
-                uavs.remove(&slot);
-            }
-        }
+        uavs.remove_batch(&scratch.uav_remove_slots);
     }
 
     if !scratch.buf_meta_inserts.is_empty() {
         let mut buffers = entry.buffer_view_meta.write_tracked();
         let had_existing = !buffers.is_empty();
-        for &(slot, meta) in &scratch.buf_meta_inserts {
-            buffers.insert(slot, meta);
-        }
+        buffers.insert_batch(&scratch.buf_meta_inserts);
         // The next shadow reconciliation has to look at the newly written slots.
         entry.clear_reconciled_shadow_gen_preserving_patched();
-        if had_existing {
-            for &slot in &scratch.buf_remove_slots {
-                buffers.remove(&slot);
-            }
+        if had_existing && !scratch.buf_remove_slots.is_empty() {
+            buffers.remove_batch(&scratch.buf_remove_slots);
         }
     } else if !scratch.buf_remove_slots.is_empty() && entry.has_buffer_view_meta() {
         let mut buffers = entry.buffer_view_meta.write_tracked();
-        if !buffers.is_empty() {
-            for &slot in &scratch.buf_remove_slots {
-                buffers.remove(&slot);
-            }
-        }
+        buffers.remove_batch(&scratch.buf_remove_slots);
     }
 
     // Store `last_synced` words last, after the mirror and every side table (`SyncedWords`).
@@ -948,12 +932,20 @@ fn record(
         let words = entry.last_synced.as_slice();
         if !words.is_empty() {
             fence(Ordering::Release);
-            for item in resolved {
+            for (idx, item) in resolved.iter().enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(next) = resolved.get(idx + SLOT_PREFETCH_AHEAD) {
+                    prefetch_word(words, next.slot);
+                }
                 if let Some(word) = words.get(item.slot as usize) {
                     synced_words::store_relaxed(word, item.packed_w1);
                 }
             }
-            for item in cleared {
+            for (idx, item) in cleared.iter().enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(next) = cleared.get(idx + SLOT_PREFETCH_AHEAD) {
+                    prefetch_word(words, next.slot);
+                }
                 if let Some(word) = words.get(item.slot as usize) {
                     synced_words::store_relaxed(word, item.judged_w1);
                 }
@@ -1099,10 +1091,12 @@ impl Target<'_> {
     /// avoids copying entries between pieces and batches contiguous runs through a single host
     /// call per piece without `scan_pool` dispatch overhead or cross-thread lock bouncing while
     /// still releasing `SlotOrder` between pieces.
-    pub(super) fn commit_all(
+    /// Commit already-sliced `resolved` and `cleared` batches (such as stack arrays for
+    /// single-slot `CopyDescriptors*` syncs) without allocating `Vec`s.
+    pub(super) fn commit_slices(
         self,
-        mut resolved: Vec<ResolvedMirrorEntry>,
-        mut cleared: Vec<ClearedTokenCandidate>,
+        resolved: &mut [ResolvedMirrorEntry],
+        cleared: &mut [ClearedTokenCandidate],
         cost: &mut DescriptorMirrorCost,
     ) -> Committed {
         if resolved.is_empty() && cleared.is_empty() {
@@ -1111,7 +1105,7 @@ impl Target<'_> {
         let mut scratch_guard = ScratchGuard::acquire();
         let scratch = scratch_guard.get_mut();
         if resolved.len() + cleared.len() <= PIECE_SLOTS {
-            return self.commit_piece(&mut resolved, &mut cleared, scratch, cost);
+            return self.commit_piece(resolved, cleared, scratch, cost);
         }
         let mut all = Committed::NOTHING;
         let mut r_idx = 0;
@@ -1129,6 +1123,15 @@ impl Target<'_> {
             c_idx += c_take;
         }
         all
+    }
+
+    pub(super) fn commit_all(
+        self,
+        mut resolved: Vec<ResolvedMirrorEntry>,
+        mut cleared: Vec<ClearedTokenCandidate>,
+        cost: &mut DescriptorMirrorCost,
+    ) -> Committed {
+        self.commit_slices(&mut resolved, &mut cleared, cost)
     }
 
     fn commit_piece(
