@@ -2,11 +2,11 @@
 
 use std::ffi::c_void;
 
-use nyxia_os::access::{USER_SPACE_END, in_user_space};
+use nyxia_os::access::{RangeAccessRegion, USER_SPACE_END, in_user_space, range_access_region};
 
-use crate::device::xbox_slots::committed::may_access;
-use crate::exports::D3D12RuntimeContext;
+use crate::exports::{D3D12RuntimeContext, VirtualAllocationQueryCallback};
 use crate::queue::D3D12XBOX_PRESENT_PLANE_PARAMETERS;
+use crate::resource::is_committed_readable_guest_range;
 
 use super::place::MAX_EXTENT;
 
@@ -89,32 +89,88 @@ impl Plane {
     }
 }
 
-/// Ask tracked guest memory, or else host mappings, whether `[address, address + len)` may be
-/// read. `None` means this host has no mapping query and the range is not tracked guest memory.
-fn access_of(address: usize, len: usize) -> Option<bool> {
-    let query =
-        D3D12RuntimeContext::current().and_then(|context| context.virtual_allocation_query.clone());
-    may_access(query.as_ref(), address, len, false)
+/// Per-call access checker for [`read_planes`] that hoists `D3D12RuntimeContext::current()` once
+/// and reuses the last enclosing OS region returned by `range_access_region` so pointers sharing a
+/// stack frame, static segment, or reserved region avoid repeated `VirtualQuery` syscalls.
+///
+/// Never persisted across calls, so host unmaps/decommits between `PresentX` calls are always
+/// observed fresh. Tracked guest memory is always queried before consulting the host region cache.
+pub(super) struct PlaneAccessCache {
+    query: Option<VirtualAllocationQueryCallback>,
+    last_host_region: Option<RangeAccessRegion>,
 }
 
-/// Whether the title's memory, or else the host's mappings, vouch for reading a range. Where
-/// neither can say, it is not read.
-fn vouched_readable(address: usize, len: usize) -> bool {
-    access_of(address, len) == Some(true)
+impl PlaneAccessCache {
+    fn new() -> Self {
+        let query = D3D12RuntimeContext::current()
+            .and_then(|context| context.virtual_allocation_query.clone());
+        Self::with_query(query)
+    }
+
+    pub(super) fn with_query(query: Option<VirtualAllocationQueryCallback>) -> Self {
+        Self {
+            query,
+            last_host_region: None,
+        }
+    }
+
+    /// Ask tracked guest memory, or else host mappings, whether `[address, address + len)` may be
+    /// read. `None` means this host has no mapping query and the range is not tracked guest memory.
+    pub(super) fn access_of(&mut self, address: usize, len: usize) -> Option<bool> {
+        if let Some(query) = self.query.as_ref()
+            && query(address).is_some()
+        {
+            return Some(is_committed_readable_guest_range(
+                query,
+                address as u64,
+                len as u64,
+            ));
+        }
+        let Some(end) = address.checked_add(len) else {
+            return Some(false);
+        };
+        if let Some(region) = self.last_host_region {
+            match region {
+                RangeAccessRegion::Accessible { base, end: r_end }
+                    if address >= base && end <= r_end =>
+                {
+                    return Some(true);
+                }
+                RangeAccessRegion::Inaccessible {
+                    span: Some((base, r_end)),
+                } if address >= base && address < r_end => {
+                    return Some(false);
+                }
+                _ => {}
+            }
+        }
+        let region = range_access_region(address, len, false)?;
+        let accessible = matches!(region, RangeAccessRegion::Accessible { .. });
+        if !matches!(region, RangeAccessRegion::Inaccessible { span: None }) {
+            self.last_host_region = Some(region);
+        }
+        Some(accessible)
+    }
+
+    /// Whether the title's memory, or else the host's mappings, vouch for reading a range. Where
+    /// neither can say, it is not read.
+    fn vouched_readable(&mut self, address: usize, len: usize) -> bool {
+        self.access_of(address, len) == Some(true)
+    }
 }
 
 /// Read a rectangle if `pointer` looks like readable memory.
 ///
 /// The meaning of the pointer is inferred, so a wrong inference must not end in an access
 /// violation: the address has to be an aligned user-space one that is vouched for as readable.
-fn read_area(pointer: *const c_void) -> PlaneArea {
+fn read_area(pointer: *const c_void, access: &mut PlaneAccessCache) -> PlaneArea {
     if pointer.is_null() {
         return PlaneArea::Null;
     }
     let len = size_of::<[i32; 4]>();
     if !pointer.addr().is_multiple_of(align_of::<i32>())
         || !in_user_space(pointer.addr(), len)
-        || !vouched_readable(pointer.addr(), len)
+        || !access.vouched_readable(pointer.addr(), len)
     {
         return PlaneArea::Unreadable;
     }
@@ -136,6 +192,7 @@ fn read_area(pointer: *const c_void) -> PlaneArea {
 /// at least one element each.
 pub(in crate::queue) unsafe fn read_planes(parameters: usize, count: u32) -> Vec<Plane> {
     let first = parameters as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS;
+    let mut access = PlaneAccessCache::new();
     (0..count as usize)
         .map(|index| {
             // SAFETY: `index < count`; `read_unaligned` tolerates any alignment.
@@ -144,7 +201,8 @@ pub(in crate::queue) unsafe fn read_planes(parameters: usize, count: u32) -> Vec
             // Refuse addresses outside user space or known not to be readable.
             let unreadable = named
                 && (!in_user_space(raw.pp_resources.addr(), size_of::<*mut c_void>())
-                    || access_of(raw.pp_resources.addr(), size_of::<*mut c_void>()) == Some(false));
+                    || access.access_of(raw.pp_resources.addr(), size_of::<*mut c_void>())
+                        == Some(false));
             let resource = if !named || unreadable {
                 std::ptr::null_mut()
             } else {
@@ -156,8 +214,8 @@ pub(in crate::queue) unsafe fn read_planes(parameters: usize, count: u32) -> Vec
                 resource_count: raw.resource_count,
                 resource,
                 unreadable,
-                source: read_area(raw.p_source_rects),
-                destination: read_area(raw.p_destination_rects),
+                source: read_area(raw.p_source_rects, &mut access),
+                destination: read_area(raw.p_destination_rects, &mut access),
                 color_space: raw.color_space,
                 reserved: raw._reserved,
             }

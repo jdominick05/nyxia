@@ -1071,3 +1071,61 @@ fn composed_pictures() {
         );
     }
 }
+
+#[test]
+fn plane_access_cache_reuses_host_region_and_respects_tracked_noaccess_guest_range() {
+    use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+    use std::sync::atomic::AtomicUsize;
+
+    let mut rects = [[0i32, 0, 100, 100], [10, 20, 30, 40]];
+    let tracked_addr = std::ptr::from_mut(&mut rects[1]) as usize;
+    let query_calls = Arc::new(AtomicUsize::new(0));
+    let query_calls_cb = Arc::clone(&query_calls);
+    // Mark `rects[1]` as tracked guest memory with PAGE_NOACCESS (0x01) even though it lies on
+    // the same readable OS stack page as `rects[0]`.
+    let query: VirtualAllocationQueryCallback = Arc::new(move |at| {
+        query_calls_cb.fetch_add(1, Ordering::Relaxed);
+        (at >= tracked_addr && at < tracked_addr + size_of::<[i32; 4]>()).then_some(
+            GuestVirtualAllocation {
+                allocation_base: tracked_addr,
+                allocation_size: size_of::<[i32; 4]>(),
+                region_base: tracked_addr,
+                region_size: size_of::<[i32; 4]>(),
+                committed: true,
+                protection: 0x01, // PAGE_NOACCESS
+                is_physical: false,
+            },
+        )
+    });
+    let no_access = NoAccessRegion::new();
+    let mut access = super::read::PlaneAccessCache::with_query(Some(query));
+    // First probe warms the host accessible region cache for the stack page.
+    assert_eq!(
+        access.access_of(
+            std::ptr::from_ref(&rects[0]) as usize,
+            size_of::<[i32; 4]>()
+        ),
+        Some(true)
+    );
+    // Second probe hits the host accessible region cache for another range on the same page.
+    assert_eq!(
+        access.access_of(
+            std::ptr::from_ref(&rects[0]) as usize,
+            size_of::<[i32; 4]>()
+        ),
+        Some(true)
+    );
+    // Tracked guest memory on that same OS page MUST still be rejected by guest page protection.
+    assert_eq!(
+        access.access_of(tracked_addr, size_of::<[i32; 4]>()),
+        Some(false)
+    );
+    // Inaccessible host region is also cached for repeated probes.
+    let bad = no_access.as_ptr() as usize;
+    assert_eq!(access.access_of(bad, size_of::<[i32; 4]>()), Some(false));
+    assert_eq!(
+        access.access_of(bad + 16, size_of::<[i32; 4]>()),
+        Some(false)
+    );
+    assert!(query_calls.load(Ordering::Relaxed) >= 5);
+}

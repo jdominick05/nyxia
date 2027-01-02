@@ -152,6 +152,14 @@ impl Pressure {
         true
     }
 
+    /// Earliest instant at which [`Self::take_check`] can next return `true`.
+    pub(super) fn next_check_at(&self) -> Option<Instant> {
+        match (self.next_pass, self.next_check) {
+            (Some(pass), Some(check)) => Some(pass.max(check)),
+            (pass, check) => pass.or(check),
+        }
+    }
+
     /// What the pass starting at `now` is to do, `None` if nothing is above the mark.
     /// `leaving_bytes` and `leaving_views` are what earlier passes retired and the GPU has not
     /// let go of yet.

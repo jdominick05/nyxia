@@ -2827,3 +2827,18 @@ fn value_sync_batches_coalesce_respecting_chunk_and_bop_limits() {
         );
     }
 }
+
+#[test]
+fn idle_evict_frame_gate_allows_boot_and_throttles_within_presented_frame() {
+    let scheduler = ValueSyncScheduler::new();
+    // Before first present (`frame == 0`), always allow idle eviction checks.
+    assert!(scheduler.should_run_idle_evict_for_frame(0));
+    assert!(scheduler.should_run_idle_evict_for_frame(0));
+    // Once presenting (`frame > 0`), run at most once per distinct frame ordinal.
+    assert!(scheduler.should_run_idle_evict_for_frame(1));
+    assert!(!scheduler.should_run_idle_evict_for_frame(1));
+    assert!(!scheduler.should_run_idle_evict_for_frame(1));
+    assert!(scheduler.should_run_idle_evict_for_frame(2));
+    assert!(!scheduler.should_run_idle_evict_for_frame(2));
+    assert!(scheduler.should_run_idle_evict_for_frame(0));
+}

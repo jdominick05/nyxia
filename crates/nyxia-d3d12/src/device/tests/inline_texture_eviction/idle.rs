@@ -567,4 +567,32 @@ fn routine_reap_respects_time_budget_and_cap_while_unbounded_drains_all() {
         crate::device::resources::InlineTextureCache::max_routine_reaped_per_call(),
         32
     );
+    assert!(
+        !cache.has_pending_retired_hint(),
+        "empty pending queue must clear lock-free hint"
+    );
+}
+
+#[test]
+fn pending_retired_hint_tracks_retire_and_reap_lifecycle() {
+    let f = fixture();
+    let cache = &f.dev.state.xbox_inline_textures;
+    assert!(!cache.has_pending_retired_hint());
+    assert_eq!(cache.reap_completed(&*f.host), 0);
+
+    let start = Instant::now();
+    f.bind(0, 0);
+    f.overwrite(0);
+    assert_eq!(f.pass(start), Some(0));
+    assert!(!cache.has_pending_retired_hint());
+
+    let epoch = f.dev.state.device_timeline.pin_recording_epoch();
+    assert_eq!(f.pass(after(start, 61)), Some(1));
+    assert!(cache.has_pending_retired_hint());
+    assert_eq!(cache.reap_completed(&*f.host), 0);
+    assert!(cache.has_pending_retired_hint());
+
+    f.dev.state.device_timeline.release_recording_epoch(epoch);
+    assert_eq!(cache.reap_completed(&*f.host), 1);
+    assert!(!cache.has_pending_retired_hint());
 }

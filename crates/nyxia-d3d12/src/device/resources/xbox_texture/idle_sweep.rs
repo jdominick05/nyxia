@@ -188,6 +188,21 @@ impl InlineTextureCache {
         self.use_gate.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn evict_ns(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.evict_epoch)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
+    }
+
+    fn update_next_evict_poll(&self, next_pass: Instant, pressure_at: Option<Instant>) {
+        let earliest = match pressure_at {
+            Some(at) => next_pass.min(at),
+            None => next_pass,
+        };
+        self.next_evict_poll_ns
+            .store(self.evict_ns(earliest), Ordering::Release);
+    }
+
     /// Start an idle pass on its own thread if one is due. Must not be called while holding
     /// [`Self::use_guard`].
     pub(crate) fn evict_idle(
@@ -195,12 +210,29 @@ impl InlineTextureCache {
         host: &Arc<dyn HostGpu>,
         upload_tracker: &Arc<UploadTracker>,
     ) -> Option<JoinHandle<()>> {
-        let mut next_pass = self.next_idle_pass.try_lock().ok()?;
         let now = Instant::now();
-        if now < *next_pass && !self.budget_asks(&**host, now) {
+        if self.evict_ns(now) < self.next_evict_poll_ns.load(Ordering::Acquire) {
             return None;
         }
-        self.start_pass(&mut next_pass, now, host, upload_tracker)
+        let mut next_pass = self.next_idle_pass.try_lock().ok()?;
+        if now < *next_pass {
+            let (asks, next_check) = {
+                let mut pressure = self.pressure();
+                let check = pressure.take_check(now);
+                (check, pressure.next_check_at())
+            };
+            if !(asks && self.overshoot(&**host).any()) {
+                self.update_next_evict_poll(*next_pass, next_check);
+                return None;
+            }
+            let handle = self.start_pass(&mut next_pass, now, host, upload_tracker);
+            self.update_next_evict_poll(*next_pass, next_check);
+            return handle;
+        }
+        let handle = self.start_pass(&mut next_pass, now, host, upload_tracker);
+        let pressure_next = self.pressure().next_check_at();
+        self.update_next_evict_poll(*next_pass, pressure_next);
+        handle
     }
 
     /// Start a pass if the budget asks for one now; nothing where the host reports none. For
@@ -445,6 +477,12 @@ impl InlineTextureCache {
             .next_idle_pass
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        self.next_evict_poll_ns.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_retired_hint(&self) -> bool {
+        self.has_pending_retired.load(Ordering::Acquire)
     }
 
     /// Keep every pass from running until the guard is dropped.
