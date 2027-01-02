@@ -99,7 +99,7 @@ impl BufferAddressRegistry {
     /// search, and whether the newest was found through the backing address. An address that no
     /// placed buffer covers as it stands is looked for through its backing address.
     pub(crate) fn placed_remaining(&self, gpu_va: u64) -> (Option<(u64, bool)>, Option<u64>) {
-        if gpu_va == 0 {
+        if gpu_va == 0 || !self.has_placed_extents.load(Ordering::Acquire) {
             return (None, None);
         }
         let find = |address| {

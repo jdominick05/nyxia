@@ -56,7 +56,7 @@ use gantry_host_api::{
     TextureViewId,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::queries::PendingQueryResolve;
@@ -1628,6 +1628,10 @@ pub(super) struct Recording {
     /// across `Close` and released on `Reset`, `Drop`, or transitioned to a submitted queue ticket
     /// in `ExecuteCommandLists`.
     pub(super) recording_epoch: Option<u64>,
+    /// Mirrors `recording_epoch.is_some()` for lock-free fast-path checks in `EpochForLookup::take`.
+    /// Always set with `Ordering::Release` strictly after pinning (and its `SeqCst` fence) and
+    /// cleared with `Ordering::Release` strictly before releasing/transitioning the epoch.
+    pub(super) has_recording_epoch: Arc<AtomicBool>,
     pub(super) bound_rtvs: Vec<TextureViewId>,
     pub(super) bound_rtv0_dims: Option<(u32, u32)>,
     /// What the bound targets share, when the first is larger than that.

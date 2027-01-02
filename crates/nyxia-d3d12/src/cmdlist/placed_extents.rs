@@ -31,7 +31,7 @@ pub(super) struct PlacedBufferExtentInner {
 impl PlacedBufferExtentInner {
     /// The bytes left from `address` in the newest extent over it, and in the longest one.
     pub(super) fn newest_and_longest(&self, address: u64) -> Option<(u64, u64)> {
-        if address == 0 {
+        if address == 0 || (self.small_max_size == 0 && self.large.len() == 0) {
             return None;
         }
         let mut newest: Option<(u64, u64)> = None;

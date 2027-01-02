@@ -272,10 +272,14 @@ impl Recording {
             // `ResourceInner::drop` so a following `SeqCst` load of a slab's eviction flag cannot
             // miss an eviction that failed to observe this active epoch (x86-64 and ARM64).
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            self.has_recording_epoch
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
     pub(in crate::cmdlist) fn release_recording_epoch(&mut self) {
+        self.has_recording_epoch
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Some(epoch) = self.recording_epoch.take()
             && let Some(ref timeline) = self.device_timeline
         {
@@ -288,6 +292,8 @@ impl Recording {
         reaper: &Arc<crate::queue::ScratchBufferReaper>,
         ticket: u64,
     ) {
+        self.has_recording_epoch
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Some(epoch) = self.recording_epoch.take()
             && let Some(ref timeline) = self.device_timeline
         {
