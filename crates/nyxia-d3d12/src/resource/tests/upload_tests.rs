@@ -799,6 +799,112 @@ fn active_host_import_exclude_range_blocks_and_clamps_without_reporting_live_imp
 }
 
 #[test]
+fn active_host_import_exclude_non_overlapping_ranges_splits_around_live_imports() {
+    const CHUNK: usize = nyxia_os::ALLOCATION_GRANULARITY;
+    let reg = ActiveHostImportRegistry::default();
+    let base = 0x200_0000usize;
+
+    // Invalid inputs return no guards.
+    assert!(reg.exclude_non_overlapping_ranges(0, CHUNK).is_empty());
+    assert!(reg.exclude_non_overlapping_ranges(base, 0).is_empty());
+    assert!(
+        reg.exclude_non_overlapping_ranges(usize::MAX - 8, 64)
+            .is_empty()
+    );
+
+    // Empty registry excludes the full outward-aligned chunk range.
+    let all = reg.exclude_non_overlapping_ranges(base + 16, 2 * CHUNK);
+    let spans: Vec<_> = all.iter().map(NoImportRangeGuard::range).collect();
+    assert_eq!(spans, vec![(base, base + 3 * CHUNK)]);
+    drop(all);
+
+    // Imports strictly outside `[req_start, req_end)` (including adjacent) leave full range.
+    let _before = reg.try_reserve(base - CHUNK, CHUNK).expect("before");
+    let _after = reg.try_reserve(base + 5 * CHUNK, CHUNK).expect("after");
+    let full = reg.exclude_non_overlapping_ranges(base, 5 * CHUNK);
+    assert_eq!(
+        full.iter()
+            .map(NoImportRangeGuard::range)
+            .collect::<Vec<_>>(),
+        vec![(base, base + 5 * CHUNK)]
+    );
+    drop(full);
+    drop((_before, _after));
+
+    // Leading mid-chunk import skips chunk 0; middle import spanning chunk 2-3 boundary skips
+    // chunks 2 and 3; trailing mid-chunk import in chunk 4 skips chunk 4 -> only chunk 1 excluded.
+    let lead = reg.try_reserve(base + 32, 64).expect("lead");
+    let mid = reg.try_reserve(base + 2 * CHUNK + 16, CHUNK).expect("mid");
+    let trail = reg.try_reserve(base + 4 * CHUNK + 128, 64).expect("trail");
+    let guards = reg.exclude_non_overlapping_ranges(base, 5 * CHUNK);
+    assert_eq!(
+        guards
+            .iter()
+            .map(NoImportRangeGuard::range)
+            .collect::<Vec<_>>(),
+        vec![(base + CHUNK, base + 2 * CHUNK)]
+    );
+    assert!(reg.overlaps_excluded(base + CHUNK, CHUNK));
+    assert!(!reg.overlaps_excluded(base, CHUNK));
+    assert!(!reg.overlaps_excluded(base + 2 * CHUNK, 3 * CHUNK));
+    drop((guards, lead, mid, trail));
+
+    // Two imports inside the same chunk plus an adjacent-chunk import produce clean gaps only.
+    let s1 = reg.try_reserve(base + 16, 32).expect("s1");
+    let s2 = reg.try_reserve(base + 128, 64).expect("s2");
+    let s3 = reg.try_reserve(base + CHUNK, CHUNK).expect("s3");
+    let s4 = reg.try_reserve(base + 3 * CHUNK, CHUNK).expect("s4");
+    let guards = reg.exclude_non_overlapping_ranges(base, 5 * CHUNK);
+    assert_eq!(
+        guards
+            .iter()
+            .map(NoImportRangeGuard::range)
+            .collect::<Vec<_>>(),
+        vec![
+            (base + 2 * CHUNK, base + 3 * CHUNK),
+            (base + 4 * CHUNK, base + 5 * CHUNK),
+        ]
+    );
+    // Clamped reservation adjacent to excluded chunks succeeds cleanly without overlap.
+    let (cs, ce, clamped) = reg
+        .try_reserve_clamped(
+            base + 5 * CHUNK + 16,
+            64,
+            base + 4 * CHUNK,
+            base + 6 * CHUNK,
+            CHUNK,
+        )
+        .expect("adjacent clamped");
+    assert_eq!((cs, ce), (base + 5 * CHUNK, base + 6 * CHUNK));
+    drop(clamped);
+    // Direct reservation inside excluded gaps fails while dropping guards releases all of them.
+    assert!(reg.try_reserve(base + 2 * CHUNK, CHUNK).is_none());
+    assert!(reg.try_reserve(base + 4 * CHUNK, CHUNK).is_none());
+    drop(guards);
+    assert!(!reg.overlaps_excluded(base + 2 * CHUNK, CHUNK));
+    assert!(!reg.overlaps_excluded(base + 4 * CHUNK, CHUNK));
+    assert!(reg.try_reserve(base + 2 * CHUNK, CHUNK).is_some());
+    assert!(reg.try_reserve(base + 4 * CHUNK, CHUNK).is_some());
+    drop((s1, s2, s3, s4));
+
+    // Full coverage starting before or at `req_start` yields no guards.
+    let cover_from_before = reg
+        .try_reserve(base - CHUNK, 6 * CHUNK)
+        .expect("cover before");
+    assert!(
+        reg.exclude_non_overlapping_ranges(base, 4 * CHUNK)
+            .is_empty()
+    );
+    drop(cover_from_before);
+    let cover_exact = reg.try_reserve(base, 4 * CHUNK).expect("cover exact");
+    assert!(
+        reg.exclude_non_overlapping_ranges(base, 4 * CHUNK)
+            .is_empty()
+    );
+    drop(cover_exact);
+}
+
+#[test]
 fn aliased_host_import_resource_is_zero_copy_and_does_not_destroy_shared_buffer() {
     let state = Arc::new(Mutex::new(RecordingState::default()));
     let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));

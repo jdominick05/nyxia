@@ -19133,3 +19133,327 @@ fn placed_buffer_recreation_clears_dead_bda_range() {
     drop(d3d_heap);
     drop(dev);
 }
+
+#[cfg(windows)]
+#[test]
+fn create_placed_descriptor_heap_auto_only_preserves_placed_import_and_releases_guards() {
+    use crate::com::IID_ID3D12DESCRIPTOR_HEAP;
+    use crate::exports::{GuestMemoryPin, GuestVirtualAllocation};
+    use crate::resource::{EvictableExternalHostImport, ExternalHostImportBacking};
+    use std::sync::atomic::AtomicBool;
+
+    const CHUNK: usize = nyxia_os::ALLOCATION_GRANULARITY;
+    const HEAP_BYTES: usize = 3 * CHUNK;
+    const PAGE_READWRITE: u32 = 0x04;
+    struct DummyPin;
+    impl GuestMemoryPin for DummyPin {}
+    struct DummyPinner;
+    impl GuestMemoryPinner for DummyPinner {
+        fn pin_readable(&self, _address: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(DummyPin))
+        }
+        fn pin_writable(&self, _address: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(DummyPin))
+        }
+    }
+    struct ImportHost {
+        inner: MockHost,
+        features: Features,
+    }
+    impl HostGpu for ImportHost {
+        forward_hostgpu_rest!();
+        fn features(&self) -> &Features {
+            &self.features
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissor)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn host_memory_import_alignment(&self) -> Option<u64> {
+            Some(CHUNK as u64)
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            // `MockHost::new()` caps `max_descriptor_heap_size` at 64; clamp only the mock slot
+            // count so placed multi-chunk descriptor heaps succeed without altering host behavior.
+            let mut clamped = *desc;
+            clamped.count = clamped
+                .count
+                .min(self.inner.features().max_descriptor_heap_size);
+            self.inner.create_descriptor_heap(&clamped)
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first_slot: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first_slot, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        unsafe fn import_host_buffer(
+            &self,
+            desc: &BufferDesc,
+            _host_ptr: usize,
+        ) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+    }
+
+    nyxia_os::write_track::enable();
+    let memory = nyxia_os::default_memory();
+    let s0 = Arc::new(nyxia_os::PhysicalSection::allocate(CHUNK).expect("section 0"));
+    let s1 = Arc::new(nyxia_os::PhysicalSection::allocate(CHUNK).expect("section 1"));
+    let s2 = Arc::new(nyxia_os::PhysicalSection::allocate(CHUNK).expect("section 2"));
+    let region = memory
+        .reserve_physical_at(None, HEAP_BYTES, CHUNK)
+        .expect("reserve heap backing");
+    memory
+        .map_physical_runs(
+            &region,
+            0,
+            HEAP_BYTES,
+            &[
+                nyxia_os::PhysicalMapping {
+                    va_offset: 0,
+                    len: CHUNK,
+                    section: s0,
+                    section_offset: 0,
+                },
+                nyxia_os::PhysicalMapping {
+                    va_offset: CHUNK,
+                    len: CHUNK,
+                    section: s1,
+                    section_offset: 0,
+                },
+                nyxia_os::PhysicalMapping {
+                    va_offset: 2 * CHUNK,
+                    len: CHUNK,
+                    section: s2,
+                    section_offset: 0,
+                },
+            ],
+        )
+        .expect("map heap backing");
+    let base = region.base();
+
+    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        (addr >= base && addr < base + HEAP_BYTES).then_some(GuestVirtualAllocation {
+            allocation_base: base,
+            allocation_size: HEAP_BYTES,
+            region_base: base,
+            region_size: HEAP_BYTES,
+            committed: true,
+            protection: PAGE_READWRITE,
+            is_physical: true,
+        })
+    });
+    let inner = MockHost::new();
+    let mut features = *inner.features();
+    features.max_descriptor_heap_size = 65_536;
+    let host: Arc<dyn HostGpu> = Arc::new(ImportHost { inner, features });
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        Some(query),
+        None,
+        Some(Arc::new(DummyPinner)),
+        None,
+        DeviceOrigin::Xbox,
+    );
+    dev.state.descriptors.set_write_tracking(
+        nyxia_os::write_track::default_write_tracker(),
+        crate::heap::WriteTrackingMode::On,
+    );
+
+    // Chunk 0: auto-imported UMA slab (must be evicted).
+    let slab_buf = host
+        .create_buffer(&BufferDesc::new(CHUNK as u64, BufferUsage::CONSTANT))
+        .expect("slab buf");
+    let slab_guard = dev
+        .state
+        .active_host_imports
+        .try_reserve(base, CHUNK)
+        .expect("slab reserve");
+    let slab_evicted = dev.state.uma_importer.insert_test_slab(
+        base as u64,
+        CHUNK as u64,
+        slab_buf,
+        Box::new(DummyPin),
+        slab_guard,
+        false,
+    );
+
+    // Chunk 1: pre-existing explicit placed-buffer import (must be preserved).
+    let placed_buf = host
+        .create_buffer(&BufferDesc::new(CHUNK as u64, BufferUsage::CONSTANT))
+        .expect("placed buf");
+    let placed_guard = dev
+        .state
+        .active_host_imports
+        .try_reserve(base + CHUNK, CHUNK)
+        .expect("placed reserve");
+    let placed_evicted = Arc::new(AtomicBool::new(false));
+    let evictable: EvictableExternalHostImport =
+        Arc::new(Mutex::new(Some(ExternalHostImportBacking {
+            base: (base + CHUNK) as u64,
+            size: CHUNK as u64,
+            buf_id: placed_buf,
+            pin: Box::new(DummyPin),
+            range_guard: placed_guard,
+            evicted: Arc::clone(&placed_evicted),
+        })));
+    dev.state
+        .uma_importer
+        .register_evictable_placed_import(Arc::downgrade(&evictable));
+
+    // Create a placed shader-visible CBV/SRV/UAV descriptor heap across chunks 0..3.
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: (HEAP_BYTES / crate::heap::DESCRIPTOR_HANDLE_INCREMENT) as u32,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let (hr, heap_ptr, _, label) = create_injected_real(
+        &dev,
+        &heap_desc,
+        Some(&IID_ID3D12DESCRIPTOR_HEAP),
+        |_| {
+            Some(DescriptorPlacementExtension {
+                address: base as u64,
+                size: HEAP_BYTES as u64,
+            })
+        },
+        |_, _| true,
+    );
+    assert_eq!(hr, S_OK);
+    assert_eq!(label, "placed-cbv-srv-uav");
+    assert!(!heap_ptr.is_null());
+
+    // Auto slab was evicted and free chunks (0 and 2) are excluded; explicit placed import stays
+    // live and unexcluded, and re-acquiring it via `resolve_or_import_slab_lease` does NOT hit
+    // `import_overlap`.
+    assert!(slab_evicted.load(Ordering::SeqCst));
+    assert!(!placed_evicted.load(Ordering::SeqCst));
+    assert!(dev.state.active_host_imports.overlaps_excluded(base, CHUNK));
+    assert!(
+        !dev.state
+            .active_host_imports
+            .overlaps_excluded(base + CHUNK, CHUNK)
+    );
+    assert!(
+        dev.state
+            .active_host_imports
+            .overlaps_excluded(base + 2 * CHUNK, CHUNK)
+    );
+    let lease = dev
+        .state
+        .uma_importer
+        .resolve_or_import_slab_lease((base + CHUNK) as u64, 4096)
+        .expect("re-acquire live placed buffer without import_overlap");
+    assert_eq!(lease.buf_id, placed_buf);
+
+    // Releasing the descriptor heap drops all attached no-import guards.
+    assert_eq!(release_heap(heap_ptr), 0);
+    assert!(!dev.state.active_host_imports.overlaps_excluded(base, CHUNK));
+    assert!(
+        !dev.state
+            .active_host_imports
+            .overlaps_excluded(base + 2 * CHUNK, CHUNK)
+    );
+    drop(evictable);
+    drop(dev);
+    memory.free(region).expect("free");
+}

@@ -33,6 +33,10 @@ pub(crate) enum EvictSlabScope {
     /// (`MEM_RELEASE`, `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER`, `MEM_DECOMMIT`) so unmapping or
     /// decommitting pinned non-physical memory cleanly evicts its GPU imports first.
     All,
+    /// Evict only overlapping cached UMA auto-import slabs (both `MEM_PHYSICAL` and non-physical),
+    /// preserving all registered evictable placed-buffer imports. Used when installing descriptor
+    /// heap write-tracking no-import exclusions so pre-existing explicit placed buffers remain live.
+    AutoOnly,
 }
 
 impl UmaAutoImporter {
@@ -66,7 +70,9 @@ impl UmaAutoImporter {
     /// Under [`EvictSlabScope::PhysicalOnly`], non-physical slabs are left cached so physical
     /// remaps never disturb unrelated `VirtualAlloc` / `XMemAllocDefault` slabs. Under
     /// [`EvictSlabScope::All`], overlapping non-physical slabs are also evicted so `VirtualFree`
-    /// can safely unmap or decommit pinned regions without UAF. `GuestVaSync` fallback buffers on
+    /// can safely unmap or decommit pinned regions without UAF. Under [`EvictSlabScope::AutoOnly`],
+    /// overlapping cached UMA slabs (both physical and non-physical) are evicted while registered
+    /// evictable placed-buffer imports are left untouched. `GuestVaSync` fallback buffers on
     /// `MEM_PHYSICAL` hold only transient pins and are untouched.
     pub(crate) fn evict_overlapping_slabs_detailed(
         &self,
@@ -93,7 +99,8 @@ impl UmaAutoImporter {
                 .any(|&(start, end)| start < end && base < end && start < end_va)
         };
         let slab_overlaps_any = |slab: &ImportedUmaSlab| {
-            (scope == EvictSlabScope::All || slab.touches_physical)
+            (matches!(scope, EvictSlabScope::All | EvictSlabScope::AutoOnly)
+                || slab.touches_physical)
                 && range_overlaps_any(slab.base, slab.size)
         };
         let (evicted_slabs, evicted_placed, shadow_evict_ids, evicted_spans): (
@@ -126,7 +133,7 @@ impl UmaAutoImporter {
                 state.slabs = kept;
             }
             let mut removed_placed = Vec::new();
-            if !state.evictable_placed_imports.is_empty() {
+            if scope != EvictSlabScope::AutoOnly && !state.evictable_placed_imports.is_empty() {
                 let mut kept_placed = Vec::with_capacity(state.evictable_placed_imports.len());
                 for weak in state.evictable_placed_imports.drain(..) {
                     let Some(arc) = weak.upgrade() else {
@@ -381,5 +388,36 @@ impl UmaAutoImporter {
             .sparse_alias_clearer
             .get_or_insert_with(|| self.sparse_alias_clearer());
         Arc::downgrade(clearer)
+    }
+}
+
+#[cfg(test)]
+impl UmaAutoImporter {
+    /// Insert a synthetic cached UMA auto-import slab for unit tests covering eviction scopes.
+    pub(crate) fn insert_test_slab(
+        &self,
+        base: u64,
+        size: u64,
+        buf_id: BufferId,
+        pin: Box<dyn crate::exports::GuestMemoryPin>,
+        range_guard: crate::resource::HostImportRangeGuard,
+        touches_physical: bool,
+    ) -> Arc<AtomicBool> {
+        let evicted = Arc::new(AtomicBool::new(false));
+        let mut state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.slabs.push(ImportedUmaSlab {
+            base,
+            size,
+            buf_id,
+            pin,
+            range_guard,
+            touches_physical,
+            evicted: Arc::clone(&evicted),
+        });
+        self.buffer_addrs.insert_uma_slab(base, size, buf_id);
+        evicted
     }
 }

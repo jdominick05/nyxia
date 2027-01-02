@@ -194,29 +194,28 @@ where
     let shader_visible = d.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
     let is_shader_heap = d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         || d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-    // When write tracking is enabled on a placed shader-visible descriptor heap, bar overlapping
-    // host buffer imports and evict existing evictable imports/slabs (quiescing and destroying
-    // them strictly before their `device_hold` drops) so `write_track` can safely protect the
-    // heap pages without altering PTEs of any live external host import.
-    let no_import_guard = if let Some(backing) = placement_backing
+    // When write tracking is enabled on a placed shader-visible descriptor heap, evict only
+    // overlapping auto-imported UMA slabs first (never pre-existing explicit placed-buffer
+    // imports), then bar future host buffer imports over the non-overlapping chunk subranges so
+    // `write_track` can safely protect all free heap pages without breaking live placed buffers.
+    let no_import_guards = if let Some(backing) = placement_backing
         && shader_visible
         && is_shader_heap
         && dev.state.descriptors.tracks_writes()
-    {
-        let guard = dev
-            .state
+        && let Some((chunk_start, chunk_end)) =
+            crate::resource::ActiveHostImportRegistry::excluded_chunk_range(
+                backing.address,
+                backing.byte_len,
+            ) {
+        let _ = dev.state.uma_importer.evict_overlapping_slabs_detailed(
+            &[(chunk_start as u64, chunk_end as u64)],
+            crate::cmdlist::EvictSlabScope::AutoOnly,
+        );
+        dev.state
             .active_host_imports
-            .exclude_range(backing.address, backing.byte_len);
-        if let Some(ref g) = guard {
-            let (chunk_start, chunk_end) = g.range();
-            let _ = dev.state.uma_importer.evict_overlapping_slabs_detailed(
-                &[(chunk_start as u64, chunk_end as u64)],
-                crate::cmdlist::EvictSlabScope::All,
-            );
-        }
-        guard
+            .exclude_non_overlapping_ranges(backing.address, backing.byte_len)
     } else {
-        None
+        Vec::new()
     };
     // Which memory a heap that every submission reads in full lives in: physical memory can
     // have a second mapping, which decides whether its writes could be tracked.
@@ -375,10 +374,10 @@ where
             return (E_OUTOFMEMORY, DESCRIPTOR_HEAP_BACKING_NONE);
         }
     };
-    if let Some(guard) = no_import_guard {
+    if !no_import_guards.is_empty() {
         dev.state
             .descriptors
-            .set_no_import_guard(heap.state.heap_id, guard);
+            .set_no_import_guards(heap.state.heap_id, no_import_guards);
     }
     let hr = match riid_copy {
         Some(guid) => return_device_child(this, heap, &guid as *const GUID, pp_heap),

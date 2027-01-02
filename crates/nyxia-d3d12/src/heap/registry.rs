@@ -630,7 +630,7 @@ pub struct DescriptorRegistry {
     pub(super) write_tracking: std::sync::OnceLock<super::tracked::Tracking>,
     /// No-import exclusion guards keeping live placed shader-visible descriptor heaps off active
     /// external host imports while write tracking is enabled.
-    no_import_guards: Mutex<HashMap<u32, crate::resource::NoImportRangeGuard>>,
+    no_import_guards: Mutex<HashMap<u32, Vec<crate::resource::NoImportRangeGuard>>>,
     #[cfg(test)]
     test_counters: DescriptorWriteTestCounters,
 }
@@ -2940,13 +2940,20 @@ impl DescriptorRegistry {
             .cloned()
     }
 
-    /// Attach a [`crate::resource::NoImportRangeGuard`] to live heap `id` so it is released when
-    /// the heap is removed from the registry.
-    pub(crate) fn set_no_import_guard(&self, id: u32, guard: crate::resource::NoImportRangeGuard) {
+    /// Attach [`crate::resource::NoImportRangeGuard`]s to live heap `id` so they are released
+    /// when the heap is removed from the registry.
+    pub(crate) fn set_no_import_guards(
+        &self,
+        id: u32,
+        guards: Vec<crate::resource::NoImportRangeGuard>,
+    ) {
+        if guards.is_empty() {
+            return;
+        }
         self.no_import_guards
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(id, guard);
+            .insert(id, guards);
     }
 
     /// Remove a heap on drop.
@@ -2955,12 +2962,12 @@ impl DescriptorRegistry {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
-        let guard = self
+        let guards = self
             .no_import_guards
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);
-        drop(guard);
+        drop(guards);
     }
 }
 
