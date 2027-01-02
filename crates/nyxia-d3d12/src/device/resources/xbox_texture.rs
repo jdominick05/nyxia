@@ -314,6 +314,15 @@ pub struct InlineTextureCache {
     refresh_lock: Mutex<()>,
     /// While the thread of an idle pass destroys what the pass retired.
     pub(crate) draining: AtomicBool,
+    /// Lock-free hint mirroring `!pending_retired.is_empty() || !pending_retired_views.is_empty()`.
+    /// Always set `true` under `inner` on push/requeue and refreshed under `inner` on empty/drain
+    /// so routine empty `reap_completed` calls skip `drain_lock` and `inner` completely.
+    has_pending_retired: AtomicBool,
+    /// Monotonic anchor for lock-free `next_evict_poll_ns` gating in `evict_idle`.
+    evict_epoch: Instant,
+    /// Nanoseconds since `evict_epoch` before `evict_idle` needs to lock `next_idle_pass` or
+    /// `pressure` again (`0` forces an immediate check).
+    next_evict_poll_ns: AtomicU64,
     timeline: Arc<DeviceTimeline>,
     descriptors: Weak<DescriptorRegistry>,
     telemetry: Arc<InlineTextureResidencyTelemetry>,
@@ -352,6 +361,9 @@ impl InlineTextureCache {
             drain_lock: Mutex::new(()),
             refresh_lock: Mutex::new(()),
             draining: AtomicBool::new(false),
+            has_pending_retired: AtomicBool::new(false),
+            evict_epoch: Instant::now(),
+            next_evict_poll_ns: AtomicU64::new(0),
             timeline,
             descriptors,
             telemetry,
@@ -632,6 +644,7 @@ impl InlineTextureCache {
             armed: true,
             reaping: false,
         });
+        self.has_pending_retired.store(true, Ordering::Release);
     }
 
     /// Remove `key` from the live cache and queue it, unarmed, for destruction. Returns it with
@@ -661,6 +674,7 @@ impl InlineTextureCache {
             armed: false,
             reaping: false,
         });
+        self.has_pending_retired.store(true, Ordering::Release);
         self.telemetry
             .record_evicted(victim.estimated_bytes, purged_views);
         Some((
@@ -1204,6 +1218,7 @@ impl InlineTextureCache {
                         tickets,
                         reaping: false,
                     });
+                    self.has_pending_retired.store(true, Ordering::Release);
                 }
                 let updated_req_key = if let Some(list) =
                     inner.tracked_srv_views.get_mut(&texture_id)
@@ -1269,6 +1284,7 @@ impl InlineTextureCache {
                     tickets: post_tickets,
                     reaping: false,
                 });
+                self.has_pending_retired.store(true, Ordering::Release);
             }
         }
         committed_live
@@ -1341,6 +1357,9 @@ impl InlineTextureCache {
         defer_while_draining: bool,
         deadline: Option<Instant>,
     ) -> usize {
+        if !self.has_pending_retired.load(Ordering::Acquire) {
+            return 0;
+        }
         if defer_while_draining && self.draining.load(Ordering::Acquire) {
             return 0;
         }
@@ -1354,10 +1373,11 @@ impl InlineTextureCache {
         let mut groups: Vec<(u64, TimelineTicketSnapshot)> = Vec::new();
         let (candidates, has_pending_views): (Vec<(u64, usize)>, bool) = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if inner.quiesce_failed
-                || inner.closed
-                || (inner.pending_retired.is_empty() && inner.pending_retired_views.is_empty())
-            {
+            if inner.quiesce_failed || inner.closed {
+                return 0;
+            }
+            if inner.pending_retired.is_empty() && inner.pending_retired_views.is_empty() {
+                self.has_pending_retired.store(false, Ordering::Release);
                 return 0;
             }
             let candidates = inner
@@ -1455,7 +1475,9 @@ impl InlineTextureCache {
             if timeline_failed {
                 inner.quiesce_failed = true;
                 inner.pending_retired_views.clear();
-                (Vec::new(), std::mem::take(&mut inner.pending_retired))
+                let failed = std::mem::take(&mut inner.pending_retired);
+                self.has_pending_retired.store(false, Ordering::Release);
+                (Vec::new(), failed)
             } else if ready_ids.is_empty() {
                 return;
             } else {
@@ -1470,6 +1492,9 @@ impl InlineTextureCache {
                     } else {
                         i += 1;
                     }
+                }
+                if inner.pending_retired.is_empty() && inner.pending_retired_views.is_empty() {
+                    self.has_pending_retired.store(false, Ordering::Release);
                 }
                 (extracted, Vec::new())
             }
@@ -1513,6 +1538,7 @@ impl InlineTextureCache {
                             item.reaping = false;
                         }
                         inner.pending_retired_views.extend(deferred);
+                        self.has_pending_retired.store(true, Ordering::Release);
                         ViewDeferOutcome::Requeued
                     }
                 };
@@ -1587,7 +1613,9 @@ impl InlineTextureCache {
             if timeline_failed {
                 inner.quiesce_failed = true;
                 inner.pending_retired_views.clear();
-                (HashSet::new(), std::mem::take(&mut inner.pending_retired))
+                let failed = std::mem::take(&mut inner.pending_retired);
+                self.has_pending_retired.store(false, Ordering::Release);
+                (HashSet::new(), failed)
             } else if ready_ids.is_empty() {
                 return 0;
             } else {
@@ -1669,6 +1697,9 @@ impl InlineTextureCache {
                             i += 1;
                         }
                     }
+                    if inner.pending_retired.is_empty() && inner.pending_retired_views.is_empty() {
+                        self.has_pending_retired.store(false, Ordering::Release);
+                    }
                     (HashSet::new(), Some(extracted))
                 } else {
                     (unscrubbed, None)
@@ -1714,6 +1745,7 @@ impl InlineTextureCache {
                             item.reaping = false;
                         }
                         inner.pending_retired.extend(deferred);
+                        self.has_pending_retired.store(true, Ordering::Release);
                         DeferOutcome::Requeued
                     }
                 };
@@ -1812,6 +1844,7 @@ impl InlineTextureCache {
         }
         let pending = std::mem::take(&mut inner.pending_retired);
         let pending_views = std::mem::take(&mut inner.pending_retired_views);
+        self.has_pending_retired.store(false, Ordering::Release);
         let (pending_retired, pending_retired_views) = if inner.quiesce_failed {
             let mut failed_count = 0u64;
             let mut failed_bytes = 0u64;

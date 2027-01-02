@@ -363,16 +363,26 @@ pub(in crate::queue) struct QueueSubmitContext {
 }
 
 impl QueueSubmitContext {
-    fn acquire_sync_cmdlist(&self) -> gantry_host_api::GpuResult<CommandListId> {
-        let cached = self
-            .sync_cmd_pool
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pop();
-        if let Some(cmd) = cached {
-            return Ok(cmd);
+    fn acquire_sync_cmdlists(&self, count: usize, out: &mut Vec<CommandListId>) {
+        if count == 0 {
+            return;
         }
-        self.host.create_command_list(CommandListKind::Copy)
+        {
+            let mut pool = self.sync_cmd_pool.lock().unwrap_or_else(|p| p.into_inner());
+            while out.len() < count {
+                if let Some(cmd) = pool.pop() {
+                    out.push(cmd);
+                } else {
+                    break;
+                }
+            }
+        }
+        while out.len() < count {
+            match self.host.create_command_list(CommandListKind::Copy) {
+                Ok(cmd) => out.push(cmd),
+                Err(_) => break,
+            }
+        }
     }
 
     fn release_sync_cmdlist(&self, cmd: CommandListId, reusable: bool) {
@@ -384,6 +394,32 @@ impl QueueSubmitContext {
             }
         }
         self.host.destroy_command_list(cmd);
+    }
+
+    fn release_sync_cmdlists(&self, cmds: &[CommandListId], reusable: bool) {
+        if cmds.is_empty() {
+            return;
+        }
+        if !reusable {
+            for &cmd in cmds {
+                self.host.destroy_command_list(cmd);
+            }
+            return;
+        }
+        let mut overflow = Vec::new();
+        {
+            let mut pool = self.sync_cmd_pool.lock().unwrap_or_else(|p| p.into_inner());
+            for &cmd in cmds {
+                if pool.len() < MAX_POOLED_SYNC_CMDLISTS {
+                    pool.push(cmd);
+                } else {
+                    overflow.push(cmd);
+                }
+            }
+        }
+        for cmd in overflow {
+            self.host.destroy_command_list(cmd);
+        }
     }
 
     fn quiet_exit(&self) -> bool {
@@ -760,6 +796,10 @@ struct SchedulerState {
 /// `Write32/64BitValueBottomOfPipeX` ordering across queues on the single host queue.
 pub(crate) struct ValueSyncScheduler {
     queued_count: AtomicUsize,
+    /// Presented frame ordinal on which post-drain `evict_idle_inline_textures` last ran
+    /// (`u64::MAX` = never yet). Throttles redundant eviction checks inside the same frame while
+    /// preserving every pre-present (`frame == 0`) check.
+    last_idle_evict_frame: AtomicU64,
     drain_lock: Mutex<()>,
     state: Mutex<SchedulerState>,
     safety_valve_timeout: Duration,
@@ -781,6 +821,7 @@ impl ValueSyncScheduler {
     pub(crate) fn with_safety_valve_timeout(safety_valve_timeout: Duration) -> Self {
         Self {
             queued_count: AtomicUsize::new(0),
+            last_idle_evict_frame: AtomicU64::new(u64::MAX),
             drain_lock: Mutex::new(()),
             state: Mutex::new(SchedulerState {
                 next_seq: 1,
@@ -1037,7 +1078,6 @@ impl ValueSyncScheduler {
                 }
             };
         loop {
-            let now = Instant::now();
             let candidate = {
                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 let mut ready_qid = None;
@@ -1049,6 +1089,7 @@ impl ValueSyncScheduler {
                         break;
                     }
                 }
+                let mut emptied_qid: Option<u64> = None;
                 let pick = if let Some(qid) = ready_qid {
                     let first = st.queues.get_mut(&qid).and_then(VecDeque::pop_front);
                     match first {
@@ -1150,18 +1191,28 @@ impl ValueSyncScheduler {
                                 }
                                 batch.push(next_seg);
                             }
+                            if st.queues.get(&qid).is_some_and(VecDeque::is_empty) {
+                                emptied_qid = Some(qid);
+                            }
                             self.queued_count.fetch_sub(batch.len(), Ordering::AcqRel);
                             Some(DrainPick::SegmentBatch(batch))
                         }
                         Some(other) => {
+                            if st.queues.get(&qid).is_some_and(VecDeque::is_empty) {
+                                emptied_qid = Some(qid);
+                            }
                             self.queued_count.fetch_sub(1, Ordering::AcqRel);
                             Some(DrainPick::Single(Box::new(other)))
                         }
-                        None => None,
+                        None => {
+                            emptied_qid = Some(qid);
+                            None
+                        }
                     }
                 } else {
                     let mut forced = None;
                     if !st.queues.is_empty() {
+                        let now = Instant::now();
                         // Stamp `blocked_since` only on heads that are currently blocked at the front.
                         for fifo in st.queues.values_mut() {
                             if let Some(head) = fifo.front_mut() {
@@ -1183,6 +1234,9 @@ impl ValueSyncScheduler {
                             && let Some(fifo) = st.queues.get_mut(&qid)
                         {
                             forced = fifo.pop_front();
+                            if fifo.is_empty() {
+                                emptied_qid = Some(qid);
+                            }
                             if forced.is_some()
                                 && st.force_release_warnings < MAX_SAFETY_VALVE_WARNINGS
                             {
@@ -1199,7 +1253,9 @@ impl ValueSyncScheduler {
                     }
                     forced.map(|w| DrainPick::Single(Box::new(w)))
                 };
-                st.queues.retain(|_, fifo| !fifo.is_empty());
+                if let Some(qid) = emptied_qid {
+                    st.queues.remove(&qid);
+                }
                 pick
             };
             let Some(pick) = candidate else {
@@ -1214,18 +1270,52 @@ impl ValueSyncScheduler {
         }
         // Run deferred reaping once per unique queue/tracker after draining all ready batches
         // (preserving lock order: `drain_lock` held, outside `state`, `timeline`, and
-        // `submit_gate`).
-        let mut reaped_trackers: Vec<usize> = Vec::new();
-        for (_, ctx, reaper) in post_drain_queues {
-            reaper.reap_completed();
-            ctx.harvest_rt_timestamps();
-            let tracker_key = Arc::as_ptr(&ctx.upload_tracker) as usize;
-            if !reaped_trackers.contains(&tracker_key) {
-                reaped_trackers.push(tracker_key);
+        // `submit_gate`). Throttle post-drain `evict_idle_inline_textures` to at most once per
+        // presented frame once presenting (`frame > 0`).
+        if !post_drain_queues.is_empty() {
+            let run_idle_evict = self.should_run_idle_evict_this_frame();
+            if post_drain_queues.len() == 1 {
+                let (_, ctx, reaper) = post_drain_queues.pop().unwrap();
+                reaper.reap_completed();
+                ctx.harvest_rt_timestamps();
                 ctx.upload_tracker.reap_deferred(&*ctx.host);
-                ctx.upload_tracker.evict_idle_inline_textures(&ctx.host);
+                if run_idle_evict {
+                    ctx.upload_tracker.evict_idle_inline_textures(&ctx.host);
+                }
+            } else {
+                let mut reaped_trackers: Vec<usize> = Vec::with_capacity(post_drain_queues.len());
+                for (_, ctx, reaper) in post_drain_queues {
+                    reaper.reap_completed();
+                    ctx.harvest_rt_timestamps();
+                    let tracker_key = Arc::as_ptr(&ctx.upload_tracker) as usize;
+                    if !reaped_trackers.contains(&tracker_key) {
+                        reaped_trackers.push(tracker_key);
+                        ctx.upload_tracker.reap_deferred(&*ctx.host);
+                        if run_idle_evict {
+                            ctx.upload_tracker.evict_idle_inline_textures(&ctx.host);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    fn should_run_idle_evict_this_frame(&self) -> bool {
+        let frame = crate::trace::present_interval_ms().map_or(0, |(presents, _)| presents);
+        self.should_run_idle_evict_for_frame(frame)
+    }
+
+    pub(super) fn should_run_idle_evict_for_frame(&self, frame: u64) -> bool {
+        if frame == 0 {
+            return true;
+        }
+        let prev = self.last_idle_evict_frame.load(Ordering::Acquire);
+        if prev == frame {
+            return false;
+        }
+        self.last_idle_evict_frame
+            .compare_exchange(prev, frame, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     #[cfg(test)]
@@ -1327,14 +1417,17 @@ fn execute_queued_segment_batch(
         return None;
     }
 
-    // Acquire a distinct pooled barrier command list immediately before each segment that carried
+    // Acquire distinct pooled barrier command lists in one pool lock for segments that carried
     // value waits so prior GPU writes from producing queues are guaranteed cache-visible on the
     // host queue (never reusing one `CommandListId` twice inside a single `SubmitDesc`).
+    let mut pooled_barriers: Vec<CommandListId> = Vec::with_capacity(waited_count);
+    ctx.acquire_sync_cmdlists(waited_count, &mut pooled_barriers);
+    let mut pooled_iter = pooled_barriers.into_iter();
     let mut barrier_cmds: Vec<CommandListId> = Vec::with_capacity(waited_count);
     let mut ids: Vec<CommandListId> = Vec::with_capacity(entries.len() + waited_count);
     for (seg, seg_cmd) in &entries {
         if !seg.value_waits.is_empty()
-            && let Ok(cmd) = ctx.acquire_sync_cmdlist()
+            && let Some(cmd) = pooled_iter.next()
         {
             let rec = (|| {
                 ctx.host.begin_command_list(cmd)?;
@@ -1363,14 +1456,16 @@ fn execute_queued_segment_batch(
         }
         ids.push(*seg_cmd);
     }
+    let unused_barriers: Vec<CommandListId> = pooled_iter.collect();
+    if !unused_barriers.is_empty() {
+        ctx.release_sync_cmdlists(&unused_barriers, true);
+    }
 
     let cleanup_cmds = |barrier_cmds: &[CommandListId],
                         entries: &[(DeferredSegment, CommandListId)],
                         barriers_reusable: bool,
                         seg_ticket: Option<super::CmdlistTicket>| {
-        for &bcmd in barrier_cmds {
-            ctx.release_sync_cmdlist(bcmd, barriers_reusable);
-        }
+        ctx.release_sync_cmdlists(barrier_cmds, barriers_reusable);
         match seg_ticket {
             Some(ticket) => {
                 for &(_, seg_cmd) in entries {
