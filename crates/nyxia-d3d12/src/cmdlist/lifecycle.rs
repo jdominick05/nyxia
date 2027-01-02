@@ -34,7 +34,7 @@ pub(super) fn default_kind_for_type(ty: D3D12_COMMAND_LIST_TYPE) -> CommandListK
     match ty {
         D3D12_COMMAND_LIST_TYPE_COMPUTE => CommandListKind::Compute,
         D3D12_COMMAND_LIST_TYPE_COPY => CommandListKind::Copy,
-        _ => CommandListKind::Graphics,
+        _ => CommandListKind::Direct,
     }
 }
 
@@ -463,6 +463,8 @@ fn new_command_list_with_vtbl_and_allocator(
         graphics_root: PhaseRootState::default(),
         compute_pso: None,
         compute_pso_template_id: None,
+        host_active_phase: None,
+        host_bound_compute_pso: None,
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
         compute_pso_uses_directly_indexed_heap: true,
@@ -914,6 +916,8 @@ pub(super) unsafe fn cmd_reset_inner(
         rec.last_shadow_safe_va_table_binding = None;
         rec.bound_va_table_state = None;
         rec.segment_bound_descriptor_params.clear();
+        rec.host_active_phase = None;
+        rec.host_bound_compute_pso = None;
         rec.release_recording_epoch();
         // A refusal by the closed session still counts as a reset: the list gets the same clean
         // state, and the session refuses whatever is recorded into it.

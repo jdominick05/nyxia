@@ -874,6 +874,8 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         graphics_root: PhaseRootState::default(),
         compute_pso: None,
         compute_pso_template_id: None,
+        host_active_phase: None,
+        host_bound_compute_pso: None,
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
         compute_pso_uses_directly_indexed_heap: true,

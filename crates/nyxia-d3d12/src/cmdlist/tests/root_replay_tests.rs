@@ -606,14 +606,27 @@ fn full_replay_after_segment_pipeline_topology_root_sig_resubmit_and_inspect() {
     // SAFETY: Live command list.
     unsafe { cmd_draw_instanced(list, 3, 1, 0, 0) };
 
-    // 1. Segment switch (graphics -> compute -> graphics) must replay all graphics bindings.
+    // 1. Interleaved graphics -> compute -> graphics stays on one Direct segment with zero
+    // redundant graphics root pushes.
     env.bind_compute_all();
     // SAFETY: Live command list.
     unsafe { cmd_dispatch(list, 1, 1, 1) };
     env.clear_host_calls();
     // SAFETY: Live command list.
     unsafe { cmd_draw_instanced(list, 3, 1, 0, 0) };
-    env.assert_full_replay("after segment switch back to graphics");
+    assert!(env.host.root_constant_calls.lock().unwrap().is_empty());
+    assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
+    assert!(env.host.table_calls.lock().unwrap().is_empty());
+
+    // 1b. An actual segment split must replay all graphics bindings.
+    {
+        let mut rec = env.cl.state.recording.lock().unwrap();
+        rec.seal_segment_before_next_work = true;
+    }
+    env.clear_host_calls();
+    // SAFETY: Live command list.
+    unsafe { cmd_draw_instanced(list, 3, 1, 0, 0) };
+    env.assert_full_replay("after segment split back to graphics");
 
     // 2. Pipeline switch to a different layout must replay all bindings.
     env.clear_host_calls();
@@ -661,8 +674,13 @@ fn full_replay_after_segment_pipeline_topology_root_sig_resubmit_and_inspect() {
         assert!(rec.graphics_root.dirty.is_all());
         assert!(!rec.graphics_root.has_bindings());
     }
-    // Re-bind graphics under rs_a, draw once, change 1 constant, draw a second time, close,
-    // resubmit via `materialize_replay_segments`, and check frame-inspection heap collection.
+    // Re-bind graphics under rs_a on a fresh final segment, draw once, change 1 constant, draw a
+    // second time, close, resubmit via `materialize_replay_segments`, and check frame-inspection
+    // heap collection.
+    {
+        let mut rec = env.cl.state.recording.lock().unwrap();
+        rec.seal_segment_before_next_work = true;
+    }
     env.bind_graphics_all();
     // SAFETY: Live command list.
     unsafe {
@@ -2357,5 +2375,185 @@ fn resubmit_passthrough_and_null_root_view_replay_unchanged() {
     assert_eq!(env.host.root_descriptor_calls.lock().unwrap().len(), 2);
     for id in replayed {
         env.host_dyn.destroy_command_list(id);
+    }
+}
+
+#[test]
+fn direct_list_interleaves_graphics_and_compute_in_one_segment_without_redundant_flushes() {
+    let env = new_env();
+    let list = env.cl.as_void_ptr();
+
+    env.bind_graphics_all();
+    // SAFETY: Live command list with graphics and compute PSOs.
+    unsafe {
+        // 1. Graphics draw opens a render pass on the Direct segment.
+        cmd_draw_instanced(list, 3, 1, 0, 0);
+
+        // 2. Compute bind + dispatch must close the render pass and stay on the same Direct segment.
+        env.bind_compute_all();
+        cmd_dispatch(list, 1, 1, 1);
+
+        env.clear_host_calls();
+
+        // 3. Re-binding the SAME graphics PSO and drawing must NOT re-push descriptor tables or roots.
+        cmd_set_pipeline_state(list, env.gfx_pso_a.as_void_ptr());
+        cmd_draw_instanced(list, 3, 1, 0, 0);
+
+        // 4. Re-binding the SAME compute PSO and dispatching must NOT re-push descriptor tables or roots.
+        cmd_set_pipeline_state(list, env.cs_pso_a.as_void_ptr());
+        cmd_dispatch(list, 1, 1, 1);
+
+        assert_eq!(cmd_close(list), S_OK);
+    }
+
+    // Exactly 1 Direct host segment was created for all 4 interleaved phases.
+    assert_eq!(env.host.created_count.load(Ordering::Acquire), 1);
+    let (seg_id, seg_kind) = {
+        let rec = env.cl.state.recording.lock().unwrap();
+        assert_eq!(rec.segments.len(), 1);
+        assert_eq!(rec.segments[0].kind, CommandListKind::Direct);
+        (
+            rec.segments[0].id.expect("segment id"),
+            rec.segments[0].kind,
+        )
+    };
+    assert_eq!(seg_kind, CommandListKind::Direct);
+    assert!(env.host.table_calls.lock().unwrap().is_empty());
+    assert!(env.host.root_constant_calls.lock().unwrap().is_empty());
+    assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
+
+    // Verify the render pass closed strictly before the first dispatch.
+    let ops = env
+        .host
+        .ops
+        .lock()
+        .unwrap()
+        .get(&seg_id)
+        .cloned()
+        .unwrap_or_default();
+    let end_pass = ops
+        .iter()
+        .position(|&op| op == "end_render_pass")
+        .expect("render pass must close before compute dispatch");
+    let first_dispatch = ops
+        .iter()
+        .position(|&op| op == "dispatch")
+        .expect("first dispatch");
+    assert!(end_pass < first_dispatch);
+}
+
+#[test]
+fn dirty_graphics_root_after_compute_switches_host_phase_before_pushing_constants() {
+    let env = new_env();
+    let list = env.cl.as_void_ptr();
+    let updated: [u32; 4] = [91, 92, 93, 94];
+
+    env.bind_graphics_all();
+    // SAFETY: Live command list with graphics and compute PSOs.
+    unsafe {
+        cmd_draw_instanced(list, 3, 1, 0, 0);
+        env.bind_compute_all();
+        cmd_dispatch(list, 1, 1, 1);
+
+        // Record baseline ops length, dirty graphics root constants, and Draw WITHOUT re-calling
+        // SetPipelineState(gfx_pso_a).
+        let seg_id = env.cl.state.recording.lock().unwrap().segments[0]
+            .id
+            .expect("segment id");
+        let ops_before = env
+            .host
+            .ops
+            .lock()
+            .unwrap()
+            .get(&seg_id)
+            .map_or(0, Vec::len);
+        env.clear_host_calls();
+
+        cmd_set_graphics_root_32bit_constants(list, 0, 4, updated.as_ptr().cast(), 0);
+        cmd_draw_instanced(list, 3, 1, 0, 0);
+        assert_eq!(cmd_close(list), S_OK);
+
+        let tail = env.host.ops.lock().unwrap().get(&seg_id).unwrap()[ops_before..].to_vec();
+        let bind_gfx = tail
+            .iter()
+            .position(|&op| op == "bind_graphics_pipeline")
+            .expect("must switch active host phase back to graphics before flushing dirty roots");
+        let set_consts = tail
+            .iter()
+            .position(|&op| op == "set_root_constants")
+            .expect("dirty graphics constants must be pushed");
+        assert!(
+            bind_gfx < set_consts,
+            "bind_graphics_pipeline must precede set_root_constants: {tail:?}"
+        );
+        assert!(
+            !tail.contains(&"bind_compute_pipeline"),
+            "unexpected compute bind during graphics flush: {tail:?}"
+        );
+    }
+
+    assert_eq!(
+        *env.host.root_constant_calls.lock().unwrap(),
+        vec![(0, updated.to_vec())]
+    );
+    assert_eq!(env.host.created_count.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn compute_and_copy_lists_keep_their_kinds_and_splits_open_fresh_segments() {
+    let env = new_env();
+    let descriptors = Arc::clone(&env.dev.state.descriptors);
+    let buffer_addrs = Arc::clone(&env.dev.state.buffer_addrs);
+    let compute_cl = new_command_list(
+        Arc::clone(&env.host_dyn),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .expect("compute cmdlist");
+    let copy_cl = new_command_list(
+        Arc::clone(&env.host_dyn),
+        descriptors,
+        buffer_addrs,
+        crate::types::D3D12_COMMAND_LIST_TYPE_COPY,
+        std::ptr::null_mut(),
+    )
+    .expect("copy cmdlist");
+
+    assert_eq!(
+        compute_cl.state.recording.lock().unwrap().segments[0].kind,
+        CommandListKind::Compute
+    );
+    assert_eq!(
+        copy_cl.state.recording.lock().unwrap().segments[0].kind,
+        CommandListKind::Copy
+    );
+
+    // `split_compute_segment` on a COMPUTE list opens a fresh Compute segment.
+    {
+        let mut rec = compute_cl.state.recording.lock().unwrap();
+        let _ = rec
+            .split_compute_segment(&*env.host_dyn)
+            .expect("split compute");
+        assert_eq!(rec.segments.len(), 2);
+        assert_eq!(rec.segments[1].kind, CommandListKind::Compute);
+    }
+
+    // `split_compute_segment` and `seal_segment_before_next_work` on a DIRECT list open fresh
+    // Direct segments.
+    {
+        let mut rec = env.cl.state.recording.lock().unwrap();
+        let _ = rec
+            .split_compute_segment(&*env.host_dyn)
+            .expect("split direct");
+        assert_eq!(rec.segments.len(), 2);
+        assert_eq!(rec.segments[1].kind, CommandListKind::Direct);
+        rec.seal_segment_before_next_work = true;
+        let _ = rec
+            .ensure_segment_kind(&*env.host_dyn, CommandListKind::Graphics)
+            .expect("seal split");
+        assert_eq!(rec.segments.len(), 3);
+        assert_eq!(rec.segments[2].kind, CommandListKind::Direct);
     }
 }

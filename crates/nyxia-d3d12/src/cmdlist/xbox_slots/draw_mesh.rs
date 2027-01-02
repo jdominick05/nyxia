@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use gantry_host_api::GpuError;
-use gantry_host_api::command::{CommandListKind, DispatchArgs};
+use gantry_host_api::command::DispatchArgs;
 
 use crate::trace::PsoTraceStage;
 
@@ -144,7 +144,7 @@ fn dispatch_mesh(this: *mut c_void, args: [usize; 3]) {
         refuse(Refusal::NotGroupCounts, args);
         return;
     };
-    if !obj.state.is_xbox || default_kind_for_type(rec.list_type) != CommandListKind::Graphics {
+    if !obj.state.is_xbox || !default_kind_for_type(rec.list_type).allows_graphics() {
         refuse(Refusal::ListType, args);
         return;
     }

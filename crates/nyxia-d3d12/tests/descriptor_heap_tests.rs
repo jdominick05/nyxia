@@ -2343,16 +2343,15 @@ fn root_table_heap_type_parameter_and_replay_validation() {
     }
     assert_eq!(host.table_calls(), calls);
 
-    // Graphics -> Compute -> Graphics replay keeps only the prior valid table for param 0.
+    // Graphics -> Compute -> Graphics stays on one Direct segment with no redundant table replay.
     bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let replayed = host.table_calls();
-    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0], expected[0]);
-    assert_eq!(replayed[1], expected[0]);
 
     for ptr in [
         staging,
@@ -2425,8 +2424,8 @@ fn sampler_table_and_mixed_range_validation() {
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let replayed = host.table_calls();
-    assert_eq!(replayed.len(), 2);
-    assert_eq!(replayed[1], expected[0]);
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0], expected[0]);
 
     // A table mixing sampler and view ranges matches no D3D12 heap type and is rejected for
     // both shader-visible CBV/SRV/UAV and SAMPLER heaps without host calls.
@@ -3750,16 +3749,15 @@ fn set_descriptor_heaps_null_misaligned_and_replay_validation() {
     }
     assert_eq!(host.descriptor_heap_bind_calls(), vec![valid_bind.clone()]);
 
-    // Switching Graphics -> Compute -> Graphics replays the prior valid binding unchanged.
+    // Switching Graphics -> Compute -> Graphics stays on one Direct segment (no redundant heap replay).
     bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let binds = host.descriptor_heap_bind_calls();
-    assert_eq!(binds.len(), 3);
-    assert_eq!(binds[1], valid_bind);
-    assert_eq!(binds[2], valid_bind);
+    assert_eq!(binds.len(), 1);
+    assert_eq!(binds[0], valid_bind);
 
     // Zero count clears with either a null or an ignored (misaligned) pointer argument.
     unsafe {
@@ -3767,17 +3765,17 @@ fn set_descriptor_heaps_null_misaligned_and_replay_validation() {
         (vt.set_descriptor_heaps)(list, 0, misaligned_array);
     }
     let binds = host.descriptor_heap_bind_calls();
-    assert_eq!(binds.len(), 5);
-    assert!(binds[3].is_empty());
-    assert!(binds[4].is_empty());
+    assert_eq!(binds.len(), 3);
+    assert!(binds[1].is_empty());
+    assert!(binds[2].is_empty());
 
-    // The clear replaced prior bindings: switching segments does not replay old heaps.
+    // The clear replaced prior bindings: subsequent dispatch/draw does not replay old heaps.
     bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
-    assert_eq!(host.descriptor_heap_bind_calls().len(), 5);
+    assert_eq!(host.descriptor_heap_bind_calls().len(), 3);
 
     // Valid mixed heap order binds and notifies the host in the supplied order.
     let mut reversed = [sampler_heap, srv_heap];
@@ -3785,8 +3783,8 @@ fn set_descriptor_heaps_null_misaligned_and_replay_validation() {
         (vt.set_descriptor_heaps)(list, 2, reversed.as_mut_ptr());
     }
     let binds = host.descriptor_heap_bind_calls();
-    assert_eq!(binds.len(), 6);
-    assert_eq!(binds[5], vec![sampler_host, srv_host]);
+    assert_eq!(binds.len(), 4);
+    assert_eq!(binds[3], vec![sampler_host, srv_host]);
 
     for ptr in [srv_heap, sampler_heap, non_visible, list, allocator] {
         assert_eq!(unsafe { com_release(ptr) }, 0);
@@ -4279,11 +4277,11 @@ fn root_constant_calls_that_write_nothing_keep_state_and_long_ones_write_what_fi
         (vt.set_graphics_root_32bit_constant)(list, 99, 0xAAAA_AAAA, u32::MAX);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
+    // Returning to Graphics on the same Direct segment does not re-emit unchanged constants.
     let after_draw = host.root_constants_calls();
-    assert_eq!(after_draw.len(), 3);
+    assert_eq!(after_draw.len(), 2);
     assert_eq!(after_draw[0], graphics_valid[0]);
     assert_eq!(after_draw[1], (0u32, compute_block));
-    assert_eq!(after_draw[2], graphics_valid[0]);
 
     // A valid later partial write preserves earlier dwords and flushes the full block on draw.
     unsafe {
@@ -4291,10 +4289,10 @@ fn root_constant_calls_that_write_nothing_keep_state_and_long_ones_write_what_fi
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let final_calls = host.root_constants_calls();
-    assert_eq!(final_calls.len(), 4);
+    assert_eq!(final_calls.len(), 3);
     assert_eq!(final_calls[0], graphics_valid[0]);
     assert_eq!(
-        final_calls[3],
+        final_calls[2],
         (0u32, vec![0u32, values[0], values[1], 0x5A5A_5A5A])
     );
 
@@ -4304,7 +4302,7 @@ fn root_constant_calls_that_write_nothing_keep_state_and_long_ones_write_what_fi
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     assert_eq!(
-        host.root_constants_calls()[4],
+        host.root_constants_calls()[3],
         (0u32, vec![0u32, values[0], values[1], values[0]])
     );
     unsafe {
@@ -4318,7 +4316,7 @@ fn root_constant_calls_that_write_nothing_keep_state_and_long_ones_write_what_fi
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     assert_eq!(
-        host.root_constants_calls()[5],
+        host.root_constants_calls()[4],
         (0u32, aligned_words.to_vec())
     );
     // A misaligned source is read.
@@ -4330,7 +4328,7 @@ fn root_constant_calls_that_write_nothing_keep_state_and_long_ones_write_what_fi
     let shifted =
         [0, 1].map(|index| unsafe { misaligned.cast::<u32>().add(index).read_unaligned() });
     assert_eq!(
-        host.root_constants_calls()[6],
+        host.root_constants_calls()[5],
         (
             0u32,
             vec![shifted[0], shifted[1], aligned_words[2], aligned_words[3]]
@@ -4838,26 +4836,21 @@ fn root_descriptor_invalid_inputs_are_whole_call_noops_preserving_state() {
     }
     assert_eq!(host.root_descriptor_calls(), after_dispatch);
 
-    // Switch back to Graphics via draw: replays exactly the retained valid graphics bindings.
+    // Return to Graphics via draw on the same Direct segment: no redundant root descriptor replay.
     unsafe {
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let after_draw = host.root_descriptor_calls();
-    assert_eq!(after_draw.len(), 7);
-    let mut replayed = after_draw[4..7].to_vec();
-    replayed.sort_by_key(|descriptor| descriptor.parameter);
-    let mut expected = graphics_valid.clone();
-    expected.sort_by_key(|descriptor| descriptor.parameter);
-    assert_eq!(replayed, expected);
+    assert_eq!(after_draw, after_dispatch);
 
-    // Switch to Compute via dispatch again: only the retained compute descriptor replays.
+    // Return to Compute via dispatch on the same Direct segment: no redundant replay.
     bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
     }
     let after_second_dispatch = host.root_descriptor_calls();
-    assert_eq!(after_second_dispatch.len(), 8);
-    assert_eq!(after_second_dispatch[7], compute_expected);
+    assert_eq!(after_second_dispatch, after_dispatch);
+    let _ = compute_expected;
 
     // A fresh list with valid and invalid root-descriptor calls records no host error, so Close
     // still returns S_OK (and the staged root descriptors remain unflushed until draw/dispatch).
@@ -4970,7 +4963,7 @@ fn rs_set_viewports_invalid_arrays_preserve_state_replay_and_pass_reapplication(
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let calls = host.viewport_calls();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 2);
     assert!(
         calls
             .iter()
@@ -5003,8 +4996,8 @@ fn rs_set_viewports_invalid_arrays_preserve_state_replay_and_pass_reapplication(
         (vt.rs_set_viewports)(list, 16, sixteen.as_ptr());
     }
     let calls = host.viewport_calls();
-    assert_eq!(calls.len(), 4);
-    assert_eq!(calls[3], expected_sixteen);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2], expected_sixteen);
 
     for ptr in [rt_tex, rtv_heap, list, allocator] {
         assert_eq!(unsafe { com_release(ptr) }, 0);
@@ -5074,7 +5067,7 @@ fn rs_set_scissor_rects_invalid_arrays_preserve_state_replay_and_pass_reapplicat
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let calls = host.scissor_calls();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 2);
     assert!(
         calls
             .iter()
@@ -5102,8 +5095,8 @@ fn rs_set_scissor_rects_invalid_arrays_preserve_state_replay_and_pass_reapplicat
         (vt.rs_set_scissor_rects)(list, 16, sixteen.as_ptr());
     }
     let calls = host.scissor_calls();
-    assert_eq!(calls.len(), 4);
-    assert_eq!(calls[3], expected_sixteen);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2], expected_sixteen);
 
     for ptr in [rt_tex, rtv_heap, list, allocator] {
         assert_eq!(unsafe { com_release(ptr) }, 0);
@@ -5334,8 +5327,8 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let after_replay = host.vertex_buffer_calls();
-    assert_eq!(after_replay.len(), 2);
-    assert_eq!(after_replay[1], valid_calls[0]);
+    assert_eq!(after_replay.len(), 1);
+    assert_eq!(after_replay[0], valid_calls[0]);
 
     // A valid replacement at the same start slot replaces the retained entry.
     let replacement_mapped = VertexBufferView {
@@ -5348,16 +5341,16 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
         (vt.ia_set_vertex_buffers)(list, 0, 1, &replacement_view);
     }
     let after_replace = host.vertex_buffer_calls();
-    assert_eq!(after_replace.len(), 3);
-    assert_eq!(after_replace[2], (0, vec![replacement_mapped]));
+    assert_eq!(after_replace.len(), 2);
+    assert_eq!(after_replace[1], (0, vec![replacement_mapped]));
     bind_dummy_cs_pso(&dev, list);
     unsafe {
         (vt.dispatch)(list, 1, 1, 1);
         (vt.draw_instanced)(list, 1, 1, 0, 0);
     }
     let after_replace_replay = host.vertex_buffer_calls();
-    assert_eq!(after_replace_replay.len(), 4);
-    assert_eq!(after_replace_replay[3], (0, vec![replacement_mapped]));
+    assert_eq!(after_replace_replay.len(), 2);
+    assert_eq!(after_replace_replay[1], (0, vec![replacement_mapped]));
 
     // Host content validation (zero stride) still reaches the host and records its error.
     let (allocator2, list2) = create_command_list(&dev);

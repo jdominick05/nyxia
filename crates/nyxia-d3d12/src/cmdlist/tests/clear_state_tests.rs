@@ -672,8 +672,8 @@ fn clear_state_clears_viewports_scissors_and_bound_skip_identities_while_keeping
         assert!(rec.skips.graphics.is_none());
         assert_eq!(rec.skips.pending.len(), 1);
 
-        // Switching to a fresh Graphics segment must not replay cleared viewports or scissors.
-        let _ = rec.ensure_segment_kind(&*host, CommandListKind::Compute);
+        // Switching to a fresh segment must not replay cleared viewports or scissors.
+        rec.seal_segment_before_next_work = true;
         let gfx_seg = rec
             .ensure_segment_kind(&*host, CommandListKind::Graphics)
             .expect("fresh graphics segment");

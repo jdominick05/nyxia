@@ -131,6 +131,7 @@ pub(super) fn bind_prepared_va_table_for_mesh_draw(
     };
     let state_key = (cmd, prepared.param, prepared.binding.header.version);
     if rec.bound_va_table_state != Some(state_key) {
+        rec.ensure_host_graphics_active(host, cmd)?;
         let dwords = prepared.binding.header.to_shader_dwords();
         match host.set_root_constants(cmd, RootConstants::new(prepared.param, &dwords)) {
             Ok(()) => {
@@ -1247,7 +1248,7 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_viewports(
     rec.viewports.extend_from_slice(&stack_vps[..count]);
     if let Some(seg) = rec.active_segment()
         && !seg.ended
-        && seg.kind == CommandListKind::Graphics
+        && seg.kind.allows_graphics()
         && let Some(cmd) = seg.id
     {
         rec.ensure_recording_epoch();
@@ -1304,7 +1305,7 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_scissor_rects(
     rec.scissors.extend_from_slice(&stack_scs[..count]);
     if let Some(seg) = rec.active_segment()
         && !seg.ended
-        && seg.kind == CommandListKind::Graphics
+        && seg.kind.allows_graphics()
         && let Some(cmd) = seg.id
     {
         rec.ensure_recording_epoch();
@@ -1339,7 +1340,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, f
     rec.blend_factor = Some(f);
     if let Some(seg) = rec.active_segment()
         && !seg.ended
-        && seg.kind == CommandListKind::Graphics
+        && seg.kind.allows_graphics()
         && obj.state.host.features().blend_factor
         && let Some(cmd) = seg.id
     {
@@ -1365,7 +1366,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_stencil_ref(this: *mut c_void, st
     rec.stencil_ref = Some(stencil_ref);
     if let Some(seg) = rec.active_segment()
         && !seg.ended
-        && seg.kind == CommandListKind::Graphics
+        && seg.kind.allows_graphics()
         && obj.state.host.features().stencil_reference
         && let Some(cmd) = seg.id
     {
@@ -1502,12 +1503,19 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             };
             let id = owned.id();
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
-                let r = obj.state.host.bind_compute_pipeline(cmd, id);
-                if r.is_err() {
-                    rec.record_err_for("SetPipelineState", r);
-                    return;
+                if rec.host_bound_compute_pso != Some(id)
+                    || rec.host_active_phase
+                        != Some(super::recording::HostActivePhase::Compute)
+                {
+                    let r = obj.state.host.bind_compute_pipeline(cmd, id);
+                    if r.is_err() {
+                        rec.record_err_for("SetPipelineState", r);
+                        return;
+                    }
+                    rec.push_replay_op(ReplayOpRef::BindComputePipeline(id));
+                    rec.host_bound_compute_pso = Some(id);
+                    rec.host_active_phase = Some(super::recording::HostActivePhase::Compute);
                 }
-                rec.push_replay_op(ReplayOpRef::BindComputePipeline(id));
             }
             tmpl.note_bound();
             rec.unavailable_compute_pso = None;
@@ -1600,7 +1608,9 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             {
                 tmpl.note_bound();
                 let variant_changed = rec.bound_graphics_variant != Some(pipe_id);
-                if pso_changed || variant_changed {
+                let phase_changed =
+                    rec.host_active_phase != Some(super::recording::HostActivePhase::Graphics);
+                if pso_changed || variant_changed || phase_changed {
                     let r = obj.state.host.bind_graphics_pipeline(cmd, pipe_id);
                     if r.is_err() {
                         rec.record_err_for("SetPipelineState", r);
@@ -1608,7 +1618,10 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                     }
                     rec.push_replay_op(ReplayOpRef::BindGraphicsPipeline(pipe_id));
                     rec.bound_graphics_variant = Some(pipe_id);
-                    rec.graphics_root.mark_all_dirty();
+                    rec.host_active_phase = Some(super::recording::HostActivePhase::Graphics);
+                    if pso_changed || variant_changed {
+                        rec.graphics_root.mark_all_dirty();
+                    }
                 }
             } else if pso_changed {
                 // Deferred bind (no active segment yet, e.g. segment creation failed):
@@ -1685,7 +1698,9 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
             {
                 let variant_changed = rec.bound_graphics_variant != Some(pipe_id);
-                if pso_changed || variant_changed {
+                let phase_changed =
+                    rec.host_active_phase != Some(super::recording::HostActivePhase::Graphics);
+                if pso_changed || variant_changed || phase_changed {
                     let r = obj.state.host.bind_graphics_pipeline(cmd, pipe_id);
                     if r.is_err() {
                         rec.record_err_for("SetPipelineState", r);
@@ -1693,7 +1708,10 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                     }
                     rec.push_replay_op(ReplayOpRef::BindGraphicsPipeline(pipe_id));
                     rec.bound_graphics_variant = Some(pipe_id);
-                    rec.graphics_root.mark_all_dirty();
+                    rec.host_active_phase = Some(super::recording::HostActivePhase::Graphics);
+                    if pso_changed || variant_changed {
+                        rec.graphics_root.mark_all_dirty();
+                    }
                 }
             } else if pso_changed {
                 rec.bound_graphics_variant = None;
@@ -1856,7 +1874,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
     epoch.keep();
     if let Some(seg) = rec.active_segment()
         && !seg.ended
-        && seg.kind == CommandListKind::Graphics
+        && seg.kind.allows_graphics()
         && let Some(cmd) = seg.id
     {
         let r = obj.state.host.set_index_buffer(cmd, ib_view);
@@ -2056,7 +2074,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     }
     if let Some(seg) = rec.active_segment()
         && !seg.ended
-        && seg.kind == CommandListKind::Graphics
+        && seg.kind.allows_graphics()
         && let Some(cmd) = seg.id
     {
         for (run_start, run_views) in bound_runs {

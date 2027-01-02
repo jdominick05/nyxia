@@ -233,7 +233,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resolve_subresource(
         }
     } else if src_samples > 1 && dst_samples == 1 {
         if obj.state.host.features().transfer_clears_and_resolve {
-            if default_kind_for_type(rec.list_type) != CommandListKind::Graphics {
+            if !default_kind_for_type(rec.list_type).allows_graphics() {
                 return;
             }
             if src_fmt != dst_fmt

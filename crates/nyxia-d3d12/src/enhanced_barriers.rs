@@ -624,7 +624,7 @@ pub const fn adapt_global_barrier_for_kind(
     kind: CommandListKind,
 ) -> GlobalBarrier {
     let allowed = match kind {
-        CommandListKind::Graphics => return barrier,
+        CommandListKind::Graphics | CommandListKind::Direct => return barrier,
         CommandListKind::Compute => SyncStages::INDIRECT
             .union(SyncStages::COMPUTE_SHADING)
             .union(SyncStages::COPY)

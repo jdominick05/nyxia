@@ -13,8 +13,23 @@ use std::sync::Arc;
 
 use super::psb_admission::{diag_xbox_psb_bitcast_skip_reason, xbox_psb_bitcast_skip_reason};
 use super::{
-    BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, Recording, ReplayOpRef, Segment,
+    BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, HostActivePhase, Recording,
+    ReplayOpRef, Segment,
 };
+
+#[inline]
+const fn segment_satisfies(seg_kind: CommandListKind, wanted: CommandListKind) -> bool {
+    match (seg_kind, wanted) {
+        (
+            CommandListKind::Direct,
+            CommandListKind::Graphics | CommandListKind::Compute | CommandListKind::Direct,
+        )
+        | (CommandListKind::Graphics, CommandListKind::Graphics)
+        | (CommandListKind::Compute, CommandListKind::Compute)
+        | (CommandListKind::Copy, CommandListKind::Copy) => true,
+        _ => false,
+    }
+}
 
 /// Derive a non-empty [`Rect`] render area for an attachment-less render pass from
 /// `scissors[0]` when present, else `viewports[0]`.
@@ -833,6 +848,7 @@ impl Recording {
                             if r.is_ok() {
                                 self.push_replay_op(ReplayOpRef::BindGraphicsPipeline(pipe_id));
                                 self.bound_graphics_variant = Some(pipe_id);
+                                self.host_active_phase = Some(HostActivePhase::Graphics);
                                 self.graphics_root.mark_all_dirty();
                             } else {
                                 self.record_err_for("SetPipelineState", r);
@@ -873,6 +889,7 @@ impl Recording {
                             if r.is_ok() {
                                 self.push_replay_op(ReplayOpRef::BindGraphicsPipeline(pipe_id));
                                 self.bound_graphics_variant = Some(pipe_id);
+                                self.host_active_phase = Some(HostActivePhase::Graphics);
                                 self.graphics_root.mark_all_dirty();
                             } else {
                                 self.record_err_for("SetPipelineState", r);
@@ -935,6 +952,7 @@ impl Recording {
             self.record_err_for("SetPipelineState", Err(err));
             self.compute_pso = None;
             self.compute_pso_template_id = None;
+            self.host_bound_compute_pso = None;
             self.compute_workgroup_size = [1, 1, 1];
             self.compute_pso_uses_unrooted_bda = false;
             self.compute_pso_uses_directly_indexed_heap = true;
@@ -965,6 +983,7 @@ impl Recording {
                 self.unavailable_compute_pso = Some(info);
                 self.compute_pso = None;
                 self.compute_pso_template_id = None;
+                self.host_bound_compute_pso = None;
                 self.compute_workgroup_size = [1, 1, 1];
                 self.compute_pso_uses_unrooted_bda = false;
                 self.compute_pso_uses_directly_indexed_heap = true;
@@ -1024,6 +1043,109 @@ impl Recording {
         }
     }
 
+    /// Ensure the host command list's active root phase is [`HostActivePhase::Graphics`] before
+    /// emitting untyped `set_root_*` / `set_descriptor_table` calls for graphics roots.
+    pub(in crate::cmdlist) fn ensure_host_graphics_active(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> Result<(), &'static str> {
+        if self.host_active_phase == Some(HostActivePhase::Graphics) {
+            return Ok(());
+        }
+        if self.bound_graphics_variant.is_none() && !self.ensure_graphics_variant(host, cmd) {
+            return Err("no_graphics_pipeline");
+        }
+        if self.host_active_phase == Some(HostActivePhase::Graphics) {
+            return Ok(());
+        }
+        let Some(gfx_id) = self.bound_graphics_variant else {
+            return Err("no_graphics_pipeline");
+        };
+        match host.bind_graphics_pipeline(cmd, gfx_id) {
+            Ok(()) => {
+                self.push_replay_op(ReplayOpRef::BindGraphicsPipeline(gfx_id));
+                self.host_active_phase = Some(HostActivePhase::Graphics);
+                Ok(())
+            }
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err_for("SetPipelineState", Err(e));
+                Err(reason)
+            }
+        }
+    }
+
+    /// Ensure `pso_id` is bound on the active host command list and its active root phase is
+    /// [`HostActivePhase::Compute`] before emitting untyped compute `set_root_*` /
+    /// `set_descriptor_table` calls.
+    pub(in crate::cmdlist) fn ensure_host_compute_active(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        pso_id: gantry_host_api::ComputePipelineId,
+    ) -> Result<(), &'static str> {
+        if self.host_bound_compute_pso == Some(pso_id)
+            && self.host_active_phase == Some(HostActivePhase::Compute)
+        {
+            return Ok(());
+        }
+        self.label_compute_pipeline_for_timing(pso_id);
+        match host.bind_compute_pipeline(cmd, pso_id) {
+            Ok(()) => {
+                self.push_replay_op(ReplayOpRef::BindComputePipeline(pso_id));
+                self.host_bound_compute_pso = Some(pso_id);
+                self.host_active_phase = Some(HostActivePhase::Compute);
+                Ok(())
+            }
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err_for("SetPipelineState", Err(e));
+                Err(reason)
+            }
+        }
+    }
+
+    fn replay_graphics_state(&mut self, host: &dyn HostGpu, id: CommandListId) {
+        if !self.viewports.is_empty() {
+            let r = host.set_viewports(id, &self.viewports);
+            if r.is_ok() {
+                self.push_current_viewports();
+            } else {
+                self.record_err_for("RSSetViewports", r);
+            }
+        }
+        if !self.scissors.is_empty() {
+            let r = self.send_scissors(host, id);
+            self.record_err_for("RSSetScissorRects", r);
+        }
+        self.replay_dynamic_om_state(host, id);
+        let mut vb_err = None;
+        for (slot, views) in &self.vertex_buffers {
+            match host.set_vertex_buffers(id, *slot, views) {
+                Ok(()) => {
+                    if !self.segments.is_empty() {
+                        self.replay_log.push(ReplayOpRef::SetVertexBuffers {
+                            first_slot: *slot,
+                            views,
+                        });
+                    }
+                }
+                Err(e) => {
+                    vb_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = vb_err {
+            self.record_err_for("IASetVertexBuffers", Err(e));
+        }
+        if let Some(ib) = self.index_buffer {
+            let r = host.set_index_buffer(id, ib);
+            self.record_op(r, ReplayOpRef::SetIndexBuffer(ib));
+        }
+    }
+
     pub(in crate::cmdlist) fn ensure_segment_kind(
         &mut self,
         host: &dyn HostGpu,
@@ -1035,10 +1157,13 @@ impl Recording {
         self.ensure_recording_epoch();
         if !self.seal_segment_before_next_work
             && let Some(seg) = self.segments.last()
-            && seg.kind == wanted
+            && segment_satisfies(seg.kind, wanted)
             && !seg.ended
             && let Some(id) = seg.id
         {
+            if wanted == CommandListKind::Compute && self.in_pass {
+                self.end_pass_if_active(host);
+            }
             return Some(id);
         }
         self.seal_segment_before_next_work = false;
@@ -1071,7 +1196,17 @@ impl Recording {
                 }
             }
         }
-        match crate::queue::acquire_pooled_command_list(host, wanted) {
+        let open_kind = if self.list_type != crate::types::D3D12_COMMAND_LIST_TYPE_COMPUTE
+            && self.list_type != crate::types::D3D12_COMMAND_LIST_TYPE_COPY
+            && matches!(
+                wanted,
+                CommandListKind::Graphics | CommandListKind::Compute | CommandListKind::Direct
+            ) {
+            CommandListKind::Direct
+        } else {
+            wanted
+        };
+        match crate::queue::acquire_pooled_command_list(host, open_kind) {
             Ok(id) => {
                 if let Err(e) = host.begin_command_list(id) {
                     self.record_err_for("BeginCommandList", Err(e));
@@ -1080,14 +1215,17 @@ impl Recording {
                 }
                 self.segments.push(Segment {
                     id: Some(id),
-                    kind: wanted,
+                    kind: open_kind,
                     ended: false,
                     dispatch_count: 0,
                     has_recorded_work: false,
                     value_waits: Vec::new(),
                     bop_writes: Vec::new(),
                 });
-                self.replay_log.begin_segment(wanted);
+                self.replay_log.begin_segment(open_kind);
+                self.bound_graphics_variant = None;
+                self.host_bound_compute_pso = None;
+                self.host_active_phase = None;
                 // Replay retained state onto the newly created segment.
                 if !self.descriptor_heaps.is_empty() && host.features().descriptor_heap_roots {
                     let inline = match self.descriptor_heaps.as_slice() {
@@ -1110,58 +1248,45 @@ impl Recording {
                         ReplayOpRef::SetDescriptorHeaps(heaps),
                     );
                 }
-                match wanted {
+                match open_kind {
+                    CommandListKind::Direct => {
+                        self.segment_bound_descriptor_params.clear();
+                        if wanted == CommandListKind::Compute {
+                            if let Some(pso) = self.compute_pso.as_ref() {
+                                let pso_id = pso.id();
+                                self.label_compute_pipeline_for_timing(pso_id);
+                                let r = host.bind_compute_pipeline(id, pso_id);
+                                if r.is_ok() {
+                                    self.host_bound_compute_pso = Some(pso_id);
+                                    self.host_active_phase = Some(HostActivePhase::Compute);
+                                }
+                                self.record_op(r, ReplayOpRef::BindComputePipeline(pso_id));
+                            }
+                        } else {
+                            self.ensure_graphics_variant(host, id);
+                        }
+                        self.compute_root.mark_all_dirty();
+                        self.graphics_root.mark_all_dirty();
+                        self.replay_graphics_state(host, id);
+                    }
                     CommandListKind::Compute => {
                         self.segment_bound_descriptor_params.clear();
                         if let Some(pso) = self.compute_pso.as_ref() {
                             let pso_id = pso.id();
                             self.label_compute_pipeline_for_timing(pso_id);
                             let r = host.bind_compute_pipeline(id, pso_id);
+                            if r.is_ok() {
+                                self.host_bound_compute_pso = Some(pso_id);
+                                self.host_active_phase = Some(HostActivePhase::Compute);
+                            }
                             self.record_op(r, ReplayOpRef::BindComputePipeline(pso_id));
                         }
                         self.compute_root.mark_all_dirty();
                     }
                     CommandListKind::Graphics => {
-                        self.bound_graphics_variant = None;
                         self.ensure_graphics_variant(host, id);
                         self.graphics_root.mark_all_dirty();
-                        if !self.viewports.is_empty() {
-                            let r = host.set_viewports(id, &self.viewports);
-                            if r.is_ok() {
-                                self.push_current_viewports();
-                            } else {
-                                self.record_err_for("RSSetViewports", r);
-                            }
-                        }
-                        if !self.scissors.is_empty() {
-                            let r = self.send_scissors(host, id);
-                            self.record_err_for("RSSetScissorRects", r);
-                        }
-                        self.replay_dynamic_om_state(host, id);
-                        let mut vb_err = None;
-                        for (slot, views) in &self.vertex_buffers {
-                            match host.set_vertex_buffers(id, *slot, views) {
-                                Ok(()) => {
-                                    if !self.segments.is_empty() {
-                                        self.replay_log.push(ReplayOpRef::SetVertexBuffers {
-                                            first_slot: *slot,
-                                            views,
-                                        });
-                                    }
-                                }
-                                Err(e) => {
-                                    vb_err = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(e) = vb_err {
-                            self.record_err_for("IASetVertexBuffers", Err(e));
-                        }
-                        if let Some(ib) = self.index_buffer {
-                            let r = host.set_index_buffer(id, ib);
-                            self.record_op(r, ReplayOpRef::SetIndexBuffer(ib));
-                        }
+                        self.replay_graphics_state(host, id);
                     }
                     CommandListKind::Copy => {}
                 }
@@ -1185,7 +1310,7 @@ impl Recording {
             return None;
         }
         if let Some(seg) = self.segments.last_mut()
-            && seg.kind == CommandListKind::Compute
+            && seg.kind.allows_compute()
             && !seg.ended
         {
             if let Some(seg_id) = seg.id {
@@ -1296,7 +1421,7 @@ impl Recording {
             .iter()
             .any(|p| self.segment_bound_descriptor_params.contains(p));
         let needs_split = self.active_segment().is_some_and(|seg| {
-            seg.kind == CommandListKind::Compute
+            seg.kind.allows_compute()
                 && !seg.ended
                 && (seg.dispatch_count >= COMPUTE_SEGMENT_MAX_DISPATCHES || stale_unbound)
         });
@@ -1399,6 +1524,7 @@ impl Recording {
         self.graphics_root.clear_all();
         self.compute_pso = None;
         self.compute_pso_template_id = None;
+        self.host_bound_compute_pso = None;
         self.compute_workgroup_size = [1, 1, 1];
         self.compute_pso_uses_unrooted_bda = false;
         self.compute_pso_uses_directly_indexed_heap = true;
