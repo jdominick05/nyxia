@@ -108,16 +108,19 @@ fn texture_of(
         })
     });
     let id = host
-        .create_texture(&TextureDesc::texture_2d(
-            rd.width as u32,
-            rd.height,
-            Format::R8G8B8A8Unorm,
-            TextureUsage {
-                copy_dest: true,
-                sampled: true,
-                ..TextureUsage::NONE
-            },
-        ))
+        .create_texture(
+            &TextureDesc::texture_2d(
+                rd.width as u32,
+                rd.height,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    copy_dest: true,
+                    sampled: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .with_mips(u32::from(rd.mip_levels.max(1))),
+        )
         .expect("texture");
     let backing = Arc::new(
         XboxTextureGuestBacking::new_with_reaper(
@@ -585,6 +588,444 @@ fn gpu_writable_placed_first_upload_gives_up_on_refusal() {
     assert_eq!(scene.state.lock().unwrap().submit_count, 0);
     assert!(scene.state.lock().unwrap().texture_copies.is_empty());
     assert_eq!(scene.tracker.tracked_inline_count(), 0);
+    drop((resource, guest));
+}
+
+#[test]
+fn unmap_uploads_batch_into_one_submission_and_sync_state() {
+    use crate::types::D3D12_RANGE;
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(&host, None));
+    let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+
+    let mut placed = Vec::new();
+    let mut guests = Vec::new();
+    let mut tex_ids = Vec::new();
+    for i in 0..4usize {
+        let rd = description(Kind::Linear, 64);
+        let layout = compute_xbox_texture_layout(&rd).expect("layout");
+        let mut guest = vec![0u8; layout.total_size];
+        let Texture { backing, id, .. } = texture_of(
+            &host,
+            tracker.staging_reaper(),
+            &telemetry,
+            Kind::Linear,
+            rd,
+            &guest,
+        );
+        let resource = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            guest.as_ptr() as u64,
+            &tracker,
+            Arc::clone(&backing),
+            Box::new(|| {}),
+        );
+        resource
+            .state
+            .inner
+            .set_tracked_texture_state(ResourceState::Undefined);
+        backing.update_tracked_state_range(None, ResourceState::Undefined);
+
+        let mut ptr = std::ptr::null_mut();
+        assert_eq!(resource.state.inner.map(0, &mut ptr), 0);
+        guest[0..4].copy_from_slice(&[0x10 + i as u8, 0x20, 0x30, 0x40]);
+        let full = D3D12_RANGE {
+            begin: 0,
+            end: layout.subresources[0].size,
+        };
+        unsafe { crate::resource::vtable::resource_unmap(resource.as_void_ptr(), 0, &full) };
+
+        tex_ids.push(id);
+        placed.push((resource, backing));
+        guests.push(guest);
+    }
+
+    // Zero host submits at Unmap time; all four are queued.
+    assert_eq!(state.lock().unwrap().submit_count, 0);
+    assert_eq!(tracker.tracked_inline_count(), 0);
+    assert!(placed.iter().all(|(_, b)| b.first_upload_queued()));
+
+    tracker.flush_all_mapped().unwrap();
+
+    // All four unmapped textures share ONE batched submission.
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.submit_count, 1);
+        assert_eq!(st.submit_log.len(), 1);
+        for id in &tex_ids {
+            assert!(
+                st.texture_copies.iter().any(|(_, tex)| tex == id),
+                "missing batched unmap copy for {id:?}"
+            );
+        }
+    }
+    // `current_texture_state()` synced Undefined -> Common and `ever_mapped` stays unwatched.
+    for (res, backing) in &placed {
+        assert_eq!(
+            res.state.inner.current_texture_state(),
+            ResourceState::Common
+        );
+        assert!(!backing.first_upload_queued());
+        assert!(backing.ever_mapped.load(Ordering::Acquire));
+    }
+    assert_eq!(tracker.turn_queues(), (0, 0));
+    assert_eq!(tracker.tracked_inline_count(), 0);
+
+    // Subsequent clean flush issues zero extra submissions.
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(state.lock().unwrap().submit_count, 1);
+
+    drop((placed, guests));
+}
+
+#[test]
+fn unmap_merges_repeated_subresources_and_uploads_latest_bytes_once() {
+    use crate::types::{D3D12_RANGE, D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(&host, None));
+    let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+
+    let mut rd = description(Kind::Linear, 16);
+    rd.height = 8;
+    rd.mip_levels = 2;
+    rd.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rd.layout = D3D12_TEXTURE_LAYOUT_XBOX_LINEAR;
+    let layout = compute_xbox_texture_layout(&rd).expect("layout");
+    assert_eq!(layout.subresources.len(), 2);
+    let mut guest = vec![0u8; layout.total_size];
+    let Texture { backing, id, .. } = texture_of(
+        &host,
+        tracker.staging_reaper(),
+        &telemetry,
+        Kind::Linear,
+        rd,
+        &guest,
+    );
+    let resource = new_resource_with_xbox_texture_backing(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        rd,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        guest.as_ptr() as u64,
+        &tracker,
+        Arc::clone(&backing),
+        Box::new(|| {}),
+    );
+
+    let m0_off = layout.subresources[0].offset;
+    let m1_off = layout.subresources[1].offset;
+    let mut ptr = std::ptr::null_mut();
+
+    // First Unmap on subresource 0 with initial bytes.
+    assert_eq!(resource.state.inner.map(0, &mut ptr), 0);
+    guest[m0_off..m0_off + 4].copy_from_slice(&[1, 2, 3, 4]);
+    let r0 = D3D12_RANGE {
+        begin: m0_off,
+        end: m0_off + 4,
+    };
+    unsafe { crate::resource::vtable::resource_unmap(resource.as_void_ptr(), 0, &r0) };
+
+    // Second Unmap on subresource 1 before flush.
+    assert_eq!(resource.state.inner.map(1, &mut ptr), 0);
+    guest[m1_off..m1_off + 4].copy_from_slice(&[5, 6, 7, 8]);
+    unsafe { crate::resource::vtable::resource_unmap(resource.as_void_ptr(), 1, std::ptr::null()) };
+
+    // Third Unmap on subresource 0 overwriting with latest bytes.
+    assert_eq!(resource.state.inner.map(0, &mut ptr), 0);
+    guest[m0_off..m0_off + 4].copy_from_slice(&[9, 10, 11, 12]);
+    unsafe { crate::resource::vtable::resource_unmap(resource.as_void_ptr(), 0, &r0) };
+
+    assert_eq!(state.lock().unwrap().submit_count, 0);
+    tracker.flush_first_uploads(&host);
+
+    // One submission, exactly two subresource copies (deduped), latest bytes in subresource 0.
+    let st = state.lock().unwrap();
+    assert_eq!(st.submit_count, 1);
+    assert_eq!(st.texture_copies.len(), 2);
+    drop(st);
+    let baseline = backing
+        .upload_state
+        .lock()
+        .unwrap()
+        .last_flushed
+        .as_ref()
+        .expect("baseline committed")
+        .to_vec();
+    assert_eq!(&baseline[m0_off..m0_off + 4], &[9, 10, 11, 12]);
+    assert_eq!(&baseline[m1_off..m1_off + 4], &[5, 6, 7, 8]);
+
+    drop((resource, guest));
+}
+
+#[test]
+fn unmap_edge_cases_empty_range_destroyed_and_gpu_writable() {
+    use crate::types::{D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(&host, None));
+    let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+
+    let make_tex = |flags: u32| {
+        let mut rd = description(Kind::Linear, 64);
+        rd.flags = flags;
+        let layout = compute_xbox_texture_layout(&rd).expect("layout");
+        let guest = vec![0u8; layout.total_size];
+        let Texture { backing, id, .. } = texture_of(
+            &host,
+            tracker.staging_reaper(),
+            &telemetry,
+            Kind::Linear,
+            rd,
+            &guest,
+        );
+        let resource = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            guest.as_ptr() as u64,
+            &tracker,
+            Arc::clone(&backing),
+            Box::new(|| {}),
+        );
+        (resource, backing, id, guest)
+    };
+
+    let (empty_res, empty_backing, _empty_id, mut empty_guest) = make_tex(0);
+    let (dead_res, dead_backing, dead_id, mut dead_guest) = make_tex(0);
+    let (uav_res, uav_backing, uav_id, mut uav_guest) =
+        make_tex(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+    let mut ptr = std::ptr::null_mut();
+
+    // 1. Empty written_range queues nothing.
+    assert_eq!(empty_res.state.inner.map(0, &mut ptr), 0);
+    empty_guest[0..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+    let empty_range = D3D12_RANGE { begin: 0, end: 0 };
+    unsafe { crate::resource::vtable::resource_unmap(empty_res.as_void_ptr(), 0, &empty_range) };
+    assert!(!empty_backing.first_upload_queued());
+
+    // 2. Unmapped texture destroyed before flush is skipped with 0 copies.
+    assert_eq!(dead_res.state.inner.map(0, &mut ptr), 0);
+    dead_guest[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    unsafe { crate::resource::vtable::resource_unmap(dead_res.as_void_ptr(), 0, std::ptr::null()) };
+    assert!(dead_backing.first_upload_queued());
+    drop(dead_res);
+
+    // 3. GPU-writable (UAV) texture Map/Unmap uploads in the batch and returns to Dormant.
+    assert!(uav_backing.gpu_writable());
+    assert_eq!(uav_res.state.inner.map(0, &mut ptr), 0);
+    uav_guest[0..4].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+    unsafe { crate::resource::vtable::resource_unmap(uav_res.as_void_ptr(), 0, std::ptr::null()) };
+    assert!(uav_backing.first_upload_queued());
+    assert_eq!(state.lock().unwrap().submit_count, 0);
+
+    // Flush the deferred Unmap batch first: only the live UAV texture was queued and uploaded
+    // (1 submission, 0 copies for dead or empty-range unmaps).
+    tracker.flush_first_uploads(&host);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.submit_count, 1);
+        assert!(st.texture_copies.iter().any(|(_, tex)| *tex == uav_id));
+        assert!(!st.texture_copies.iter().any(|(_, tex)| *tex == dead_id));
+        assert_eq!(st.texture_copies.len(), 1);
+    }
+    assert!(uav_backing.gpu_writable());
+    assert_eq!(uav_backing.map_count.load(Ordering::Acquire), 0);
+
+    // Run a full submit flush to drain tracker reclassify events: `empty_res` is non-writable &
+    // ever_mapped (1 hot texture), while `uav_res` returned to Dormant.
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(tracker.bucket_counts().hot_textures, 1);
+    assert_eq!(tracker.bucket_counts().dormant, 1);
+    // `empty_res` had non-zero guest bytes written while mapped, so `HotTextures` auto-flushes it,
+    // but `uav_res` must NOT be re-uploaded on either pass.
+    let after_uav_check = state.lock().unwrap().submit_count;
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .texture_copies
+            .iter()
+            .filter(|(_, tex)| *tex == uav_id)
+            .count(),
+        1
+    );
+
+    // Subsequent edit to UAV texture without Map must NOT auto-flush.
+    uav_guest[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(state.lock().unwrap().submit_count, after_uav_check);
+
+    drop((empty_res, empty_guest, dead_guest, uav_res, uav_guest));
+}
+
+#[test]
+fn unmap_coalesces_with_queued_placed_first_upload() {
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(&host, None));
+    let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+
+    let rd = description(Kind::Linear, 64);
+    let layout = compute_xbox_texture_layout(&rd).expect("layout");
+    let mut guest = vec![0u8; layout.total_size];
+    let Texture { backing, id, .. } = texture_of(
+        &host,
+        tracker.staging_reaper(),
+        &telemetry,
+        Kind::Linear,
+        rd,
+        &guest,
+    );
+    let resource = new_resource_with_xbox_texture_backing(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        rd,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        guest.as_ptr() as u64,
+        &tracker,
+        Arc::clone(&backing),
+        Box::new(|| {}),
+    );
+    tracker.queue_placed_first_upload(&host, &backing, true);
+
+    let mut ptr = std::ptr::null_mut();
+    assert_eq!(resource.state.inner.map(0, &mut ptr), 0);
+    guest[0..4].copy_from_slice(&[0xFE, 0xED, 0xFA, 0xCE]);
+    unsafe { crate::resource::vtable::resource_unmap(resource.as_void_ptr(), 0, std::ptr::null()) };
+
+    assert_eq!(state.lock().unwrap().submit_count, 0);
+    tracker.flush_first_uploads(&host);
+
+    // Uploaded once with latest guest bytes.
+    assert_eq!(state.lock().unwrap().submit_count, 1);
+    assert_eq!(state.lock().unwrap().texture_copies.len(), 1);
+    let baseline = backing
+        .upload_state
+        .lock()
+        .unwrap()
+        .last_flushed
+        .as_ref()
+        .expect("baseline committed")
+        .to_vec();
+    assert_eq!(&baseline[0..4], &[0xFE, 0xED, 0xFA, 0xCE]);
+
+    drop((resource, guest));
+}
+
+#[test]
+fn unmap_replaces_late_subset_and_rechecks_other_subresources() {
+    use crate::types::{D3D12_RANGE, D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(&host, None));
+    let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+
+    let mut rd = description(Kind::Linear, 16);
+    rd.height = 8;
+    rd.mip_levels = 2;
+    rd.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rd.layout = D3D12_TEXTURE_LAYOUT_XBOX_LINEAR;
+    let layout = compute_xbox_texture_layout(&rd).expect("layout");
+    let mut guest = vec![0u8; layout.total_size];
+    let Texture { backing, id, .. } = texture_of(
+        &host,
+        tracker.staging_reaper(),
+        &telemetry,
+        Kind::Linear,
+        rd,
+        &guest,
+    );
+    let resource = new_resource_with_xbox_texture_backing(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        rd,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        guest.as_ptr() as u64,
+        &tracker,
+        Arc::clone(&backing),
+        Box::new(|| {}),
+    );
+
+    let m0_off = layout.subresources[0].offset;
+    let m1_off = layout.subresources[1].offset;
+
+    // Reference triggers a `Late` upload entry for the non-zero texture.
+    guest[m1_off..m1_off + 4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+    tracker.upload_on_reference(&host, &backing);
+    assert!(backing.first_upload_queued());
+
+    // Now Map/Unmap ONLY subresource 0 before the flush.
+    let mut ptr = std::ptr::null_mut();
+    assert_eq!(resource.state.inner.map(0, &mut ptr), 0);
+    guest[m0_off..m0_off + 4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    let r0 = D3D12_RANGE {
+        begin: m0_off,
+        end: m0_off + 4,
+    };
+    unsafe { crate::resource::vtable::resource_unmap(resource.as_void_ptr(), 0, &r0) };
+
+    // First flush uploads subresource 0 immediately and schedules a recheck for subresource 1.
+    tracker.flush_first_uploads(&host);
+    {
+        let baseline = backing
+            .upload_state
+            .lock()
+            .unwrap()
+            .last_flushed
+            .as_ref()
+            .expect("baseline committed")
+            .to_vec();
+        assert_eq!(&baseline[m0_off..m0_off + 4], &[0x11, 0x22, 0x33, 0x44]);
+    }
+    // Next `flush_all_mapped` runs the queued recheck and picks up subresource 1 as well.
+    tracker.flush_all_mapped().unwrap();
+    let baseline = backing
+        .upload_state
+        .lock()
+        .unwrap()
+        .last_flushed
+        .as_ref()
+        .expect("baseline committed")
+        .to_vec();
+    assert_eq!(&baseline[m0_off..m0_off + 4], &[0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(&baseline[m1_off..m1_off + 4], &[0xAA, 0xBB, 0xCC, 0xDD]);
+
     drop((resource, guest));
 }
 

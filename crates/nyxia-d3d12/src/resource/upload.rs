@@ -1364,8 +1364,111 @@ enum FirstUploadKind {
         /// pending.
         track_pending: bool,
     },
+    /// Deferred `Resource::Unmap` subresource upload for a placed/committed Xbox UMA texture.
+    Unmap {
+        /// Sorted, deduplicated subresource indices to upload from latest guest bytes.
+        targets: Vec<usize>,
+        /// Weak owning resource so `current_texture_state()` syncs after commit without keeping
+        /// dropped resources alive.
+        owner: Weak<ResourceInner>,
+        /// `true` when a `Late` entry for this backing was merged into this `Unmap` before flush
+        /// and `targets` does not cover every subresource, so any non-targeted dirty subresource
+        /// is rechecked on the next submission.
+        also_late: bool,
+    },
     /// Listed at a descriptor reference or watch turn, after the texture was first queued.
     Late,
+}
+
+enum FirstUploadJob {
+    First {
+        track_pending: bool,
+    },
+    Unmap {
+        targets: Vec<usize>,
+        owner: Weak<ResourceInner>,
+    },
+    Late,
+}
+
+/// Weak handle letting `Resource::Unmap` enqueue deferred Xbox UMA texture uploads onto its
+/// owning [`UploadTracker`]'s batched `first_uploads` queue without keeping either the tracker or
+/// the resource alive.
+pub(super) struct UnmapUploadSink {
+    first_uploads: Weak<Mutex<FirstUploads>>,
+    owner: Weak<ResourceInner>,
+}
+
+impl UnmapUploadSink {
+    pub(super) fn queue_unmap(
+        &self,
+        backing: &Arc<XboxTextureGuestBacking>,
+        targets: Vec<usize>,
+    ) -> Result<(), Vec<usize>> {
+        let Some(first_uploads) = self.first_uploads.upgrade() else {
+            return Err(targets);
+        };
+        let mut list = first_uploads.lock().unwrap_or_else(|p| p.into_inner());
+        queue_unmap_into_list(&mut list, backing, self.owner.clone(), targets);
+        Ok(())
+    }
+}
+
+fn queue_unmap_into_list(
+    list: &mut FirstUploads,
+    backing: &Arc<XboxTextureGuestBacking>,
+    owner: Weak<ResourceInner>,
+    mut targets: Vec<usize>,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let total_subs = backing.layout.subresources.len();
+    targets.sort_unstable();
+    targets.dedup();
+    if let Some(existing) = list
+        .entries
+        .iter_mut()
+        .find(|entry| Arc::ptr_eq(&entry.backing, backing))
+    {
+        match &mut existing.kind {
+            FirstUploadKind::Unmap {
+                targets: existing_targets,
+                also_late,
+                ..
+            } => {
+                existing_targets.extend(targets);
+                existing_targets.sort_unstable();
+                existing_targets.dedup();
+                if existing_targets.len() >= total_subs {
+                    *also_late = false;
+                }
+            }
+            FirstUploadKind::Inline { .. } | FirstUploadKind::Placed { .. } => {
+                // `prepare_first_upload` runs at flush time and reads latest guest bytes across
+                // all subresources (and captures raw baselines when `ever_mapped == true`).
+            }
+            FirstUploadKind::Late => {
+                let covers_all = targets.len() >= total_subs;
+                existing.kind = FirstUploadKind::Unmap {
+                    targets,
+                    owner,
+                    also_late: !covers_all,
+                };
+            }
+        }
+        return;
+    }
+    backing.mark_first_upload_queued();
+    list.bytes = list.bytes.saturating_add(backing.estimated_prepare_bytes());
+    list.entries.push(FirstUpload {
+        backing: Arc::clone(backing),
+        kind: FirstUploadKind::Unmap {
+            targets,
+            owner,
+            also_late: false,
+        },
+    });
 }
 
 struct FirstUpload {
@@ -1377,15 +1480,6 @@ impl FirstUpload {
     #[inline]
     fn is_late(&self) -> bool {
         matches!(self.kind, FirstUploadKind::Late)
-    }
-
-    #[inline]
-    fn track_pending(&self) -> bool {
-        match self.kind {
-            FirstUploadKind::Inline { non_writable, .. } => non_writable,
-            FirstUploadKind::Placed { track_pending } => track_pending,
-            FirstUploadKind::Late => false,
-        }
     }
 }
 
@@ -1632,8 +1726,9 @@ pub struct UploadTracker {
     dstorage_notify_placed_hits: AtomicU64,
     dstorage_notify_buffer_hits: AtomicU64,
     dstorage_notify_skipped_writable: AtomicU64,
-    /// New inline textures whose content the next batch reads and uploads.
-    first_uploads: Mutex<FirstUploads>,
+    /// New inline/placed textures and deferred `Unmap` uploads whose content the next batch reads
+    /// and uploads.
+    first_uploads: Arc<Mutex<FirstUploads>>,
     /// Stops the next queueing between the mark and the list until the test lets it go.
     #[cfg(test)]
     pub(crate) first_upload_gap: Mutex<Option<Arc<nyxia_os::test_wait::BoundedBarrier>>>,
@@ -1690,7 +1785,7 @@ impl UploadTracker {
             dstorage_notify_placed_hits: AtomicU64::new(0),
             dstorage_notify_buffer_hits: AtomicU64::new(0),
             dstorage_notify_skipped_writable: AtomicU64::new(0),
-            first_uploads: Mutex::default(),
+            first_uploads: Arc::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
             #[cfg(test)]
@@ -1758,7 +1853,7 @@ impl UploadTracker {
             dstorage_notify_placed_hits: AtomicU64::new(0),
             dstorage_notify_buffer_hits: AtomicU64::new(0),
             dstorage_notify_skipped_writable: AtomicU64::new(0),
-            first_uploads: Mutex::default(),
+            first_uploads: Arc::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
             #[cfg(test)]
@@ -2173,6 +2268,15 @@ impl UploadTracker {
     /// bucket until woken by an event (`Map`, new pending content, or destroy).
     pub fn register(&self, res: &Arc<ResourceInner>) {
         if let Some(backing) = res.xbox_texture_backing.as_ref() {
+            if !res.is_non_writable_xbox_texture() {
+                backing.mark_gpu_writable();
+            }
+            if self.host.upgrade().is_some() {
+                backing.attach_unmap_sink(UnmapUploadSink {
+                    first_uploads: Arc::downgrade(&self.first_uploads),
+                    owner: Arc::downgrade(res),
+                });
+            }
             self.watch(backing);
         }
         if let Some(sync) = res.guest_va_sync.as_ref()
@@ -2458,26 +2562,39 @@ impl UploadTracker {
         );
         let jobs: Vec<_> = list
             .entries
-            .iter()
+            .iter_mut()
             .map(|entry| {
-                (
-                    Arc::clone(&entry.backing),
-                    Arc::clone(host),
-                    entry.track_pending(),
-                    entry.is_late(),
-                )
+                let job = match &mut entry.kind {
+                    FirstUploadKind::Inline { non_writable, .. } => FirstUploadJob::First {
+                        track_pending: *non_writable,
+                    },
+                    FirstUploadKind::Placed { track_pending } => FirstUploadJob::First {
+                        track_pending: *track_pending,
+                    },
+                    FirstUploadKind::Unmap { targets, owner, .. } => FirstUploadJob::Unmap {
+                        targets: std::mem::take(targets),
+                        owner: owner.clone(),
+                    },
+                    FirstUploadKind::Late => FirstUploadJob::Late,
+                };
+                (Arc::clone(&entry.backing), Arc::clone(host), job)
             })
             .collect();
         let prepared = self.prepare_pool.execute_batch(
             jobs,
             workers,
             crate::frame_cost::Category::TexturePrepare,
-            |(backing, host, track_pending, late)| {
-                if *late {
-                    backing.prepare_late_upload(host)
-                } else {
+            |(backing, host, job)| match job {
+                FirstUploadJob::First { track_pending } => {
                     backing.prepare_first_upload(host, *track_pending)
                 }
+                FirstUploadJob::Unmap { targets, owner } => {
+                    let Some(owner_res) = owner.upgrade() else {
+                        return Ok(None);
+                    };
+                    backing.prepare_unmap_upload(host, targets, Some(owner_res))
+                }
+                FirstUploadJob::Late => backing.prepare_late_upload(host),
             },
             |_| Err(GpuError::InvalidArgument("upload prepare job panicked")),
         );
@@ -2541,6 +2658,15 @@ impl UploadTracker {
                     // Already registered on `UploadTracker` and `va_index` via `ResourceInner`.
                     // `prepare_first_upload` notifies reclassification if pending subresources
                     // were discovered.
+                }
+                FirstUploadKind::Unmap { also_late, .. } => {
+                    // Already registered on `UploadTracker` and `va_index` via `ResourceInner`.
+                    // `owner_resource` in `PreparedTextureUpload` syncs `current_texture_state()`
+                    // after commit. If a `Late` entry was merged into this subset `Unmap`, recheck
+                    // on the next submission so no non-targeted dirty subresource is missed.
+                    if also_late && !backing.is_destroyed() && !backing.gpu_writable() {
+                        self.retry_at_next_submit(backing);
+                    }
                 }
                 FirstUploadKind::Late => {
                     if backing.may_wait() && backing.has_pending_unpopulated() {
