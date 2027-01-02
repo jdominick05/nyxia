@@ -133,6 +133,21 @@ pub trait GuestMemoryPinner: Send + Sync {
     ) -> Option<Vec<PinnedReadableRun>> {
         None
     }
+
+    /// Atomically validate and pin all committed, CPU-readable `(addr, size)` entries in `ranges`
+    /// under a single virtual-memory lock and pin-table lock.
+    ///
+    /// Returns `None` when the pinner does not support batch pinning (callers fall back to
+    /// per-range query + `pin_readable`). When returning `Some((guard, valid))`, `valid.len()`
+    /// MUST equal `ranges.len()`, and every index `i` with `valid[i] == true` is guaranteed to
+    /// be committed, CPU-readable, and pinned until `guard` is dropped — callers do not need
+    /// separate `is_committed_readable_guest_range` checks for those entries.
+    fn pin_readable_batch(
+        &self,
+        _ranges: &[(usize, usize)],
+    ) -> Option<(Box<dyn GuestMemoryPin>, Vec<bool>)> {
+        None
+    }
 }
 
 /// Outcome of requesting guest memory for a committed D3D12 resource.

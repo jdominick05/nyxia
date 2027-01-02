@@ -103,6 +103,10 @@ struct KernelGuestMemoryPin(#[allow(dead_code)] nyxia_hle::kernel::VirtualRangeP
 
 impl GuestMemoryPin for KernelGuestMemoryPin {}
 
+struct KernelGuestMemoryPinBatch(#[allow(dead_code)] nyxia_hle::kernel::VirtualRangePinBatch);
+
+impl GuestMemoryPin for KernelGuestMemoryPinBatch {}
+
 struct KernelGuestMemoryPinner {
     kernel: Arc<KernelContext>,
 }
@@ -153,6 +157,17 @@ impl GuestMemoryPinner for KernelGuestMemoryPinner {
                 })
                 .collect(),
         )
+    }
+
+    fn pin_readable_batch(
+        &self,
+        ranges: &[(usize, usize)],
+    ) -> Option<(Box<dyn GuestMemoryPin>, Vec<bool>)> {
+        let (batch, valid) = self.kernel.pin_virtual_ranges_readable(ranges);
+        Some((
+            Box::new(KernelGuestMemoryPinBatch(batch)) as Box<dyn GuestMemoryPin>,
+            valid,
+        ))
     }
 }
 

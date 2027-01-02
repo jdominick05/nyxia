@@ -1447,6 +1447,69 @@ fn prepare_candidate(entry: &DeferredXboxEntry) -> PreparedCandidateOutcome {
     }
 }
 
+/// Result of atomically validating and pinning eligible unpinned `GuestVaSync` upload buffers
+/// sharing the first transient pinner discovered in a buffer slice.
+struct BufferBatchPin {
+    /// Held strictly across CPU-only preparation and explicitly dropped before any `HostGpu` call.
+    _guard: Box<dyn GuestMemoryPin>,
+    /// Per-buffer coverage indexed identically to the input slice:
+    /// - `None`: not covered by this batch pin (use normal per-buffer path).
+    /// - `Some(false)`: covered and verified invalid/unreadable (return `NoOp`).
+    /// - `Some(true)`: covered, verified committed+readable, and pinned by `_guard`.
+    states: Vec<Option<bool>>,
+}
+
+impl BufferBatchPin {
+    fn acquire(buffers: &[(SlotHandle, Arc<ResourceInner>)]) -> Option<Self> {
+        let mut pinner: Option<&Arc<dyn GuestMemoryPinner>> = None;
+        let mut covered_indices: Vec<usize> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+
+        for (i, (_, res)) in buffers.iter().enumerate() {
+            if !matches!(res.handle, super::ResourceHandle::Buffer(_))
+                || res.memory_class != MemoryClass::Upload
+                || res.is_imported()
+            {
+                continue;
+            }
+            let Some(sync) = res.guest_va_sync.as_ref() else {
+                continue;
+            };
+            if sync.size == 0 || sync.has_lifetime_pin() {
+                continue;
+            }
+            let Some(buf_pinner) = sync.transient_pinner.as_ref() else {
+                continue;
+            };
+            match pinner {
+                None => pinner = Some(buf_pinner),
+                Some(first) if Arc::ptr_eq(first, buf_pinner) => {}
+                Some(_) => continue,
+            }
+            covered_indices.push(i);
+            ranges.push((sync.addr, sync.size));
+        }
+
+        let pinner = pinner?;
+        if ranges.is_empty() {
+            return None;
+        }
+        let (guard, valid) = pinner.pin_readable_batch(&ranges)?;
+        if valid.len() != ranges.len() {
+            drop(guard);
+            return None;
+        }
+        let mut states = vec![None; buffers.len()];
+        for (idx, is_valid) in covered_indices.into_iter().zip(valid) {
+            states[idx] = Some(is_valid);
+        }
+        Some(Self {
+            _guard: guard,
+            states,
+        })
+    }
+}
+
 /// Callback hook letting [`UploadTracker::reap_deferred`] non-blockingly drain completed
 /// timeline-retired inline Xbox textures without introducing a `resource` -> `device` cycle.
 pub(crate) trait DeferredInlineTextureReaper: Send + Sync {
@@ -2870,10 +2933,77 @@ impl UploadTracker {
         let mut texture_staging_submit_us = 0u64;
         let mut buffer_sync_us = 0u64;
 
+        let apply_prepared_batch = |buffers: &[(SlotHandle, Arc<ResourceInner>)],
+                                    prepared: Vec<super::PreparedBufferUpload>,
+                                    prep_us: u64,
+                                    accum: &mut FlushAccum,
+                                    clean_scan_us: &mut u64,
+                                    buffer_sync_us: &mut u64| {
+            let any_dirty = prepared
+                .iter()
+                .any(|p| matches!(p, super::PreparedBufferUpload::GuestVaSync { .. }));
+            let any_clean = prepared
+                .iter()
+                .any(|p| matches!(p, super::PreparedBufferUpload::SkippedClean));
+            if any_dirty {
+                *buffer_sync_us = buffer_sync_us.saturating_add(prep_us);
+            } else if any_clean {
+                *clean_scan_us = clean_scan_us.saturating_add(prep_us);
+            }
+            for ((_, res), item) in buffers.iter().zip(prepared) {
+                let apply_started = Instant::now();
+                let is_deferred_seq =
+                    matches!(item, super::PreparedBufferUpload::FallbackSequential);
+                let outcome = res.apply_prepared_buffer_upload(item);
+                let apply_us =
+                    u64::try_from(apply_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                match &outcome {
+                    Ok(o) if o.buffers == 0 && o.skipped_clean > 0 && is_deferred_seq => {
+                        *clean_scan_us = clean_scan_us.saturating_add(apply_us);
+                    }
+                    Ok(o) if o.buffers > 0 => {
+                        *buffer_sync_us = buffer_sync_us.saturating_add(apply_us);
+                    }
+                    Err(_) => {
+                        *buffer_sync_us = buffer_sync_us.saturating_add(apply_us);
+                    }
+                    _ => {}
+                }
+                accum.record_outcome(outcome);
+            }
+        };
+
+        let flush_buffers_sequential =
+            |buffers: &[(SlotHandle, Arc<ResourceInner>)],
+             accum: &mut FlushAccum,
+             clean_scan_us: &mut u64,
+             buffer_sync_us: &mut u64| {
+                for (_, res) in buffers {
+                    let buf_started = Instant::now();
+                    let outcome = res.flush_upload_detailed_for_tracker();
+                    let buf_us =
+                        u64::try_from(buf_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    match &outcome {
+                        Ok(o) if o.buffers == 0 && o.skipped_clean > 0 => {
+                            *clean_scan_us = clean_scan_us.saturating_add(buf_us);
+                        }
+                        Ok(o) if o.buffers > 0 => {
+                            *buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
+                        }
+                        Err(_) => {
+                            *buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
+                        }
+                        _ => {}
+                    }
+                    accum.record_outcome(outcome);
+                }
+            };
+
         // Flush non-texture Upload/GuestVaSync buffers. When hot-buffer count and aggregate bytes
         // cross the parallel threshold, fan out pure-CPU guest-RAM diff/snapshot work across
         // `self.prepare_pool` (zero host calls on workers) and apply host writes sequentially on
-        // the submitting thread in original order.
+        // the submitting thread in original order. Batch-pin eligible transient-pinner buffers
+        // strictly across CPU preparation and explicitly drop the batch guard BEFORE any host call.
         if !hot_buffers.is_empty() {
             let total_buf_bytes: u64 = hot_buffers.iter().fold(0u64, |acc, (_, res)| {
                 let bytes = res
@@ -2887,70 +3017,66 @@ impl UploadTracker {
                 total_buf_bytes,
                 self.available_prepare_parallelism(),
             );
+            let batch_pin = BufferBatchPin::acquire(&hot_buffers);
             if buf_workers > 1 {
-                let jobs: Vec<Arc<ResourceInner>> =
-                    hot_buffers.iter().map(|(_, res)| Arc::clone(res)).collect();
+                let jobs: Vec<(Arc<ResourceInner>, Option<bool>)> = hot_buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, res))| {
+                        let batch_state = batch_pin.as_ref().and_then(|bp| bp.states[i]);
+                        (Arc::clone(res), batch_state)
+                    })
+                    .collect();
                 let prep_started = Instant::now();
                 let prepared = self.prepare_pool.execute_batch(
                     jobs,
                     buf_workers,
                     crate::frame_cost::Category::Upload,
-                    |res| res.prepare_buffer_upload_for_tracker(),
+                    |(res, batch_state)| match batch_state {
+                        Some(false) => super::PreparedBufferUpload::NoOp,
+                        Some(true) => res.prepare_buffer_upload_for_tracker_prepinned(),
+                        None => res.prepare_buffer_upload_for_tracker(),
+                    },
                     |_| super::PreparedBufferUpload::FallbackSequential,
                 );
                 let prep_us = u64::try_from(prep_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                let any_dirty = prepared
+                drop(batch_pin);
+                apply_prepared_batch(
+                    &hot_buffers,
+                    prepared,
+                    prep_us,
+                    &mut accum,
+                    &mut clean_scan_us,
+                    &mut buffer_sync_us,
+                );
+            } else if let Some(batch_pin) = batch_pin {
+                let prep_started = Instant::now();
+                let prepared: Vec<super::PreparedBufferUpload> = hot_buffers
                     .iter()
-                    .any(|p| matches!(p, super::PreparedBufferUpload::GuestVaSync { .. }));
-                let any_clean = prepared
-                    .iter()
-                    .any(|p| matches!(p, super::PreparedBufferUpload::SkippedClean));
-                if any_dirty {
-                    buffer_sync_us = buffer_sync_us.saturating_add(prep_us);
-                } else if any_clean {
-                    clean_scan_us = clean_scan_us.saturating_add(prep_us);
-                }
-                for ((_, res), item) in hot_buffers.iter().zip(prepared) {
-                    let apply_started = Instant::now();
-                    let is_deferred_seq =
-                        matches!(item, super::PreparedBufferUpload::FallbackSequential);
-                    let outcome = res.apply_prepared_buffer_upload(item);
-                    let apply_us =
-                        u64::try_from(apply_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    match &outcome {
-                        Ok(o) if o.buffers == 0 && o.skipped_clean > 0 && is_deferred_seq => {
-                            clean_scan_us = clean_scan_us.saturating_add(apply_us);
-                        }
-                        Ok(o) if o.buffers > 0 => {
-                            buffer_sync_us = buffer_sync_us.saturating_add(apply_us);
-                        }
-                        Err(_) => {
-                            buffer_sync_us = buffer_sync_us.saturating_add(apply_us);
-                        }
-                        _ => {}
-                    }
-                    accum.record_outcome(outcome);
-                }
+                    .enumerate()
+                    .map(|(i, (_, res))| match batch_pin.states[i] {
+                        Some(false) => super::PreparedBufferUpload::NoOp,
+                        Some(true) => res.prepare_buffer_upload_for_tracker_prepinned(),
+                        None => res.prepare_buffer_upload_for_tracker(),
+                    })
+                    .collect();
+                let prep_us = u64::try_from(prep_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                drop(batch_pin);
+                apply_prepared_batch(
+                    &hot_buffers,
+                    prepared,
+                    prep_us,
+                    &mut accum,
+                    &mut clean_scan_us,
+                    &mut buffer_sync_us,
+                );
             } else {
-                for (_, res) in &hot_buffers {
-                    let buf_started = Instant::now();
-                    let outcome = res.flush_upload_detailed_for_tracker();
-                    let buf_us =
-                        u64::try_from(buf_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    match &outcome {
-                        Ok(o) if o.buffers == 0 && o.skipped_clean > 0 => {
-                            clean_scan_us = clean_scan_us.saturating_add(buf_us);
-                        }
-                        Ok(o) if o.buffers > 0 => {
-                            buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
-                        }
-                        Err(_) => {
-                            buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
-                        }
-                        _ => {}
-                    }
-                    accum.record_outcome(outcome);
-                }
+                flush_buffers_sequential(
+                    &hot_buffers,
+                    &mut accum,
+                    &mut clean_scan_us,
+                    &mut buffer_sync_us,
+                );
             }
         }
 
@@ -3040,23 +3166,34 @@ impl UploadTracker {
         }
 
         if !cold_buffers.is_empty() {
-            for (_, res) in &cold_buffers {
-                let buf_started = Instant::now();
-                let outcome = res.flush_upload_detailed_for_tracker();
-                let buf_us = u64::try_from(buf_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                match &outcome {
-                    Ok(o) if o.buffers == 0 && o.skipped_clean > 0 => {
-                        clean_scan_us = clean_scan_us.saturating_add(buf_us);
-                    }
-                    Ok(o) if o.buffers > 0 => {
-                        buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
-                    }
-                    Err(_) => {
-                        buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
-                    }
-                    _ => {}
-                }
-                accum.record_outcome(outcome);
+            if let Some(batch_pin) = BufferBatchPin::acquire(&cold_buffers) {
+                let prep_started = Instant::now();
+                let prepared: Vec<super::PreparedBufferUpload> = cold_buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, res))| match batch_pin.states[i] {
+                        Some(false) => super::PreparedBufferUpload::NoOp,
+                        Some(true) => res.prepare_buffer_upload_for_tracker_prepinned(),
+                        None => res.prepare_buffer_upload_for_tracker(),
+                    })
+                    .collect();
+                let prep_us = u64::try_from(prep_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                drop(batch_pin);
+                apply_prepared_batch(
+                    &cold_buffers,
+                    prepared,
+                    prep_us,
+                    &mut accum,
+                    &mut clean_scan_us,
+                    &mut buffer_sync_us,
+                );
+            } else {
+                flush_buffers_sequential(
+                    &cold_buffers,
+                    &mut accum,
+                    &mut clean_scan_us,
+                    &mut buffer_sync_us,
+                );
             }
         }
 

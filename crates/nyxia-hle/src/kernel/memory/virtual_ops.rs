@@ -20,7 +20,7 @@ use super::helpers::{
 use super::ledger::GuestCharge;
 use super::physical_change::PIN_WAIT;
 use super::pin_release::PinReleaseScope;
-use super::pins::{PinOverlap, VirtualRangePin};
+use super::pins::{PinOverlap, VirtualRangePin, VirtualRangePinBatch};
 use super::state::{VirtualAllocationInfo, VirtualMemoryState};
 use super::types::{
     ExternalGpuHeapBacking, GUEST_VA_LIMIT_40BIT, GuestGpuHeapAllocator, HostBackingKind,
@@ -693,6 +693,46 @@ impl KernelContext {
     #[must_use]
     pub fn pin_virtual_range(&self, addr: usize, size: usize) -> Option<VirtualRangePin> {
         self.pin_virtual_range_inner(addr, size, false, false)
+    }
+
+    /// Atomically validate and pin all non-placeholder, committed, CPU-readable `(addr, size)`
+    /// entries in `ranges` under a single `virtual_memory` read lock and a single `PinShard::slab`
+    /// lock.
+    ///
+    /// Returns `(batch_pin, valid)` where `valid.len() == ranges.len()` and every index `i` with
+    /// `valid[i] == true` is guaranteed committed, CPU-readable, and pinned until `batch_pin` is
+    /// dropped.
+    #[must_use]
+    pub fn pin_virtual_ranges_readable(
+        &self,
+        ranges: &[(usize, usize)],
+    ) -> (VirtualRangePinBatch, Vec<bool>) {
+        if ranges.is_empty() {
+            return (VirtualRangePinBatch::empty(), Vec::new());
+        }
+        let mut valid = vec![false; ranges.len()];
+        let mut valid_ranges = Vec::with_capacity(ranges.len());
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        for (i, &(addr, size)) in ranges.iter().enumerate() {
+            let Some(start) = NonZeroUsize::new(addr) else {
+                continue;
+            };
+            if size == 0 {
+                continue;
+            }
+            let Some(end) = addr.checked_add(size) else {
+                continue;
+            };
+            if range_allows(&guard, addr, end, false) {
+                valid[i] = true;
+                valid_ranges.push((start, end));
+            }
+        }
+        let batch_pin = guard.pins.insert_batch(&valid_ranges, false, false);
+        (batch_pin, valid)
     }
 
     /// Query and pin all non-placeholder, committed, CPU-readable sub-runs intersecting
@@ -1519,5 +1559,93 @@ mod query_and_pin_tests {
         drop(runs);
         assert!(ctx.virtual_protect(base, page, PAGE_NOACCESS).is_ok());
         assert!(ctx.virtual_free(base + 3 * page, page, MEM_DECOMMIT));
+    }
+
+    #[test]
+    fn pin_virtual_ranges_readable_validates_mixed_ranges_and_blocks_free_until_drop() {
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-pin-ranges-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let vfs = std::sync::Arc::new(nyxia_vfs::LooseDirVfs::open(&dir).expect("open temp vfs"));
+        let ctx = KernelContext::new(
+            vfs,
+            nyxia_os::default_memory().into(),
+            nyxia_os::default_clock().into(),
+        );
+        let page = ctx.memory.page_size();
+        let total = page * 5;
+        let base = ctx.virtual_alloc(0, total, MEM_RESERVE, PAGE_NOACCESS);
+        assert_ne!(base, 0);
+
+        // Layout: [RW][RO][NOACCESS][UNCOMMITTED][RW]
+        assert_ne!(ctx.virtual_alloc(base, page, MEM_COMMIT, PAGE_READWRITE), 0);
+        assert_ne!(
+            ctx.virtual_alloc(base + page, page, MEM_COMMIT, PAGE_READONLY),
+            0
+        );
+        assert_ne!(
+            ctx.virtual_alloc(base + 2 * page, page, MEM_COMMIT, PAGE_NOACCESS),
+            0
+        );
+        assert_ne!(
+            ctx.virtual_alloc(base + 4 * page, page, MEM_COMMIT, PAGE_READWRITE),
+            0
+        );
+
+        let placeholder = ctx.virtual_alloc_placeholder(0, 64 * 1024, 0);
+        assert_ne!(placeholder, 0);
+
+        // Empty batch takes zero pins.
+        let before = ctx.virtual_pins_taken();
+        let (empty_pin, empty_valid) = ctx.pin_virtual_ranges_readable(&[]);
+        assert!(empty_valid.is_empty());
+        assert_eq!(ctx.virtual_pins_taken(), before);
+        drop(empty_pin);
+
+        let ranges = [
+            (0usize, page),          // 0: null address -> invalid
+            (base, 0usize),          // 1: zero size -> invalid
+            (usize::MAX - 16, 64),   // 2: overflow -> invalid
+            (base, page),            // 3: RW -> valid
+            (base + page, page),     // 4: RO -> valid
+            (base + 2 * page, page), // 5: NOACCESS -> invalid
+            (base + 3 * page, page), // 6: uncommitted -> invalid
+            (base + 4 * page, page), // 7: RW -> valid
+            (base, 3 * page),        // 8: spans into NOACCESS -> invalid
+            (placeholder, page),     // 9: placeholder -> invalid
+            (base + total, page),    // 10: unmapped -> invalid
+        ];
+        let (batch_pin, valid) = ctx.pin_virtual_ranges_readable(&ranges);
+        assert_eq!(
+            valid,
+            vec![
+                false, false, false, true, true, false, false, true, false, false, false
+            ]
+        );
+        assert_eq!(ctx.virtual_pins_taken() - before, 3);
+
+        // Active batch pin must block revoking readability and decommit on every valid range.
+        assert!(ctx.virtual_protect(base, page, PAGE_NOACCESS).is_err());
+        assert!(
+            ctx.virtual_protect(base + page, page, PAGE_NOACCESS)
+                .is_err()
+        );
+        assert!(!ctx.virtual_free(base + 4 * page, page, MEM_DECOMMIT));
+
+        // Invalid uncommitted/noaccess ranges are unaffected by the batch pin.
+        assert!(
+            ctx.virtual_protect(base + 2 * page, page, PAGE_READONLY)
+                .is_ok()
+        );
+
+        // Dropping the batch pin restores normal protect/decommit on every pinned range.
+        drop(batch_pin);
+        assert!(ctx.virtual_protect(base, page, PAGE_NOACCESS).is_ok());
+        assert!(
+            ctx.virtual_protect(base + page, page, PAGE_NOACCESS)
+                .is_ok()
+        );
+        assert!(ctx.virtual_free(base + 4 * page, page, MEM_DECOMMIT));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

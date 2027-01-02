@@ -17,7 +17,7 @@ pub(crate) use self::fs::{
 pub use self::memory::{
     BackingAlias, GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator,
     PhysicalPageMappingOp, PhysicalPageMappingOutcome, VirtualAllocationInfo,
-    VirtualAllocationOrigin, VirtualMemoryBusy, VirtualRangePin,
+    VirtualAllocationOrigin, VirtualMemoryBusy, VirtualRangePin, VirtualRangePinBatch,
 };
 pub(crate) use self::memory::{Check, GuestCharge, PhysicalChange, detached_ledger};
 pub use self::memory::{

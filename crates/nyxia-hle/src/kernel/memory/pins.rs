@@ -83,6 +83,67 @@ impl PinSlab {
             pins_taken: 0,
         }
     }
+
+    fn insert_entry(&mut self, entry: PinEntry) -> usize {
+        debug_assert!(entry.start.get() < entry.end);
+        let slot = match self.slots.get(self.free_head).copied() {
+            Some(PinSlot::Vacant { next_free }) => {
+                let idx = self.free_head;
+                self.free_head = next_free;
+                self.slots[idx] = PinSlot::Occupied(entry);
+                idx
+            }
+            Some(PinSlot::Occupied(_)) | None => {
+                debug_assert_eq!(self.free_head, EMPTY_FREE);
+                self.free_head = EMPTY_FREE;
+                let idx = self.slots.len();
+                self.slots.push(PinSlot::Occupied(entry));
+                idx
+            }
+        };
+        self.live += 1;
+        if entry.writable {
+            self.writable_live += 1;
+        }
+        if entry.import {
+            self.import_live += 1;
+        }
+        #[cfg(test)]
+        {
+            self.pins_taken = self.pins_taken.wrapping_add(1);
+        }
+        slot
+    }
+
+    fn remove_slot(&mut self, slot: usize) {
+        let Some(entry) = self.slots.get(slot).copied().and_then(|s| match s {
+            PinSlot::Occupied(entry) => Some(entry),
+            PinSlot::Vacant { .. } => None,
+        }) else {
+            debug_assert!(false, "pin slot {slot} was out of bounds or vacant");
+            return;
+        };
+        self.slots[slot] = PinSlot::Vacant {
+            next_free: self.free_head,
+        };
+        self.free_head = slot;
+        self.live -= 1;
+        if entry.writable {
+            self.writable_live -= 1;
+        }
+        if entry.import {
+            self.import_live -= 1;
+        }
+    }
+
+    fn reset_if_empty(&mut self) {
+        if self.live == 0 {
+            debug_assert_eq!(self.writable_live, 0);
+            debug_assert_eq!(self.import_live, 0);
+            self.slots.clear();
+            self.free_head = EMPTY_FREE;
+        }
+    }
 }
 
 /// One cache-line-isolated shard of the pin table.
@@ -106,64 +167,51 @@ impl PinShard {
     }
 
     fn insert(&self, entry: PinEntry) -> usize {
-        debug_assert!(entry.start.get() < entry.end);
         let mut slab = self.slab.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = match slab.slots.get(slab.free_head).copied() {
-            Some(PinSlot::Vacant { next_free }) => {
-                let idx = slab.free_head;
-                slab.free_head = next_free;
-                slab.slots[idx] = PinSlot::Occupied(entry);
-                idx
-            }
-            Some(PinSlot::Occupied(_)) | None => {
-                debug_assert_eq!(slab.free_head, EMPTY_FREE);
-                slab.free_head = EMPTY_FREE;
-                let idx = slab.slots.len();
-                slab.slots.push(PinSlot::Occupied(entry));
-                idx
-            }
-        };
-        slab.live += 1;
-        if entry.writable {
-            slab.writable_live += 1;
-        }
-        if entry.import {
-            slab.import_live += 1;
-        }
-        #[cfg(test)]
-        {
-            slab.pins_taken = slab.pins_taken.wrapping_add(1);
-        }
+        let slot = slab.insert_entry(entry);
         self.live_count.store(slab.live, Ordering::Release);
         slot
     }
 
+    fn insert_batch(
+        &self,
+        entries: &[(NonZeroUsize, usize)],
+        writable: bool,
+        import: bool,
+    ) -> Vec<usize> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut slab = self.slab.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = Vec::with_capacity(entries.len());
+        for &(start, end) in entries {
+            slots.push(slab.insert_entry(PinEntry {
+                start,
+                end,
+                writable,
+                import,
+            }));
+        }
+        self.live_count.store(slab.live, Ordering::Release);
+        slots
+    }
+
     fn remove(&self, slot: usize) {
         let mut slab = self.slab.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = slab.slots.get(slot).copied().and_then(|s| match s {
-            PinSlot::Occupied(entry) => Some(entry),
-            PinSlot::Vacant { .. } => None,
-        }) else {
-            debug_assert!(false, "pin slot {slot} was out of bounds or vacant");
+        slab.remove_slot(slot);
+        slab.reset_if_empty();
+        self.live_count.store(slab.live, Ordering::Release);
+    }
+
+    fn remove_batch(&self, slots: &[usize]) {
+        if slots.is_empty() {
             return;
-        };
-        slab.slots[slot] = PinSlot::Vacant {
-            next_free: slab.free_head,
-        };
-        slab.free_head = slot;
-        slab.live -= 1;
-        if entry.writable {
-            slab.writable_live -= 1;
         }
-        if entry.import {
-            slab.import_live -= 1;
+        let mut slab = self.slab.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in slots {
+            slab.remove_slot(slot);
         }
-        if slab.live == 0 {
-            debug_assert_eq!(slab.writable_live, 0);
-            debug_assert_eq!(slab.import_live, 0);
-            slab.slots.clear();
-            slab.free_head = EMPTY_FREE;
-        }
+        slab.reset_if_empty();
         self.live_count.store(slab.live, Ordering::Release);
     }
 }
@@ -224,6 +272,28 @@ impl PinTable {
         VirtualRangePin {
             shard: Arc::clone(shard),
             slot,
+        }
+    }
+
+    /// Insert live pins for every `[start, end)` entry in `entries` into the calling thread's
+    /// shard under a single `PinShard::slab` lock.
+    ///
+    /// Callers must hold `virtual_memory` (for reading or writing) across both page-state
+    /// validation and this insertion.
+    pub(super) fn insert_batch(
+        &self,
+        entries: &[(NonZeroUsize, usize)],
+        writable: bool,
+        import: bool,
+    ) -> VirtualRangePinBatch {
+        if entries.is_empty() {
+            return VirtualRangePinBatch::empty();
+        }
+        let shard = self.current_shard();
+        let slots = shard.insert_batch(entries, writable, import);
+        VirtualRangePinBatch {
+            shard: Some(Arc::clone(shard)),
+            slots,
         }
     }
 
@@ -346,9 +416,39 @@ impl Drop for VirtualRangePin {
     }
 }
 
+/// Lifetime guard pinning a batch of committed, CPU-readable guest virtual-memory ranges
+/// inserted under a single `PinShard::slab` lock and released together in one lock on drop.
+///
+/// An empty batch carries no shard reference and performs zero locks on drop.
+pub struct VirtualRangePinBatch {
+    shard: Option<Arc<PinShard>>,
+    slots: Vec<usize>,
+}
+
+impl VirtualRangePinBatch {
+    /// Construct an empty batch pin guard that touches no shard lock or refcount on drop.
+    pub(super) const fn empty() -> Self {
+        Self {
+            shard: None,
+            slots: Vec::new(),
+        }
+    }
+}
+
+impl Drop for VirtualRangePinBatch {
+    fn drop(&mut self) {
+        if let Some(shard) = &self.shard
+            && !self.slots.is_empty()
+        {
+            shard.remove_batch(&self.slots);
+        }
+    }
+}
+
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<VirtualRangePin>();
+    assert_send_sync::<VirtualRangePinBatch>();
 };
 
 #[cfg(test)]
@@ -514,5 +614,52 @@ mod tests {
                 .iter()
                 .all(|s| s.live_count.load(Ordering::Acquire) == 0)
         );
+    }
+
+    #[test]
+    fn batch_insert_and_drop_reuses_slots_and_resets_when_empty() {
+        let table = PinTable::new();
+        let shard = Arc::clone(table.current_shard());
+
+        // Empty batch holds no shard reference and performs no lock on drop.
+        let empty = table.insert_batch(&[], false, false);
+        assert!(empty.shard.is_none());
+        assert!(empty.slots.is_empty());
+        assert_eq!(table.pins_taken(), 0);
+        drop(empty);
+
+        let single = table.insert(nz(0x1000), 0x2000, false, false);
+        let batch = table.insert_batch(&[(nz(0x2000), 0x3000), (nz(0x3000), 0x4000)], false, false);
+        assert_eq!(batch.slots, vec![1, 2]);
+        assert_eq!(shard.live_count.load(Ordering::Acquire), 3);
+        assert_eq!(table.pins_taken(), 3);
+        assert!(table.has_overlapping_pin(0x2500, 0x2501));
+        assert!(table.has_overlapping_pin(0x3500, 0x3501));
+
+        // Dropping the batch frees both slots onto the free list while keeping `single`.
+        drop(batch);
+        assert_eq!(shard.live_count.load(Ordering::Acquire), 1);
+        assert!(!table.has_overlapping_pin(0x2500, 0x2501));
+        assert!(table.has_overlapping_pin(0x1500, 0x1501));
+
+        let reused = table.insert_batch(&[(nz(0x4000), 0x5000), (nz(0x5000), 0x6000)], true, true);
+        assert_eq!(reused.slots, vec![2, 1]);
+        assert_eq!(shard.live_count.load(Ordering::Acquire), 3);
+        assert_eq!(table.pins_taken(), 5);
+        assert_eq!(
+            table.check_overlap_for_free(0x4500, 0x4501),
+            PinOverlap::Import
+        );
+        assert!(table.has_overlapping_writable_pin(0x5500, 0x5501));
+
+        drop(reused);
+        drop(single);
+        assert_eq!(shard.live_count.load(Ordering::Acquire), 0);
+        let slab = shard.slab.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(slab.slots.is_empty());
+        assert_eq!(slab.free_head, EMPTY_FREE);
+        assert_eq!(slab.live, 0);
+        assert_eq!(slab.writable_live, 0);
+        assert_eq!(slab.import_live, 0);
     }
 }
