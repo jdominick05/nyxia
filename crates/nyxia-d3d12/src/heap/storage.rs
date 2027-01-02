@@ -796,8 +796,8 @@ const SLOT_SET_INLINE_CAP: usize = 4;
 /// oscillation around the inline boundary does not reallocate.
 const SLOT_SET_DEMOTE_LEN: usize = 2;
 
-/// Inline small set of descriptor slot indices for reverse indexes (`texture_view_slots`,
-/// `buffer_bda_slots`). Keeps up to [`SLOT_SET_INLINE_CAP`] aliases inline with zero heap
+/// Inline small set of descriptor slot indices for reverse indexes (`texture_view_slots`).
+/// Keeps up to [`SLOT_SET_INLINE_CAP`] aliases inline with zero heap
 /// allocation and demotes back from `Many` only at `<= SLOT_SET_DEMOTE_LEN` for hysteresis.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum SlotSet {
@@ -1372,24 +1372,366 @@ impl ViewSlots {
 
 /// Coarse address-region bucket shift for [`BufferBdaSlots`] (`1 << 22` = 4 MiB per bucket).
 const BDA_BUCKET_SHIFT: u32 = 22;
+/// Inline capacity for [`BucketSlots`] before promoting to a [`PagedSlotBitSet`].
+const BUCKET_SLOTS_INLINE_CAP: usize = 8;
+/// Demote [`BucketSlots::Bitset`] back to [`BucketSlots::Inline`] only at or below this count so
+/// oscillation around the inline boundary does not reallocate.
+const BUCKET_SLOTS_DEMOTE_LEN: usize = 4;
 
 #[inline]
 const fn bda_bucket(bda: u64) -> u64 {
     bda >> BDA_BUCKET_SHIFT
 }
 
-/// Sparse reverse index mapping each non-zero host buffer device address to the slots naming it.
+#[inline]
+const fn bda_bucket_opt(bda: Option<u64>) -> Option<u64> {
+    match bda {
+        Some(addr) if addr != 0 => Some(bda_bucket(addr)),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn split_bitset_slot(slot: u32) -> (usize, usize, u64) {
+    let page_idx = (slot >> SLOT_MAP_PAGE_SHIFT) as usize;
+    let offset = (slot as usize) & SLOT_MAP_PAGE_MASK;
+    let word_idx = offset >> 6;
+    let bit_mask = 1u64 << (offset & 63);
+    (page_idx, word_idx, bit_mask)
+}
+
+/// Two-level paged bitset of descriptor slot indices (`0..MAX_DESCRIPTOR_HEAP_DESCRIPTORS`).
 ///
-/// Backed by a coarse region-bucketed `BTreeMap` of `FxHashMap` buckets keyed by
-/// `bda >> BDA_BUCKET_SHIFT` (4 MiB regions) so hot-path per-slot commit updates run in O(1)
-/// inside a bucket while keeping the outer tree tiny and cache-resident, and retirement/scrub
-/// range queries stay exact over `[base, end)`.
+/// Uses 256-slot `[u64; 4]` (32-byte) pages allocated lazily with a bounded freelist mirroring
+/// [`SlotMap`], giving O(1) direct-indexed set/clear with zero hashing and fast
+/// `trailing_zeros()` iteration over populated words.
+#[derive(Clone, Debug, Default)]
+struct PagedSlotBitSet {
+    pages: Vec<Option<Box<[u64; SLOT_MAP_MASK_WORDS]>>>,
+    freelist: Vec<Box<[u64; SLOT_MAP_MASK_WORDS]>>,
+    len: usize,
+}
+
+impl PagedSlotBitSet {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn freelist_len(&self) -> usize {
+        self.freelist.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn contains(&self, slot: u32) -> bool {
+        let (page_idx, word_idx, bit_mask) = split_bitset_slot(slot);
+        self.pages
+            .get(page_idx)
+            .and_then(Option::as_deref)
+            .is_some_and(|page| page[word_idx] & bit_mask != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: u32) -> bool {
+        let (page_idx, word_idx, bit_mask) = split_bitset_slot(slot);
+        if page_idx >= MAX_SLOT_MAP_PAGES {
+            return false;
+        }
+        if page_idx >= self.pages.len() {
+            self.pages.resize_with(page_idx + 1, || None);
+        }
+        let freelist = &mut self.freelist;
+        let page = self.pages[page_idx].get_or_insert_with(|| {
+            freelist
+                .pop()
+                .unwrap_or_else(|| Box::new([0; SLOT_MAP_MASK_WORDS]))
+        });
+        let word = &mut page[word_idx];
+        if *word & bit_mask != 0 {
+            return false;
+        }
+        *word |= bit_mask;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn remove(&mut self, slot: u32) -> bool {
+        let (page_idx, word_idx, bit_mask) = split_bitset_slot(slot);
+        let Some(page_opt) = self.pages.get_mut(page_idx) else {
+            return false;
+        };
+        let became_empty = {
+            let Some(page) = page_opt.as_deref_mut() else {
+                return false;
+            };
+            let word = &mut page[word_idx];
+            if *word & bit_mask == 0 {
+                return false;
+            }
+            *word &= !bit_mask;
+            self.len -= 1;
+            *word == 0 && *page == [0; SLOT_MAP_MASK_WORDS]
+        };
+        if became_empty
+            && let Some(empty_page) = page_opt.take()
+            && self.freelist.len() < SLOT_MAP_FREELIST_CAP
+        {
+            self.freelist.push(empty_page);
+        }
+        true
+    }
+
+    #[inline]
+    fn for_each<F: FnMut(u32)>(&self, mut f: F) {
+        for (page_idx, page_opt) in self.pages.iter().enumerate() {
+            let Some(page) = page_opt.as_deref() else {
+                continue;
+            };
+            let page_base = (page_idx as u32) << SLOT_MAP_PAGE_SHIFT;
+            for (word_idx, &word) in page.iter().enumerate() {
+                let mut bits = word;
+                if bits == 0 {
+                    continue;
+                }
+                let word_base = page_base | ((word_idx as u32) << 6);
+                while bits != 0 {
+                    let bit = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    f(word_base | bit);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn drain_into_inline(&mut self) -> ([u32; BUCKET_SLOTS_INLINE_CAP], u8) {
+        let mut inline = [0u32; BUCKET_SLOTS_INLINE_CAP];
+        let mut n = 0usize;
+        self.for_each(|slot| {
+            if n < BUCKET_SLOTS_INLINE_CAP {
+                inline[n] = slot;
+                n += 1;
+            }
+        });
+        debug_assert_eq!(n, self.len);
+        (inline, n as u8)
+    }
+
+    fn remove_if<F: FnMut(u32) -> bool>(&mut self, mut pred: F, out: &mut Vec<u32>) {
+        for (page_idx, page_opt) in self.pages.iter_mut().enumerate() {
+            let became_empty = {
+                let Some(page) = page_opt.as_deref_mut() else {
+                    continue;
+                };
+                let page_base = (page_idx as u32) << SLOT_MAP_PAGE_SHIFT;
+                let mut any_word_non_empty = false;
+                for (word_idx, word) in page.iter_mut().enumerate() {
+                    let mut bits = *word;
+                    if bits == 0 {
+                        continue;
+                    }
+                    let word_base = page_base | ((word_idx as u32) << 6);
+                    let mut keep_bits = bits;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros();
+                        let mask = 1u64 << bit;
+                        bits &= bits - 1;
+                        let slot = word_base | bit;
+                        if pred(slot) {
+                            keep_bits &= !mask;
+                            out.push(slot);
+                            self.len -= 1;
+                        }
+                    }
+                    *word = keep_bits;
+                    if keep_bits != 0 {
+                        any_word_non_empty = true;
+                    }
+                }
+                !any_word_non_empty
+            };
+            if became_empty
+                && let Some(empty_page) = page_opt.take()
+                && self.freelist.len() < SLOT_MAP_FREELIST_CAP
+            {
+                self.freelist.push(empty_page);
+            }
+        }
+    }
+}
+
+/// Hybrid slot set for one 4 MiB [`BufferBdaSlots`] region bucket.
 ///
-/// Invariant: every bucket in `buckets` is non-empty, and every [`SlotSet`] inside a bucket is
-/// non-empty.
+/// Stores up to [`BUCKET_SLOTS_INLINE_CAP`] descriptor slot indices inline with zero heap
+/// allocations, promotes to [`PagedSlotBitSet`] for hot ring/slab buckets, and demotes back at
+/// `<= BUCKET_SLOTS_DEMOTE_LEN` for hysteresis.
+#[derive(Clone, Debug)]
+enum BucketSlots {
+    /// Invariant: `len as usize <= BUCKET_SLOTS_INLINE_CAP`, distinct entries in `slots[..len]`,
+    /// unused tail entries zeroed.
+    Inline([u32; BUCKET_SLOTS_INLINE_CAP], u8),
+    /// Invariant: `bitset.len() > BUCKET_SLOTS_DEMOTE_LEN`.
+    Bitset(Box<PagedSlotBitSet>),
+}
+
+impl Default for BucketSlots {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline([0; BUCKET_SLOTS_INLINE_CAP], 0)
+    }
+}
+
+impl BucketSlots {
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(_, len) => *len as usize,
+            Self::Bitset(bitset) => bitset.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline(_, len) => *len == 0,
+            Self::Bitset(bitset) => bitset.is_empty(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn contains(&self, slot: u32) -> bool {
+        match self {
+            Self::Inline(slots, len) => slots[..*len as usize].contains(&slot),
+            Self::Bitset(bitset) => bitset.contains(slot),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: u32) -> bool {
+        if slot >= MAX_DESCRIPTOR_HEAP_DESCRIPTORS {
+            return false;
+        }
+        match self {
+            Self::Inline(slots, len) => {
+                let n = *len as usize;
+                if slots[..n].contains(&slot) {
+                    return false;
+                }
+                if n < BUCKET_SLOTS_INLINE_CAP {
+                    slots[n] = slot;
+                    *len = (n + 1) as u8;
+                    return true;
+                }
+                let mut bitset = Box::new(PagedSlotBitSet::default());
+                for &existing in &slots[..n] {
+                    bitset.insert(existing);
+                }
+                let inserted = bitset.insert(slot);
+                *self = Self::Bitset(bitset);
+                inserted
+            }
+            Self::Bitset(bitset) => bitset.insert(slot),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, slot: u32) -> bool {
+        match self {
+            Self::Inline(slots, len) => {
+                let n = *len as usize;
+                let Some(pos) = slots[..n].iter().position(|&s| s == slot) else {
+                    return false;
+                };
+                let last = n - 1;
+                slots[pos] = slots[last];
+                slots[last] = 0;
+                *len = last as u8;
+                true
+            }
+            Self::Bitset(bitset) => {
+                if !bitset.remove(slot) {
+                    return false;
+                }
+                if bitset.len() > 0 && bitset.len() <= BUCKET_SLOTS_DEMOTE_LEN {
+                    let (inline, n) = bitset.drain_into_inline();
+                    *self = Self::Inline(inline, n);
+                }
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each<F: FnMut(u32)>(&self, mut f: F) {
+        match self {
+            Self::Inline(slots, len) => {
+                for &slot in &slots[..*len as usize] {
+                    f(slot);
+                }
+            }
+            Self::Bitset(bitset) => bitset.for_each(f),
+        }
+    }
+
+    #[inline]
+    fn drain_all(self, out: &mut Vec<u32>) {
+        self.for_each(|slot| out.push(slot));
+    }
+
+    fn remove_if<F: FnMut(u32) -> bool>(&mut self, mut pred: F, out: &mut Vec<u32>) {
+        match self {
+            Self::Inline(slots, len) => {
+                let mut i = 0usize;
+                let mut n = *len as usize;
+                while i < n {
+                    let slot = slots[i];
+                    if pred(slot) {
+                        out.push(slot);
+                        n -= 1;
+                        slots[i] = slots[n];
+                        slots[n] = 0;
+                    } else {
+                        i += 1;
+                    }
+                }
+                *len = n as u8;
+            }
+            Self::Bitset(bitset) => {
+                bitset.remove_if(pred, out);
+                if bitset.len() > 0 && bitset.len() <= BUCKET_SLOTS_DEMOTE_LEN {
+                    let (inline, n) = bitset.drain_into_inline();
+                    *self = Self::Inline(inline, n);
+                }
+            }
+        }
+    }
+}
+
+/// Sparse reverse index mapping each 4 MiB host buffer device address bucket to the descriptor
+/// slots referencing buffers in that bucket.
+///
+/// Keyed solely by `bda >> BDA_BUCKET_SHIFT` (4 MiB regions) with hybrid inline/paged-bitset
+/// buckets so dynamic ring buffer offset rotations inside the same 4 MiB slab become an O(1)
+/// no-op with zero map lookups, allocations, or bit writes, and cross-bucket updates avoid inner
+/// hashing. Both retirement invalidation and reap-time scrubbing validate exact
+/// `slot_buffer_bda(slots[s])` membership against target `[base, end)` intervals under the heap's
+/// `slots` lock, preserving live sibling buffers sharing a boundary 4 MiB bucket.
+///
+/// Invariant: every bucket in `buckets` is non-empty.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BufferBdaSlots {
-    buckets: BTreeMap<u64, HashMap<u64, SlotSet, FxBuildHasher>>,
+    buckets: BTreeMap<u64, BucketSlots>,
 }
 
 impl BufferBdaSlots {
@@ -1406,23 +1748,44 @@ impl BufferBdaSlots {
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn get(&self, bda: &u64) -> Option<&SlotSet> {
-        let addr = *bda;
-        if addr == 0 {
+    pub(crate) fn bucket_len(&self, bda: u64) -> Option<usize> {
+        if bda == 0 {
             return None;
         }
-        self.buckets.get(&bda_bucket(addr))?.get(&addr)
+        self.buckets.get(&bda_bucket(bda)).map(BucketSlots::len)
     }
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn contains_key(&self, bda: &u64) -> bool {
-        self.get(bda).is_some()
+    pub(crate) fn contains_bucket(&self, bda: u64) -> bool {
+        bda != 0 && self.buckets.contains_key(&bda_bucket(bda))
     }
 
     #[cfg(test)]
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &u64> {
-        self.buckets.values().flat_map(HashMap::keys)
+    #[inline]
+    pub(crate) fn contains_slot(&self, bda: u64, slot: u32) -> bool {
+        bda != 0
+            && self
+                .buckets
+                .get(&bda_bucket(bda))
+                .is_some_and(|bucket| bucket.contains(slot))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_slots(&self, bda: u64) -> Option<Vec<u32>> {
+        if bda == 0 {
+            return None;
+        }
+        let bucket = self.buckets.get(&bda_bucket(bda))?;
+        let mut slots = Vec::with_capacity(bucket.len());
+        bucket.for_each(|slot| slots.push(slot));
+        slots.sort_unstable();
+        Some(slots)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_keys(&self) -> impl Iterator<Item = &u64> {
+        self.buckets.keys()
     }
 
     #[cfg(test)]
@@ -1431,121 +1794,85 @@ impl BufferBdaSlots {
         self.buckets.clear();
     }
 
-    /// Record `slot` as referencing non-zero `bda`.
     #[inline]
-    pub(crate) fn insert_slot(&mut self, bda: u64, slot: u32) {
-        if bda == 0 {
+    fn insert_slot_in_bucket(&mut self, key: u64, slot: u32) {
+        if slot >= MAX_DESCRIPTOR_HEAP_DESCRIPTORS {
             return;
         }
-        self.buckets
-            .entry(bda_bucket(bda))
-            .or_insert_with(|| HashMap::with_hasher(FxBuildHasher))
-            .entry(bda)
-            .or_default()
-            .insert(slot);
+        self.buckets.entry(key).or_default().insert(slot);
     }
 
-    /// Remove `slot` from non-zero `bda`, pruning the address key and bucket when empty.
     #[inline]
-    pub(crate) fn remove_slot(&mut self, bda: u64, slot: u32) {
-        if bda == 0 {
-            return;
-        }
-        if let btree_map::Entry::Occupied(mut bucket_entry) = self.buckets.entry(bda_bucket(bda)) {
+    fn remove_slot_in_bucket(&mut self, key: u64, slot: u32) {
+        if let btree_map::Entry::Occupied(mut bucket_entry) = self.buckets.entry(key) {
             let bucket = bucket_entry.get_mut();
-            if let hash_map::Entry::Occupied(mut slot_entry) = bucket.entry(bda) {
-                slot_entry.get_mut().remove(slot);
-                if slot_entry.get().is_empty() {
-                    slot_entry.remove();
-                }
-            }
+            bucket.remove(slot);
             if bucket.is_empty() {
                 bucket_entry.remove();
             }
         }
     }
 
-    /// Apply one `(old_bda -> new_bda)` transition for `slot`, avoiding a second outer-map lookup
-    /// when both addresses fall inside the same region bucket.
+    /// Record `slot` as referencing non-zero `bda`.
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn apply_change(&mut self, slot: u32, old_bda: Option<u64>, new_bda: Option<u64>) {
-        if old_bda == new_bda {
+    pub(crate) fn insert_slot(&mut self, bda: u64, slot: u32) {
+        if bda == 0 {
             return;
         }
-        if let (Some(prev), Some(next)) = (old_bda, new_bda)
-            && prev != 0
-            && next != 0
-            && bda_bucket(prev) == bda_bucket(next)
-        {
-            match self.buckets.entry(bda_bucket(next)) {
-                btree_map::Entry::Occupied(mut bucket_entry) => {
-                    let bucket = bucket_entry.get_mut();
-                    if let hash_map::Entry::Occupied(mut slot_entry) = bucket.entry(prev) {
-                        slot_entry.get_mut().remove(slot);
-                        if slot_entry.get().is_empty() {
-                            slot_entry.remove();
-                        }
-                    }
-                    bucket.entry(next).or_default().insert(slot);
-                }
-                btree_map::Entry::Vacant(vacant) => {
-                    let mut bucket = HashMap::with_hasher(FxBuildHasher);
-                    let mut set = SlotSet::Empty;
-                    set.insert(slot);
-                    bucket.insert(next, set);
-                    vacant.insert(bucket);
-                }
-            }
-            return;
-        }
-        if let Some(prev) = old_bda {
-            self.remove_slot(prev, slot);
-        }
-        if let Some(next) = new_bda {
-            self.insert_slot(next, slot);
-        }
+        self.insert_slot_in_bucket(bda_bucket(bda), slot);
     }
 
+    /// Remove `slot` from non-zero `bda`'s bucket, pruning the bucket when empty.
+    #[cfg(test)]
     #[inline]
-    fn remove_slot_from_bucket(
-        bucket: &mut HashMap<u64, SlotSet, FxBuildHasher>,
-        bda: u64,
-        slot: u32,
-    ) {
-        if let hash_map::Entry::Occupied(mut slot_entry) = bucket.entry(bda) {
-            slot_entry.get_mut().remove(slot);
-            if slot_entry.get().is_empty() {
-                slot_entry.remove();
-            }
+    pub(crate) fn remove_slot(&mut self, bda: u64, slot: u32) {
+        if bda == 0 {
+            return;
+        }
+        self.remove_slot_in_bucket(bda_bucket(bda), slot);
+    }
+
+    /// Apply one `(old_bda -> new_bda)` transition for `slot`.
+    ///
+    /// Transitions that stay inside the same 4 MiB bucket (including identical BDAs and zero/None
+    /// pairs) return immediately with zero map lookups or writes.
+    #[inline]
+    pub(crate) fn apply_change(&mut self, slot: u32, old_bda: Option<u64>, new_bda: Option<u64>) {
+        let prev_bucket = bda_bucket_opt(old_bda);
+        let next_bucket = bda_bucket_opt(new_bda);
+        if prev_bucket == next_bucket {
+            return;
+        }
+        if let Some(prev) = prev_bucket {
+            self.remove_slot_in_bucket(prev, slot);
+        }
+        if let Some(next) = next_bucket {
+            self.insert_slot_in_bucket(next, slot);
         }
     }
 
     fn drain_bucket_changes(
-        bucket: &mut HashMap<u64, SlotSet, FxBuildHasher>,
+        bucket: &mut BucketSlots,
         key: u64,
         changes: &[(u32, Option<u64>, Option<u64>)],
         mut i: usize,
     ) -> usize {
         while i < changes.len() {
             let (s, old_b, new_b) = changes[i];
-            if old_b == new_b {
+            let p = bda_bucket_opt(old_b);
+            let n = bda_bucket_opt(new_b);
+            if p == n {
                 i += 1;
                 continue;
             }
-            let p = old_b.filter(|&a| a != 0);
-            let n = new_b.filter(|&a| a != 0);
             match (p, n) {
-                (Some(pa), Some(na)) if bda_bucket(pa) == key && bda_bucket(na) == key => {
-                    Self::remove_slot_from_bucket(bucket, pa, s);
-                    bucket.entry(na).or_default().insert(s);
+                (None, Some(na)) if na == key => {
+                    bucket.insert(s);
                 }
-                (None, Some(na)) if bda_bucket(na) == key => {
-                    bucket.entry(na).or_default().insert(s);
+                (Some(pa), None) if pa == key => {
+                    bucket.remove(s);
                 }
-                (Some(pa), None) if bda_bucket(pa) == key => {
-                    Self::remove_slot_from_bucket(bucket, pa, s);
-                }
-                (None, None) => {}
                 _ => break,
             }
             i += 1;
@@ -1560,13 +1887,9 @@ impl BufferBdaSlots {
     ) -> usize {
         while i < changes.len() {
             let (_, old_b, new_b) = changes[i];
-            if old_b == new_b {
-                i += 1;
-                continue;
-            }
-            let p = old_b.filter(|&a| a != 0);
-            let n = new_b.filter(|&a| a != 0);
-            if matches!((p, n), (Some(pa), None) if bda_bucket(pa) == key) {
+            let p = bda_bucket_opt(old_b);
+            let n = bda_bucket_opt(new_b);
+            if p == n || (p == Some(key) && n.is_none()) {
                 i += 1;
             } else {
                 break;
@@ -1575,32 +1898,29 @@ impl BufferBdaSlots {
         i
     }
 
-    /// Apply a batch of `(slot, old_bda, new_bda)` transitions while caching the active bucket
-    /// lookup across consecutive entries targeting the same 4 MiB slab.
+    /// Apply a batch of `(slot, old_bda, new_bda)` transitions while skipping same-bucket
+    /// rotations in O(1) and caching the active bucket lookup across consecutive entries targeting
+    /// the same 4 MiB slab.
     pub(crate) fn apply_changes(&mut self, changes: &[(u32, Option<u64>, Option<u64>)]) {
         let mut i = 0;
         while i < changes.len() {
             let (slot, old_bda, new_bda) = changes[i];
-            if old_bda == new_bda {
+            let prev_bucket = bda_bucket_opt(old_bda);
+            let next_bucket = bda_bucket_opt(new_bda);
+            if prev_bucket == next_bucket {
                 i += 1;
                 continue;
             }
-            let prev = old_bda.filter(|&a| a != 0);
-            let next = new_bda.filter(|&a| a != 0);
-            let key = match (prev, next) {
-                (Some(p), Some(n)) if bda_bucket(p) == bda_bucket(n) => bda_bucket(n),
-                (None, Some(n)) => bda_bucket(n),
-                (Some(p), None) => bda_bucket(p),
+            let key = match (prev_bucket, next_bucket) {
+                (None, Some(n)) => n,
+                (Some(p), None) => p,
                 (Some(p), Some(n)) => {
-                    self.remove_slot(p, slot);
-                    self.insert_slot(n, slot);
+                    self.remove_slot_in_bucket(p, slot);
+                    self.insert_slot_in_bucket(n, slot);
                     i += 1;
                     continue;
                 }
-                (None, None) => {
-                    i += 1;
-                    continue;
-                }
+                (None, None) => unreachable!(),
             };
             let remove_empty = match self.buckets.entry(key) {
                 btree_map::Entry::Occupied(mut occ) => {
@@ -1612,8 +1932,8 @@ impl BufferBdaSlots {
                     false
                 }
                 btree_map::Entry::Vacant(vac) => {
-                    if next.is_some() {
-                        let bucket = vac.insert(HashMap::with_hasher(FxBuildHasher));
+                    if next_bucket.is_some() {
+                        let bucket = vac.insert(BucketSlots::default());
                         i = Self::drain_bucket_changes(bucket, key, changes, i);
                         bucket.is_empty()
                     } else {
@@ -1628,31 +1948,38 @@ impl BufferBdaSlots {
         }
     }
 
-    /// Visit every `(bda, slot_set)` entry with `base <= bda && bda < end`.
-    pub(crate) fn for_each_in_range<F: FnMut(u64, &SlotSet)>(&self, base: u64, end: u64, mut f: F) {
+    /// Visit every candidate slot in buckets intersecting `[base, end)`.
+    ///
+    /// Callers must verify exact `slot_buffer_bda(slots[s])` membership in `[base, end)` because
+    /// boundary buckets may also contain slots referencing live sibling buffers.
+    pub(crate) fn for_each_in_range<F: FnMut(u32)>(&self, base: u64, end: u64, mut f: F) {
         if base >= end || self.buckets.is_empty() {
             return;
         }
         let first_bucket = bda_bucket(base);
         let last_bucket = bda_bucket(end - 1);
-        for (&bucket_key, bucket) in self.buckets.range(first_bucket..=last_bucket) {
-            if bucket_key > first_bucket && bucket_key < last_bucket {
-                for (&bda, slot_set) in bucket {
-                    f(bda, slot_set);
-                }
-            } else {
-                for (&bda, slot_set) in bucket {
-                    if base <= bda && bda < end {
-                        f(bda, slot_set);
-                    }
-                }
-            }
+        for bucket in self
+            .buckets
+            .range(first_bucket..=last_bucket)
+            .map(|(_, b)| b)
+        {
+            bucket.for_each(&mut f);
         }
     }
 
-    /// Remove every entry with `base <= bda && bda < end`, appending their slots to `out` and
-    /// pruning any buckets that become empty.
-    pub(crate) fn remove_range(&mut self, base: u64, end: u64, out: &mut Vec<u32>) {
+    /// Remove slots covered by `[base, end)`, appending removed slots to `out` and pruning empty
+    /// buckets.
+    ///
+    /// Strictly interior buckets (`first_bucket < key < last_bucket`) are drained completely;
+    /// boundary buckets filter each slot through `matches_slot` so live sibling buffers sharing a
+    /// boundary 4 MiB bucket stay indexed.
+    pub(crate) fn remove_range<F: FnMut(u32) -> bool>(
+        &mut self,
+        base: u64,
+        end: u64,
+        mut matches_slot: F,
+        out: &mut Vec<u32>,
+    ) {
         if base >= end || self.buckets.is_empty() {
             return;
         }
@@ -1661,19 +1988,10 @@ impl BufferBdaSlots {
         let mut empty_buckets: Vec<u64> = Vec::new();
         for (&bucket_key, bucket) in self.buckets.range_mut(first_bucket..=last_bucket) {
             if bucket_key > first_bucket && bucket_key < last_bucket {
-                for (_, slot_set) in bucket.drain() {
-                    out.extend(slot_set);
-                }
+                std::mem::take(bucket).drain_all(out);
                 empty_buckets.push(bucket_key);
             } else {
-                bucket.retain(|&bda, slot_set| {
-                    if base <= bda && bda < end {
-                        out.extend(std::mem::take(slot_set));
-                        false
-                    } else {
-                        true
-                    }
-                });
+                bucket.remove_if(&mut matches_slot, out);
                 if bucket.is_empty() {
                     empty_buckets.push(bucket_key);
                 }
@@ -1704,7 +2022,7 @@ pub struct HeapEntry {
     ///
     /// Lock order: acquired strictly AFTER `slots` (never reverse).
     pub(crate) texture_view_slots: RwLock<ViewSlots>,
-    /// Sparse reverse index mapping each non-zero host buffer device address stored in
+    /// Sparse reverse index mapping each 4 MiB host buffer device address bucket stored in
     /// `CBV_SRV_UAV` `slots` (`Descriptor::Buffer`) to the slot indices referencing it, enabling
     /// O(log N + K) range invalidation and reap-time host scrubbing without scanning full heaps.
     ///
@@ -1815,7 +2133,7 @@ impl HeapEntry {
     ) {
         let old_bda = slot_buffer_bda(old);
         let new_bda = slot_buffer_bda(new);
-        if old_bda == new_bda {
+        if bda_bucket_opt(old_bda) == bda_bucket_opt(new_bda) {
             return;
         }
         let mut index = self
@@ -2338,9 +2656,12 @@ mod slot_set_tests {
 
 #[cfg(test)]
 mod buffer_bda_slots_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::{
-        BDA_BUCKET_SHIFT, BufferBdaSlots, ViewSlots, apply_buffer_bda_slot_change,
-        apply_texture_view_slot_change,
+        BDA_BUCKET_SHIFT, BUCKET_SLOTS_DEMOTE_LEN, BUCKET_SLOTS_INLINE_CAP, BucketSlots,
+        BufferBdaSlots, MAX_DESCRIPTOR_HEAP_DESCRIPTORS, ViewSlots, apply_buffer_bda_slot_change,
+        apply_texture_view_slot_change, bda_bucket,
     };
     use gantry_host_api::TextureViewId;
 
@@ -2348,13 +2669,13 @@ mod buffer_bda_slots_tests {
 
     fn collect_range(index: &BufferBdaSlots, base: u64, end: u64) -> Vec<u32> {
         let mut slots = Vec::new();
-        index.for_each_in_range(base, end, |_, set| slots.extend(set));
+        index.for_each_in_range(base, end, |slot| slots.push(slot));
         slots.sort_unstable();
         slots
     }
 
     #[test]
-    fn single_bucket_and_multi_slot_same_bda() {
+    fn single_bucket_and_multi_slot_same_bucket() {
         let mut index = BufferBdaSlots::default();
         assert!(index.is_empty());
         assert_eq!(index.bucket_count(), 0);
@@ -2364,36 +2685,185 @@ mod buffer_bda_slots_tests {
         // Zero BDA is ignored.
         index.insert_slot(0, 99);
         assert!(index.is_empty());
-        assert!(index.get(&0).is_none());
-        assert!(!index.contains_key(&0));
+        assert!(index.bucket_len(0).is_none());
+        assert!(!index.contains_bucket(0));
+
+        // Out-of-bounds slot index is ignored cleanly without creating an empty bucket.
+        index.insert_slot(a, MAX_DESCRIPTOR_HEAP_DESCRIPTORS);
+        assert!(index.is_empty());
+        assert_eq!(index.bucket_count(), 0);
 
         index.insert_slot(a, 1);
         index.insert_slot(a, 2);
         index.insert_slot(b, 3);
+        // Duplicate insert in same bucket does not inflate bucket length.
+        index.insert_slot(b, 1);
         assert_eq!(index.bucket_count(), 1);
-        assert_eq!(index.get(&a).map(|s| s.len()), Some(2));
-        assert!(index.contains_key(&b));
+        assert_eq!(index.bucket_len(a), Some(3));
+        assert_eq!(index.bucket_slots(a), Some(vec![1, 2, 3]));
+        assert!(index.contains_slot(b, 3));
 
-        // Removing one of two slots at `a` keeps both key and bucket.
+        // Removing slots decrements bucket length and prunes the bucket only when empty.
         index.remove_slot(a, 1);
-        assert_eq!(index.get(&a).map(|s| s.len()), Some(1));
+        assert_eq!(index.bucket_len(a), Some(2));
         assert_eq!(index.bucket_count(), 1);
 
-        // Removing last slot at `a` drops key `a` while preserving bucket via `b`.
         index.remove_slot(a, 2);
-        assert!(!index.contains_key(&a));
-        assert!(index.contains_key(&b));
+        assert_eq!(index.bucket_len(a), Some(1));
+        assert!(index.contains_slot(b, 3));
         assert_eq!(index.bucket_count(), 1);
 
-        // Removing last slot at `b` prunes the bucket completely.
         index.remove_slot(b, 3);
         assert!(index.is_empty());
         assert_eq!(index.bucket_count(), 0);
-        assert_eq!(index.keys().count(), 0);
+        assert_eq!(index.bucket_keys().count(), 0);
     }
 
     #[test]
-    fn cross_bucket_range_queries_and_removal_exact_boundaries() {
+    fn bucket_slots_promote_demote_hysteresis_and_sparse_high_slots() {
+        let mut bucket = BucketSlots::default();
+        assert!(bucket.is_empty());
+        assert_eq!(bucket.len(), 0);
+        assert!(matches!(bucket, BucketSlots::Inline(_, 0)));
+
+        // Out-of-bounds slot is rejected without promoting.
+        assert!(!bucket.insert(MAX_DESCRIPTOR_HEAP_DESCRIPTORS));
+        assert!(bucket.is_empty());
+
+        let sparse_slots = [
+            0u32,
+            63,
+            64,
+            255,
+            256,
+            350_000,
+            1_245_183,
+            MAX_DESCRIPTOR_HEAP_DESCRIPTORS - 1,
+        ];
+        assert_eq!(sparse_slots.len(), BUCKET_SLOTS_INLINE_CAP);
+        for (idx, &slot) in sparse_slots.iter().enumerate() {
+            assert!(bucket.insert(slot));
+            assert!(matches!(bucket, BucketSlots::Inline(_, _)));
+            assert_eq!(bucket.len(), idx + 1);
+            assert!(bucket.contains(slot));
+        }
+        // Duplicate insert in Inline.
+        assert!(!bucket.insert(256));
+        assert!(matches!(bucket, BucketSlots::Inline(_, 8)));
+
+        // 9th distinct slot promotes to paged Bitset.
+        assert!(bucket.insert(512));
+        assert!(matches!(bucket, BucketSlots::Bitset(_)));
+        assert_eq!(bucket.len(), 9);
+        assert!(!bucket.insert(512));
+        assert!(!bucket.insert(MAX_DESCRIPTOR_HEAP_DESCRIPTORS));
+        for &slot in sparse_slots.iter().chain([512u32].iter()) {
+            assert!(bucket.contains(slot));
+        }
+
+        // Remove & re-insert across page boundary exercises the empty-page freelist.
+        assert!(bucket.remove(350_000));
+        assert_eq!(bucket.len(), 8);
+        assert!(matches!(bucket, BucketSlots::Bitset(ref b) if b.freelist_len() == 1));
+        assert!(!bucket.contains(350_000));
+        assert!(bucket.insert(700_000));
+        assert!(matches!(bucket, BucketSlots::Bitset(ref b) if b.freelist_len() == 0));
+        assert!(bucket.contains(700_000));
+
+        // Hysteresis: 9 -> 8 -> 7 -> 6 -> 5 stay in Bitset.
+        for &drop_slot in &[700_000u32, 63, 64, 255] {
+            assert!(bucket.remove(drop_slot));
+            assert!(matches!(bucket, BucketSlots::Bitset(_)));
+        }
+        assert_eq!(bucket.len(), 5);
+        assert!(bucket.insert(63));
+        assert!(matches!(bucket, BucketSlots::Bitset(_)));
+        assert!(bucket.remove(63));
+
+        // 5 -> 4 demotes back to Inline.
+        assert!(bucket.remove(256));
+        assert_eq!(bucket.len(), BUCKET_SLOTS_DEMOTE_LEN);
+        assert!(matches!(bucket, BucketSlots::Inline(_, 4)));
+        let mut remaining = Vec::new();
+        bucket.for_each(|s| remaining.push(s));
+        remaining.sort_unstable();
+        assert_eq!(
+            remaining,
+            vec![0, 512, 1_245_183, MAX_DESCRIPTOR_HEAP_DESCRIPTORS - 1]
+        );
+
+        // Drain to empty.
+        for s in remaining {
+            assert!(bucket.remove(s));
+        }
+        assert!(bucket.is_empty());
+    }
+
+    #[test]
+    fn boundary_bucket_remove_range_preserves_live_sibling_and_prunes_after_both() {
+        for count_per_buf in [2usize, 12usize] {
+            let mut index = BufferBdaSlots::default();
+            let mut slot_to_bda = BTreeMap::new();
+            let base_a = BUCKET_SIZE * 7 + 0x1000;
+            let end_a = base_a + 0x2000;
+            let base_b = BUCKET_SIZE * 7 + 0x4000;
+            let end_b = base_b + 0x2000;
+
+            let mut expected_a = Vec::new();
+            let mut expected_b = Vec::new();
+            for i in 0..count_per_buf {
+                let sa = (i * 3) as u32;
+                let sb = (i * 3 + 1000) as u32;
+                let ba = base_a + (i as u64) * 64;
+                let bb = base_b + (i as u64) * 64;
+                index.insert_slot(ba, sa);
+                index.insert_slot(bb, sb);
+                slot_to_bda.insert(sa, ba);
+                slot_to_bda.insert(sb, bb);
+                expected_a.push(sa);
+                expected_b.push(sb);
+            }
+            assert_eq!(index.bucket_count(), 1);
+            assert_eq!(index.bucket_len(base_a), Some(count_per_buf * 2));
+
+            // Removing buffer A removes only A's slots; sibling B stays intact in the same bucket.
+            let mut removed = Vec::new();
+            index.remove_range(
+                base_a,
+                end_a,
+                |s| {
+                    slot_to_bda
+                        .get(&s)
+                        .is_some_and(|&bda| base_a <= bda && bda < end_a)
+                },
+                &mut removed,
+            );
+            removed.sort_unstable();
+            assert_eq!(removed, expected_a);
+            assert_eq!(index.bucket_count(), 1);
+            assert_eq!(index.bucket_slots(base_b), Some(expected_b.clone()));
+
+            // Removing sibling B later finds all of B's slots and prunes the bucket completely.
+            removed.clear();
+            index.remove_range(
+                base_b,
+                end_b,
+                |s| {
+                    slot_to_bda
+                        .get(&s)
+                        .is_some_and(|&bda| base_b <= bda && bda < end_b)
+                },
+                &mut removed,
+            );
+            removed.sort_unstable();
+            assert_eq!(removed, expected_b);
+            assert!(index.is_empty());
+            assert_eq!(index.bucket_count(), 0);
+        }
+    }
+
+    #[test]
+    fn cross_bucket_range_queries_and_multi_bucket_removal() {
         let mut index = BufferBdaSlots::default();
         let b0_hi = BUCKET_SIZE - 1;
         let b1_lo = BUCKET_SIZE;
@@ -2403,51 +2873,63 @@ mod buffer_bda_slots_tests {
         let b3_lo = BUCKET_SIZE * 3;
         let b3_hi = BUCKET_SIZE * 4 - 1;
 
-        index.insert_slot(b0_hi, 10);
-        index.insert_slot(b1_lo, 11);
-        index.insert_slot(b1_mid, 12);
-        index.insert_slot(b2_lo, 13);
-        index.insert_slot(b2_mid, 14);
-        index.insert_slot(b3_lo, 15);
-        index.insert_slot(b3_hi, 16);
+        let slot_to_bda = BTreeMap::from([
+            (10u32, b0_hi),
+            (11, b1_lo),
+            (12, b1_mid),
+            (13, b2_lo),
+            (14, b2_mid),
+            (15, b3_lo),
+            (16, b3_hi),
+        ]);
+        for (&slot, &bda) in &slot_to_bda {
+            index.insert_slot(bda, slot);
+        }
         assert_eq!(index.bucket_count(), 4);
 
         // Empty / inverted ranges.
         assert_eq!(collect_range(&index, b1_lo, b1_lo), Vec::<u32>::new());
         assert_eq!(collect_range(&index, b2_lo, b1_lo), Vec::<u32>::new());
 
-        // Exact bucket boundary: `base == bucket_end` and `end == bucket_start`.
+        // Bucket-granular candidate iteration includes all slots in intersecting buckets.
         assert_eq!(collect_range(&index, b1_lo, b2_lo), vec![11, 12]);
         assert_eq!(collect_range(&index, b0_hi, b1_lo), vec![10]);
-        assert_eq!(collect_range(&index, b1_lo, b1_lo + 1), vec![11]);
-
-        // Cross-bucket range with interior bucket `b2`.
-        assert_eq!(collect_range(&index, b1_mid, b3_lo), vec![12, 13, 14]);
-        // Exclusive `end` does not include `b3_hi`.
-        assert_eq!(collect_range(&index, b1_mid, b3_hi), vec![12, 13, 14, 15]);
+        assert_eq!(collect_range(&index, b1_lo, b1_lo + 1), vec![11, 12]);
+        assert_eq!(collect_range(&index, b1_mid, b3_lo), vec![11, 12, 13, 14]);
+        assert_eq!(
+            collect_range(&index, b1_mid, b3_hi),
+            vec![11, 12, 13, 14, 15, 16]
+        );
 
         // Remove interior + partial edge buckets; `b1_lo` and `b3_hi` must survive.
         let mut removed = Vec::new();
-        index.remove_range(b1_mid, b3_hi, &mut removed);
+        index.remove_range(
+            b1_mid,
+            b3_hi,
+            |s| {
+                slot_to_bda
+                    .get(&s)
+                    .is_some_and(|&bda| b1_mid <= bda && bda < b3_hi)
+            },
+            &mut removed,
+        );
         removed.sort_unstable();
         assert_eq!(removed, vec![12, 13, 14, 15]);
-        // Bucket 2 is completely empty and must be pruned.
+        // Interior bucket 2 is completely empty and pruned; edge buckets retain survivors.
         assert_eq!(index.bucket_count(), 3);
-        assert!(index.contains_key(&b0_hi));
-        assert!(index.contains_key(&b1_lo));
-        assert!(!index.contains_key(&b1_mid));
-        assert!(!index.contains_key(&b2_lo));
-        assert!(!index.contains_key(&b2_mid));
-        assert!(!index.contains_key(&b3_lo));
-        assert!(index.contains_key(&b3_hi));
+        assert!(index.contains_slot(b0_hi, 10));
+        assert!(index.contains_slot(b1_lo, 11));
+        assert!(!index.contains_slot(b1_mid, 12));
+        assert!(!index.contains_bucket(b2_lo));
+        assert!(!index.contains_slot(b3_lo, 15));
+        assert!(index.contains_slot(b3_hi, 16));
 
-        // Remove remaining with `base >= end` is a no-op.
+        // Remove with `base >= end` is a no-op.
         removed.clear();
-        index.remove_range(b3_hi, b3_hi, &mut removed);
+        index.remove_range(b3_hi, b3_hi, |_| true, &mut removed);
         assert!(removed.is_empty());
         assert_eq!(index.bucket_count(), 3);
 
-        // Clear all via a full-span range.
         index.clear();
         assert!(index.is_empty());
         assert_eq!(index.bucket_count(), 0);
@@ -2460,18 +2942,28 @@ mod buffer_bda_slots_tests {
         let max_minus_1 = u64::MAX - 1;
         let max_val = u64::MAX;
 
-        index.insert_slot(before, 1);
-        index.insert_slot(max_minus_1, 2);
-        index.insert_slot(max_val, 3);
+        let slot_to_bda = BTreeMap::from([(1u32, before), (2, max_minus_1), (3, max_val)]);
+        for (&slot, &bda) in &slot_to_bda {
+            index.insert_slot(bda, slot);
+        }
 
-        assert_eq!(collect_range(&index, before, max_val), vec![1, 2]);
+        assert_eq!(collect_range(&index, before, max_val), vec![1, 2, 3]);
         let mut removed = Vec::new();
-        index.remove_range(before, max_val, &mut removed);
+        index.remove_range(
+            before,
+            max_val,
+            |s| {
+                slot_to_bda
+                    .get(&s)
+                    .is_some_and(|&bda| before <= bda && bda < max_val)
+            },
+            &mut removed,
+        );
         removed.sort_unstable();
         assert_eq!(removed, vec![1, 2]);
-        assert!(!index.contains_key(&before));
-        assert!(!index.contains_key(&max_minus_1));
-        assert!(index.contains_key(&max_val));
+        assert!(!index.contains_slot(before, 1));
+        assert!(!index.contains_slot(max_minus_1, 2));
+        assert!(index.contains_slot(max_val, 3));
         assert_eq!(index.bucket_count(), 1);
     }
 
@@ -2482,29 +2974,26 @@ mod buffer_bda_slots_tests {
         let b = BUCKET_SIZE + 0x20;
         let c = BUCKET_SIZE * 5 + 0x30;
 
-        // Same-BDA no-op on empty index.
+        // Same-BDA and same-bucket transitions on empty index are O(1) no-ops.
         apply_buffer_bda_slot_change(&mut index, 0, Some(a), Some(a));
+        apply_buffer_bda_slot_change(&mut index, 0, Some(a), Some(b));
         assert!(index.is_empty());
 
         // None -> Some
         apply_buffer_bda_slot_change(&mut index, 0, None, Some(a));
         assert_eq!(index.bucket_count(), 1);
-        assert!(index.contains_key(&a));
+        assert!(index.contains_slot(a, 0));
 
-        // Same-BDA no-op keeps existing entry intact.
+        // Same-BDA and same-bucket transitions leave membership intact.
         apply_buffer_bda_slot_change(&mut index, 0, Some(a), Some(a));
-        assert_eq!(index.get(&a).map(|s| s.len()), Some(1));
-
-        // Same-bucket move `a -> b` prunes `a` and keeps 1 bucket.
         apply_buffer_bda_slot_change(&mut index, 0, Some(a), Some(b));
-        assert!(!index.contains_key(&a));
-        assert!(index.contains_key(&b));
-        assert_eq!(index.bucket_count(), 1);
+        assert_eq!(index.bucket_len(b), Some(1));
+        assert!(index.contains_slot(b, 0));
 
         // Cross-bucket move `b -> c` prunes `b`'s bucket and creates `c`'s bucket.
         apply_buffer_bda_slot_change(&mut index, 0, Some(b), Some(c));
-        assert!(!index.contains_key(&b));
-        assert!(index.contains_key(&c));
+        assert!(!index.contains_bucket(b));
+        assert!(index.contains_slot(c, 0));
         assert_eq!(index.bucket_count(), 1);
 
         // Some -> None prunes everything.
@@ -2526,37 +3015,100 @@ mod buffer_bda_slots_tests {
             (0, None, Some(b1_a)),
             (1, None, Some(b1_a)),
             (2, None, Some(b1_b)),
-            (0, Some(b1_a), Some(b1_c)),
-            (1, Some(b1_a), Some(b2_a)),
+            (0, Some(b1_a), Some(b1_c)), // same-bucket no-op
+            (1, Some(b1_a), Some(b2_a)), // cross-bucket move
             (3, Some(b3_absent), None),
             (4, Some(b3_absent + 0x10), None),
             (5, Some(b1_b), Some(b1_b)), // no-op
             (6, None, Some(0)),          // zero BDA ignored
         ]);
         assert_eq!(index.bucket_count(), 2);
-        assert!(!index.contains_key(&b1_a));
-        assert_eq!(
-            index.get(&b1_b).map(|s| s.iter().collect::<Vec<_>>()),
-            Some(vec![2])
-        );
-        assert_eq!(
-            index.get(&b1_c).map(|s| s.iter().collect::<Vec<_>>()),
-            Some(vec![0])
-        );
-        assert_eq!(
-            index.get(&b2_a).map(|s| s.iter().collect::<Vec<_>>()),
-            Some(vec![1])
-        );
+        assert_eq!(index.bucket_slots(b1_a), Some(vec![0, 2]));
+        assert_eq!(index.bucket_slots(b2_a), Some(vec![1]));
 
         // Removing all entries in bucket 1 prunes it cleanly, leaving bucket 2.
         index.apply_changes(&[(2, Some(b1_b), None), (0, Some(b1_c), None)]);
         assert_eq!(index.bucket_count(), 1);
-        assert!(index.contains_key(&b2_a));
+        assert_eq!(index.bucket_slots(b2_a), Some(vec![1]));
 
         // Removing last entry in bucket 2 prunes everything.
         index.apply_changes(&[(1, Some(b2_a), None)]);
         assert!(index.is_empty());
         assert_eq!(index.bucket_count(), 0);
+    }
+
+    #[test]
+    fn apply_changes_matches_single_apply_change_reference() {
+        let mut batched = BufferBdaSlots::default();
+        let mut single = BufferBdaSlots::default();
+        let mut slot_state: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut changes = Vec::with_capacity(600);
+        for _ in 0..600 {
+            let slot = (next_u64() % 24) as u32;
+            let slot = if slot == 23 { 350_000 } else { slot };
+            let prev = slot_state.get(&slot).copied();
+            let op = next_u64() % 10;
+            let next = match op {
+                0..=3 => {
+                    // Same-bucket rotation (or initial insert if empty).
+                    let bucket = prev.map(bda_bucket).unwrap_or(1 + (next_u64() % 4));
+                    Some((bucket << BDA_BUCKET_SHIFT) + (next_u64() % 0x10_000))
+                }
+                4..=6 => {
+                    // Cross-bucket move or insert.
+                    let bucket = 1 + (next_u64() % 4);
+                    Some((bucket << BDA_BUCKET_SHIFT) + (next_u64() % 0x10_000))
+                }
+                7..=8 => None,
+                _ => Some(0),
+            };
+            changes.push((slot, prev, next));
+            match next.filter(|&a| a != 0) {
+                Some(addr) => {
+                    slot_state.insert(slot, addr);
+                }
+                None => {
+                    slot_state.remove(&slot);
+                }
+            }
+        }
+
+        batched.apply_changes(&changes);
+        for &(slot, prev, next) in &changes {
+            single.apply_change(slot, prev, next);
+        }
+
+        let batched_buckets: BTreeSet<u64> = batched.bucket_keys().copied().collect();
+        let single_buckets: BTreeSet<u64> = single.bucket_keys().copied().collect();
+        assert_eq!(batched_buckets, single_buckets);
+        for key in batched_buckets {
+            let addr = key << BDA_BUCKET_SHIFT;
+            assert_eq!(batched.bucket_slots(addr), single.bucket_slots(addr));
+        }
+
+        let mut expected_by_bucket: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        for (&slot, &addr) in &slot_state {
+            expected_by_bucket
+                .entry(bda_bucket(addr))
+                .or_default()
+                .push(slot);
+        }
+        assert_eq!(batched.bucket_count(), expected_by_bucket.len());
+        for (key, mut expected_slots) in expected_by_bucket {
+            expected_slots.sort_unstable();
+            assert_eq!(
+                batched.bucket_slots(key << BDA_BUCKET_SHIFT),
+                Some(expected_slots)
+            );
+        }
     }
 
     #[test]

@@ -2758,16 +2758,13 @@ fn buffer_view_phase1_invalidates_without_host_write_and_phase2_scrubs_before_de
         );
     }
     assert_eq!(detached.slots.read().unwrap()[0], null_slot);
-    assert_eq!(
-        heap_with_sync
-            .buffer_bda_slots
-            .read()
-            .unwrap()
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![survivor_bda]
-    );
+    {
+        let index = heap_with_sync.buffer_bda_slots.read().unwrap();
+        assert_eq!(index.bucket_count(), 1);
+        assert_eq!(index.bucket_slots(survivor_bda), Some(vec![3]));
+        assert!(!index.contains_slot(victim_bda, 0));
+        assert!(!index.contains_slot(victim_bda + 128, 1));
+    }
     assert!(detached.buffer_bda_slots.read().unwrap().is_empty());
 
     // Recycled BDA clears the dead interval so a new live buffer view at the exact same address
@@ -2845,15 +2842,12 @@ fn copy_descriptors_and_placed_sync_mask_dead_buffer_views() {
         dst.slots.read().unwrap()[1],
         CpuDescriptorSlot::Shader(live_desc)
     );
-    assert_eq!(
-        dst.buffer_bda_slots
-            .read()
-            .unwrap()
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![live_bda]
-    );
+    {
+        let index = dst.buffer_bda_slots.read().unwrap();
+        assert_eq!(index.bucket_count(), 1);
+        assert_eq!(index.bucket_slots(live_bda), Some(vec![1]));
+        assert!(!index.contains_bucket(dead_bda));
+    }
 
     // Stale inline token sitting in a placed heap's guest memory must sync to null, never
     // resurrecting the dead BDA.
@@ -2915,14 +2909,14 @@ fn copy_descriptors_and_placed_sync_mask_dead_buffer_views() {
             .buffer_bda_slots
             .read()
             .unwrap()
-            .contains_key(&live_bda)
+            .contains_slot(live_bda, 1)
     );
     assert!(
         !placed
             .buffer_bda_slots
             .read()
             .unwrap()
-            .contains_key(&dead_bda)
+            .contains_bucket(dead_bda)
     );
 }
 
