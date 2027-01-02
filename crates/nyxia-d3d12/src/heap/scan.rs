@@ -1,5 +1,5 @@
 //! Reads of raw descriptor token slots: a branchless, unrolled block filter in front of the
-//! per-slot rules, split across up to four threads when the range is large.
+//! per-slot rules, split across up to eight threads when the range is large.
 //!
 //! Every slot is read on every scan; nothing here assumes that memory stayed unchanged. The
 //! filter only decides which blocks need
@@ -31,17 +31,17 @@ const SLOTS_PER_THREAD: u32 = 2 * CHUNK_SLOTS;
 /// of slots plus `last_synced`).
 pub(super) const PARALLEL_MIN_SLOTS: u32 = 2 * SLOTS_PER_THREAD;
 /// Most threads one scan uses, the calling thread included.
-const MAX_SCAN_THREADS: usize = 4;
+const MAX_SCAN_THREADS: usize = 8;
 
 const _: () = assert!(BLOCK_SLOTS % UNROLL_SLOTS == 0);
 const _: () = assert!((CHUNK_SLOTS as usize) % BLOCK_SLOTS == 0);
 const _: () = assert!(PARALLEL_MIN_SLOTS == 4 * CHUNK_SLOTS);
 
 /// Pool thread cap for a host with `processors` logical processors: half the logical processors,
-/// clamped to `1..=MAX_SCAN_THREADS` (4), leaving at least half the machine for the title's own
-/// threads while still parallelizing on 4-thread hosts and saturating memory bandwidth across up
-/// to 4 threads on 8+-thread hosts. The calling thread takes jobs too, so a scan still makes
-/// progress when background workers contend for a processor.
+/// clamped to `1..=MAX_SCAN_THREADS` (8), leaving at least half the machine for the title's own
+/// threads while still parallelizing on 4-thread hosts and scaling up to 8 threads on 16+-thread
+/// hosts. The calling thread takes jobs too, so a scan still makes progress when background
+/// workers contend for a processor.
 fn scan_pool_threads(processors: usize) -> usize {
     (processors / 2).clamp(1, MAX_SCAN_THREADS)
 }
@@ -56,12 +56,12 @@ fn workers_for_slots(count: u32, pool_max_workers: usize) -> usize {
 }
 
 /// Choose the number of scan threads from `count` slots and `processors` logical processors,
-/// capped at [`MAX_SCAN_THREADS`] (4).
+/// capped at [`MAX_SCAN_THREADS`] (8).
 ///
 /// Ranges below [`PARALLEL_MIN_SLOTS`] (65,536 slots = 2.5 MiB total) stay on the calling thread
 /// because a single-core pass takes tens of microseconds, comparable to waking sleeping pool
 /// workers. Larger ranges scale at one thread per [`SLOTS_PER_THREAD`] (32,768 slots = 2 chunks
-/// = 1.25 MiB total) up to `min(processors / 2, 4)` so every participating thread receives at
+/// = 1.25 MiB total) up to `min(processors / 2, 8)` so every participating thread receives at
 /// least two work-stealing chunks.
 #[cfg(test)]
 fn scan_threads_for(count: u32, processors: usize) -> usize {
@@ -109,12 +109,31 @@ unsafe fn block_differs_full(
     slots: *const [AtomicU64; 4],
     words: &[AtomicU64; BLOCK_SLOTS],
 ) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    const PREFETCH_AHEAD_SLOTS: usize = 16;
     let mut d0 = 0u64;
     let mut d1 = 0u64;
     let mut d2 = 0u64;
     let mut d3 = 0u64;
     for (g, group) in words.chunks_exact(UNROLL_SLOTS).enumerate() {
         let offset = g * UNROLL_SLOTS;
+        #[cfg(target_arch = "x86_64")]
+        if offset + PREFETCH_AHEAD_SLOTS < BLOCK_SLOTS {
+            // SAFETY: `BLOCK_SLOTS` is 64 and `offset` is a multiple of 4, so
+            // `offset + PREFETCH_AHEAD_SLOTS + 2 <= 62 < BLOCK_SLOTS`, strictly inside the
+            // caller-verified readable block. `_mm_prefetch` is a cache hint only and preserves
+            // all `SyncedWords` acquire-before-slot semantics in `slot_diff`.
+            unsafe {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                _mm_prefetch::<_MM_HINT_T0>(slots.add(offset + PREFETCH_AHEAD_SLOTS).cast());
+                _mm_prefetch::<_MM_HINT_T0>(slots.add(offset + PREFETCH_AHEAD_SLOTS + 2).cast());
+                if g.is_multiple_of(2) {
+                    _mm_prefetch::<_MM_HINT_T0>(
+                        words.as_ptr().add(offset + PREFETCH_AHEAD_SLOTS).cast(),
+                    );
+                }
+            }
+        }
         // SAFETY: `offset + 3 < BLOCK_SLOTS`, inside the caller's readable block.
         unsafe {
             d0 |= slot_diff(&*slots.add(offset), &group[0]);
@@ -216,8 +235,31 @@ impl Range {
         };
         let chunks = words.chunks_exact(BLOCK_SLOTS);
         let rem = chunks.remainder();
+        #[cfg(target_arch = "x86_64")]
+        let total_blocks = chunks.len();
         for (block, chunk) in chunks.enumerate() {
             let offset = block * BLOCK_SLOTS;
+            #[cfg(target_arch = "x86_64")]
+            {
+                // Prime the leading slots and `last_synced` lines of the next block so DRAM latency
+                // overlaps the current block (covering the slots ahead of `block_differs_full`'s
+                // in-block prefetch distance).
+                const PREFETCH_BLOCKS: usize = 1;
+                if block + PREFETCH_BLOCKS < total_blocks {
+                    let pf_offset = (block + PREFETCH_BLOCKS) * BLOCK_SLOTS;
+                    // SAFETY: `pf_offset + BLOCK_SLOTS <= total_blocks * BLOCK_SLOTS <= tracked
+                    // <= count`, so every prefetched offset (up to `pf_offset + 14`) lies strictly
+                    // inside the caller-verified readable slice and `words`.
+                    unsafe {
+                        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                        for step in (0..16).step_by(2) {
+                            _mm_prefetch::<_MM_HINT_T0>(self.slots.add(pf_offset + step).cast());
+                        }
+                        _mm_prefetch::<_MM_HINT_T0>(words.as_ptr().add(pf_offset).cast());
+                        _mm_prefetch::<_MM_HINT_T0>(words.as_ptr().add(pf_offset + 8).cast());
+                    }
+                }
+            }
             let block_words: &[AtomicU64; BLOCK_SLOTS] = chunk.try_into().expect("exact block");
             // SAFETY: `offset + BLOCK_SLOTS <= tracked <= count`, so the block is readable.
             if unsafe { block_differs_full(self.slots.add(offset), block_words) } {
@@ -663,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_threads_scales_with_slots_and_processors_up_to_four() {
+    fn scan_threads_scales_with_slots_and_processors_up_to_eight() {
         for processors in [0, 1, 2, 4, 8, 16, 32] {
             for count in [
                 0,
@@ -687,11 +729,16 @@ mod tests {
         assert_eq!(scan_threads_for(3 * SLOTS_PER_THREAD, 16), 3);
         assert_eq!(scan_threads_for(4 * SLOTS_PER_THREAD - 1, 16), 3);
         assert_eq!(scan_threads_for(4 * SLOTS_PER_THREAD, 16), 4);
-        assert_eq!(scan_threads_for(1_245_184, 16), 4);
+        assert_eq!(scan_threads_for(5 * SLOTS_PER_THREAD, 16), 5);
+        assert_eq!(scan_threads_for(8 * SLOTS_PER_THREAD - 1, 16), 7);
+        assert_eq!(scan_threads_for(8 * SLOTS_PER_THREAD, 16), 8);
+        assert_eq!(scan_threads_for(1_245_184, 16), 8);
         assert_eq!(scan_threads_for(1_245_184, 4), 2);
         assert_eq!(scan_threads_for(1_245_184, 6), 3);
         assert_eq!(scan_threads_for(1_245_184, 8), 4);
-        assert_eq!(scan_threads_for(1_245_184, 64), 4);
+        assert_eq!(scan_threads_for(1_245_184, 12), 6);
+        assert_eq!(scan_threads_for(1_245_184, 32), 8);
+        assert_eq!(scan_threads_for(1_245_184, 64), 8);
     }
 
     #[test]
@@ -1114,7 +1161,7 @@ mod tests {
 
         let measure = |label: &str, slots: &Slots, last_synced: &[u64]| {
             let last_synced = words(last_synced);
-            for workers in [1, 2, 4] {
+            for workers in [1, 2, 4, 8] {
                 let pool = UploadPreparePool::new(workers);
                 let scan = || {
                     let mut found = Found::default();
