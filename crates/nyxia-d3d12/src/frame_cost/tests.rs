@@ -296,6 +296,32 @@ fn guest_waits_on_fence_events_are_gpu_waits() {
 }
 
 #[test]
+fn begin_and_end_guest_wait_match_scope_categories_and_skip_when_disabled() {
+    let (on, _turn) = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    note_fence_event(0x6160);
+    for handles in [&[1, 0x6160][..], &[2][..], &[][..]] {
+        assert!(begin_guest_wait(handles));
+        pause();
+        end_guest_wait();
+    }
+    let frame = close(&mut session).expect("slow");
+    for category in [
+        Category::GuestWaitGpu,
+        Category::GuestWait,
+        Category::GuestSleep,
+    ] {
+        assert!(ms(&frame, category) >= 4.0, "{}", category.name());
+        assert_eq!(frame.other[category as usize], 0.0);
+    }
+
+    drop(on);
+    assert!(!begin_guest_wait(&[]));
+    assert!(!begin_guest_wait(&[0x6160]));
+}
+
+#[test]
 fn gpu_spans_are_reported_per_frame_and_queue_once_the_fence_passes() {
     let _on = enabled_session(true);
     let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));

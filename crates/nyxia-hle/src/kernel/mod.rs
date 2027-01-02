@@ -27,7 +27,7 @@ pub use self::memory::{
     GuestPinReleaser, GuestSparseAliasClearer, PinReleaseScope, WeakGuestPinReleaser,
     WeakGuestSparseAliasClearer,
 };
-pub(crate) use self::sync::observe_guest_wait;
+pub(crate) use self::sync::{GuestWaitGuard, observe_guest_wait};
 pub use self::sync::{GuestWaitObserver, set_guest_wait_observer};
 #[cfg(test)]
 pub(crate) use self::threads::worker_tls_probe;
@@ -1078,6 +1078,19 @@ impl KernelContext {
     pub fn current() -> Option<Arc<Self>> {
         crate::tls_bridge::debug_check_host_tls("KernelContext::current");
         ACTIVE_KERNEL.with(|stack| stack.borrow().last().cloned())
+    }
+
+    /// Borrow the thread-local active [`KernelContext`] without cloning its [`Arc`].
+    ///
+    /// Callers must not call [`Self::enter`] or drop a [`KernelGuard`] inside `f`, since the
+    /// thread-local context stack stays immutably borrowed for the duration of `f`.
+    pub fn with_current<R>(f: impl FnOnce(&Self) -> R) -> Option<R> {
+        crate::tls_bridge::debug_check_host_tls("KernelContext::with_current");
+        ACTIVE_KERNEL.with(|stack| {
+            let stack = stack.borrow();
+            let ctx = stack.last()?;
+            Some(f(ctx))
+        })
     }
 
     /// Build an [`ExportRegistry`] populated with all clean-room Win64 kernel HLE thunks.

@@ -340,8 +340,9 @@ fn install_bcpack_tables_from_env() {
 fn install_frame_cost_accounting() {
     nyxia_d3d12::frame_cost::configure_from_env();
     if nyxia_d3d12::frame_cost::enabled() {
-        nyxia_hle::kernel::set_guest_wait_observer(|handles| {
-            Box::new(nyxia_d3d12::frame_cost::guest_wait(handles))
+        nyxia_hle::kernel::set_guest_wait_observer(nyxia_hle::kernel::GuestWaitObserver {
+            on_enter: |handles| nyxia_d3d12::frame_cost::begin_guest_wait(handles).then_some(0),
+            on_exit: |_| nyxia_d3d12::frame_cost::end_guest_wait(),
         });
         // The title may be waiting for its own loading, which these threads do.
         nyxia_hle::dstorage::set_dstorage_work_observer(|| {
