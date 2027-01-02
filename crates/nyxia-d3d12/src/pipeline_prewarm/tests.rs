@@ -1396,8 +1396,7 @@ fn warm_probe_unverified_to_verified_warm_unlocks_parallel_journal_heavy() {
         pool.enqueue_with_meta(1, compute_job(&fx, 2), 40_000, false),
         EnqueueOutcome::Queued
     );
-    let idle_limit = DEFAULT_TIMEOUT + Duration::from_secs(2);
-    let idle = pool.wait_idle(idle_limit);
+    let idle = pool.wait_idle(TIMEOUT);
     let timed_out = *barrier_err.lock().unwrap_or_else(|p| p.into_inner());
     assert!(
         timed_out.is_none(),
@@ -1406,8 +1405,9 @@ fn warm_probe_unverified_to_verified_warm_unlocks_parallel_journal_heavy() {
     );
     assert!(
         idle,
-        "prewarm pool did not drain within {idle_limit:?} (entered={})",
-        entered.load(Ordering::SeqCst)
+        "prewarm pool did not drain within {TIMEOUT:?} (entered={}, state={:?})",
+        entered.load(Ordering::SeqCst),
+        pool.idle_debug_state()
     );
     assert_eq!(entered.load(Ordering::SeqCst), 2);
     let end_snap = pool_gate.snapshot();
