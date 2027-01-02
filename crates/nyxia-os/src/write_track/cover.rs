@@ -3,7 +3,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use super::{CHUNK, State, Tracked, bit};
+use super::{CHUNK, Held, State, Tracked, bit};
 
 /// What a device was handed memory as.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +53,27 @@ impl fmt::Display for Cover {
     }
 }
 
+/// Return `(mapped_twice, device, placed_buffer_only)` for `chunk` under live `state`.
+fn chunk_status(state: &State, chunk: usize) -> (bool, Option<DeviceUse>, bool) {
+    let backing = state.views.get(&chunk);
+    let mapped_twice = backing
+        .and_then(|backing| state.mapped.get(backing))
+        .is_some_and(|&views| views > 1);
+    let held = match backing {
+        Some(backing) => state.device_backing.get(backing),
+        None => state.device_chunks.get(&chunk),
+    };
+    let device = held.map(|held| held.used_as);
+    let placed_buffer_only = !mapped_twice && held.is_some_and(Held::is_placed_buffer_only);
+    (mapped_twice, device, placed_buffer_only)
+}
+
+/// Whether `chunk` is excluded solely by live [`DeviceUse::PlacedBuffer`] hold(s) and is not
+/// mapped twice.
+pub(super) fn is_placed_buffer_only(state: &State, chunk: usize) -> bool {
+    chunk_status(state, chunk).2
+}
+
 /// The excluded pages of `range`, in runs of one cause as things stand now.
 pub(super) fn of(state: &State, range: &Tracked) -> Vec<Cover> {
     let page = range.page();
@@ -60,15 +81,7 @@ pub(super) fn of(state: &State, range: &Tracked) -> Vec<Cover> {
     for index in (0..range.pages).filter(|&index| bit(&range.excluded, index)) {
         let address = range.first + index * page;
         let chunk = address / CHUNK * CHUNK;
-        let backing = state.views.get(&chunk);
-        let mapped_twice = backing
-            .and_then(|backing| state.mapped.get(backing))
-            .is_some_and(|&views| views > 1);
-        let device = match backing {
-            Some(backing) => state.device_backing.get(backing),
-            None => state.device_chunks.get(&chunk),
-        }
-        .map(|held| held.used_as);
+        let (mapped_twice, device, _) = chunk_status(state, chunk);
         let start = address.saturating_sub(range.addr);
         match found.last_mut() {
             Some(last)
