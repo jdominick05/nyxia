@@ -1,6 +1,6 @@
 //! CPU descriptor slot storage, backing allocations, and `HeapEntry`.
 
-use std::collections::{BTreeMap, HashMap, HashSet, btree_map, hash_map};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::marker::PhantomData;
 use std::mem::{MaybeUninit, align_of, size_of};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1598,21 +1598,6 @@ impl ViewSlots {
                                 if idx >= total {
                                     break;
                                 }
-                                #[cfg(target_arch = "x86_64")]
-                                if let Some(&(_, None, Some(nv))) =
-                                    changes.get(idx + VIEW_SLOTS_PREFETCH_AHEAD)
-                                    && let Some((np, no)) = Self::direct_coords(nv)
-                                    && np == page_idx
-                                {
-                                    // SAFETY: `no < VIEW_SLOTS_PAGE_SIZE`, inside `page.entries`.
-                                    unsafe {
-                                        std::arch::x86_64::_mm_prefetch::<
-                                            { std::arch::x86_64::_MM_HINT_T0 },
-                                        >(
-                                            page.entries.as_ptr().add(no).cast()
-                                        );
-                                    }
-                                }
                                 let (ns, no_old, no_new) = changes[idx];
                                 if let (None, Some(nv)) = (no_old, no_new)
                                     && let Some((np, no)) = Self::direct_coords(nv)
@@ -1621,6 +1606,21 @@ impl ViewSlots {
                                     cur_slot = ns;
                                     cur_view = nv;
                                     cur_offset = no;
+                                    #[cfg(target_arch = "x86_64")]
+                                    if let Some(&(_, None, Some(pv))) =
+                                        changes.get(idx + VIEW_SLOTS_PREFETCH_AHEAD)
+                                        && let Some((pp, po)) = Self::direct_coords(pv)
+                                        && pp == page_idx
+                                    {
+                                        // SAFETY: `po < VIEW_SLOTS_PAGE_SIZE`, inside `page.entries`.
+                                        unsafe {
+                                            std::arch::x86_64::_mm_prefetch::<
+                                                { std::arch::x86_64::_MM_HINT_T0 },
+                                            >(
+                                                page.entries.as_ptr().add(po).cast()
+                                            );
+                                        }
+                                    }
                                 } else {
                                     break;
                                 }
@@ -1653,21 +1653,6 @@ impl ViewSlots {
                                     if idx >= total || page.occupied == 0 {
                                         break;
                                     }
-                                    #[cfg(target_arch = "x86_64")]
-                                    if let Some(&(_, Some(ov), None)) =
-                                        changes.get(idx + VIEW_SLOTS_PREFETCH_AHEAD)
-                                        && let Some((np, no)) = Self::direct_coords(ov)
-                                        && np == page_idx
-                                    {
-                                        // SAFETY: `no < VIEW_SLOTS_PAGE_SIZE`, inside `page.entries`.
-                                        unsafe {
-                                            std::arch::x86_64::_mm_prefetch::<
-                                                { std::arch::x86_64::_MM_HINT_T0 },
-                                            >(
-                                                page.entries.as_ptr().add(no).cast()
-                                            );
-                                        }
-                                    }
                                     let (ns, no_old, no_new) = changes[idx];
                                     if let (Some(ov), None) = (no_old, no_new)
                                         && let Some((np, no)) = Self::direct_coords(ov)
@@ -1676,6 +1661,21 @@ impl ViewSlots {
                                         cur_slot = ns;
                                         cur_view = ov;
                                         cur_offset = no;
+                                        #[cfg(target_arch = "x86_64")]
+                                        if let Some(&(_, Some(pv), None)) =
+                                            changes.get(idx + VIEW_SLOTS_PREFETCH_AHEAD)
+                                            && let Some((pp, po)) = Self::direct_coords(pv)
+                                            && pp == page_idx
+                                        {
+                                            // SAFETY: `po < VIEW_SLOTS_PAGE_SIZE`, inside `page.entries`.
+                                            unsafe {
+                                                std::arch::x86_64::_mm_prefetch::<
+                                                    { std::arch::x86_64::_MM_HINT_T0 },
+                                                >(
+                                                    page.entries.as_ptr().add(po).cast()
+                                                );
+                                            }
+                                        }
                                     } else {
                                         break;
                                     }
@@ -1819,6 +1819,22 @@ pub(super) struct BdaBucketChange {
 }
 
 const _: () = assert!(size_of::<BdaBucketChange>() <= 24);
+
+/// One chronological insert or remove targeting a single 4 MiB [`BufferBdaSlots`] bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BdaBucketOp {
+    bucket: u64,
+    slot: u32,
+    /// `(change_index << 1) | is_insert`, preserving exact per-bucket chronological order even
+    /// when a single slot transitions multiple times within one batch.
+    seq: u32,
+}
+
+const _: () = assert!(size_of::<BdaBucketOp>() <= 16);
+
+/// Minimum batch size where [`BufferBdaSlots::apply_bucket_changes_with_scratch`] groups and sorts
+/// per-bucket ops so each distinct bucket is looked up at most once per batch.
+const BDA_BUCKET_GROUP_MIN: usize = 64;
 /// Inline capacity for [`BucketSlots`] before promoting to a [`PagedSlotBitSet`].
 const BUCKET_SLOTS_INLINE_CAP: usize = 8;
 /// Demote [`BucketSlots::Bitset`] back to [`BucketSlots::Inline`] only at or below this count so
@@ -2178,7 +2194,7 @@ impl BucketSlots {
 /// Invariant: every bucket in `buckets` is non-empty.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BufferBdaSlots {
-    buckets: BTreeMap<u64, BucketSlots>,
+    buckets: HashMap<u64, BucketSlots, FxBuildHasher>,
 }
 
 impl BufferBdaSlots {
@@ -2251,7 +2267,7 @@ impl BufferBdaSlots {
 
     #[inline]
     fn remove_slot_in_bucket(&mut self, key: u64, slot: u32) {
-        if let btree_map::Entry::Occupied(mut bucket_entry) = self.buckets.entry(key) {
+        if let hash_map::Entry::Occupied(mut bucket_entry) = self.buckets.entry(key) {
             let bucket = bucket_entry.get_mut();
             bucket.remove(slot);
             if bucket.is_empty() {
@@ -2387,6 +2403,113 @@ impl BufferBdaSlots {
         i
     }
 
+    /// Apply a batch of pre-bucketed [`BdaBucketChange`] transitions, grouping interleaved updates
+    /// by bucket via `ops` when the batch is large enough so each distinct bucket is looked up in
+    /// the map at most once per batch while preserving exact chronological per-bucket order.
+    pub(super) fn apply_bucket_changes_with_scratch(
+        &mut self,
+        changes: &[BdaBucketChange],
+        ops: &mut Vec<BdaBucketOp>,
+    ) {
+        if changes.len() < BDA_BUCKET_GROUP_MIN || changes.len() > (u32::MAX as usize) / 2 {
+            self.apply_bucket_changes(changes);
+            return;
+        }
+        ops.clear();
+        ops.reserve(changes.len());
+        let mut sorted = true;
+        let mut prev_bucket = 0u64;
+        let mut seen_any = false;
+        let mut run_switches = 0usize;
+        for (idx, c) in changes.iter().enumerate() {
+            if c.old_bucket == c.new_bucket {
+                continue;
+            }
+            let base_seq = (idx as u32) << 1;
+            if c.old_bucket != NO_BDA_BUCKET {
+                if seen_any && c.old_bucket != prev_bucket {
+                    run_switches += 1;
+                    if c.old_bucket < prev_bucket {
+                        sorted = false;
+                    }
+                }
+                prev_bucket = c.old_bucket;
+                seen_any = true;
+                ops.push(BdaBucketOp {
+                    bucket: c.old_bucket,
+                    slot: c.slot,
+                    seq: base_seq,
+                });
+            }
+            if c.new_bucket != NO_BDA_BUCKET {
+                if seen_any && c.new_bucket != prev_bucket {
+                    run_switches += 1;
+                    if c.new_bucket < prev_bucket {
+                        sorted = false;
+                    }
+                }
+                prev_bucket = c.new_bucket;
+                seen_any = true;
+                ops.push(BdaBucketOp {
+                    bucket: c.new_bucket,
+                    slot: c.slot,
+                    seq: base_seq | 1,
+                });
+            }
+        }
+        if ops.is_empty() {
+            return;
+        }
+        if !sorted && run_switches > 0 {
+            ops.sort_unstable_by_key(|op| (op.bucket, op.seq));
+        }
+        self.apply_sorted_bucket_ops(ops);
+    }
+
+    fn apply_sorted_bucket_ops(&mut self, ops: &[BdaBucketOp]) {
+        let mut i = 0;
+        while i < ops.len() {
+            let bucket_key = ops[i].bucket;
+            let mut j = i + 1;
+            while j < ops.len() && ops[j].bucket == bucket_key {
+                j += 1;
+            }
+            let run = &ops[i..j];
+            match self.buckets.entry(bucket_key) {
+                hash_map::Entry::Occupied(mut occ) => {
+                    let bucket = occ.get_mut();
+                    Self::apply_ops_to_bucket(bucket, run);
+                    if bucket.is_empty() {
+                        occ.remove();
+                    }
+                }
+                hash_map::Entry::Vacant(vac) => {
+                    if let Some(first_ins) = run
+                        .iter()
+                        .position(|op| op.seq & 1 != 0 && op.slot < MAX_DESCRIPTOR_HEAP_DESCRIPTORS)
+                    {
+                        let bucket = vac.insert(BucketSlots::default());
+                        Self::apply_ops_to_bucket(bucket, &run[first_ins..]);
+                        if bucket.is_empty() {
+                            self.buckets.remove(&bucket_key);
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
+    }
+
+    fn apply_ops_to_bucket(bucket: &mut BucketSlots, run: &[BdaBucketOp]) {
+        for op in run {
+            if op.seq & 1 != 0 {
+                bucket.insert(op.slot);
+            } else {
+                bucket.remove(op.slot);
+            }
+        }
+    }
+
     /// Apply a batch of pre-bucketed [`BdaBucketChange`] transitions without re-computing
     /// `bda_bucket_opt` inside inner loops.
     pub(super) fn apply_bucket_changes(&mut self, changes: &[BdaBucketChange]) {
@@ -2421,7 +2544,7 @@ impl BufferBdaSlots {
                     self.insert_slot_in_bucket(n, c.slot);
                 } else {
                     let mut any_valid_insert = false;
-                    if let btree_map::Entry::Occupied(mut occ) = self.buckets.entry(p) {
+                    if let hash_map::Entry::Occupied(mut occ) = self.buckets.entry(p) {
                         let bucket = occ.get_mut();
                         for &item in &changes[run_start..run_end] {
                             if item.old_bucket == p && item.new_bucket == n {
@@ -2455,7 +2578,7 @@ impl BufferBdaSlots {
                 continue;
             };
             let remove_empty = match self.buckets.entry(key) {
-                btree_map::Entry::Occupied(mut occ) => {
+                hash_map::Entry::Occupied(mut occ) => {
                     let bucket = occ.get_mut();
                     i = Self::drain_bucket_changes_raw(bucket, key, changes, i);
                     if bucket.is_empty() {
@@ -2463,7 +2586,7 @@ impl BufferBdaSlots {
                     }
                     false
                 }
-                btree_map::Entry::Vacant(vac) => {
+                hash_map::Entry::Vacant(vac) => {
                     if n != NO_BDA_BUCKET {
                         let bucket = vac.insert(BucketSlots::default());
                         i = Self::drain_bucket_changes_raw(bucket, key, changes, i);
@@ -2498,7 +2621,7 @@ impl BufferBdaSlots {
                 (Some(p), None) => p,
                 (Some(p), Some(n)) => {
                     // Advance across consecutive transitions sharing the same (p -> n) pair
-                    // (plus interleaved same-bucket no-ops) so each BTreeMap bucket is looked up
+                    // (plus interleaved same-bucket no-ops) so each map bucket is looked up
                     // at most once per run.
                     let run_start = i;
                     let mut run_end = i + 1;
@@ -2517,7 +2640,7 @@ impl BufferBdaSlots {
                         self.insert_slot_in_bucket(n, slot);
                     } else {
                         let mut any_valid_insert = false;
-                        if let btree_map::Entry::Occupied(mut occ) = self.buckets.entry(p) {
+                        if let hash_map::Entry::Occupied(mut occ) = self.buckets.entry(p) {
                             let bucket = occ.get_mut();
                             for &(s, ob, nb) in &changes[run_start..run_end] {
                                 if bda_bucket_opt(ob) == Some(p) && bda_bucket_opt(nb) == Some(n) {
@@ -2554,7 +2677,7 @@ impl BufferBdaSlots {
                 (None, None) => unreachable!(),
             };
             let remove_empty = match self.buckets.entry(key) {
-                btree_map::Entry::Occupied(mut occ) => {
+                hash_map::Entry::Occupied(mut occ) => {
                     let bucket = occ.get_mut();
                     i = Self::drain_bucket_changes(bucket, key, changes, i);
                     if bucket.is_empty() {
@@ -2562,7 +2685,7 @@ impl BufferBdaSlots {
                     }
                     false
                 }
-                btree_map::Entry::Vacant(vac) => {
+                hash_map::Entry::Vacant(vac) => {
                     if next_bucket.is_some() {
                         let bucket = vac.insert(BucketSlots::default());
                         i = Self::drain_bucket_changes(bucket, key, changes, i);
@@ -2589,12 +2712,23 @@ impl BufferBdaSlots {
         }
         let first_bucket = bda_bucket(base);
         let last_bucket = bda_bucket(end - 1);
-        for bucket in self
-            .buckets
-            .range(first_bucket..=last_bucket)
-            .map(|(_, b)| b)
-        {
-            bucket.for_each(&mut f);
+        let span = last_bucket - first_bucket;
+        if span == 0 {
+            if let Some(bucket) = self.buckets.get(&first_bucket) {
+                bucket.for_each(&mut f);
+            }
+        } else if span < self.buckets.len() as u64 {
+            for key in first_bucket..=last_bucket {
+                if let Some(bucket) = self.buckets.get(&key) {
+                    bucket.for_each(&mut f);
+                }
+            }
+        } else {
+            for (&key, bucket) in &self.buckets {
+                if key >= first_bucket && key <= last_bucket {
+                    bucket.for_each(&mut f);
+                }
+            }
         }
     }
 
@@ -2616,20 +2750,42 @@ impl BufferBdaSlots {
         }
         let first_bucket = bda_bucket(base);
         let last_bucket = bda_bucket(end - 1);
-        let mut empty_buckets: Vec<u64> = Vec::new();
-        for (&bucket_key, bucket) in self.buckets.range_mut(first_bucket..=last_bucket) {
-            if bucket_key > first_bucket && bucket_key < last_bucket {
-                std::mem::take(bucket).drain_all(out);
-                empty_buckets.push(bucket_key);
-            } else {
+        let span = last_bucket - first_bucket;
+        if span == 0 {
+            if let hash_map::Entry::Occupied(mut occ) = self.buckets.entry(first_bucket) {
+                let bucket = occ.get_mut();
                 bucket.remove_if(&mut matches_slot, out);
                 if bucket.is_empty() {
-                    empty_buckets.push(bucket_key);
+                    occ.remove();
                 }
             }
-        }
-        for key in empty_buckets {
-            self.buckets.remove(&key);
+        } else if span < self.buckets.len() as u64 {
+            for key in first_bucket..=last_bucket {
+                if let hash_map::Entry::Occupied(mut occ) = self.buckets.entry(key) {
+                    let bucket = occ.get_mut();
+                    if key > first_bucket && key < last_bucket {
+                        std::mem::take(bucket).drain_all(out);
+                        occ.remove();
+                    } else {
+                        bucket.remove_if(&mut matches_slot, out);
+                        if bucket.is_empty() {
+                            occ.remove();
+                        }
+                    }
+                }
+            }
+        } else {
+            self.buckets.retain(|&bucket_key, bucket| {
+                if bucket_key > first_bucket && bucket_key < last_bucket {
+                    std::mem::take(bucket).drain_all(out);
+                    false
+                } else if bucket_key == first_bucket || bucket_key == last_bucket {
+                    bucket.remove_if(&mut matches_slot, out);
+                    !bucket.is_empty()
+                } else {
+                    true
+                }
+            });
         }
     }
 }
@@ -3918,21 +4074,30 @@ mod buffer_bda_slots_tests {
                 new_bucket: super::bda_bucket_opt(next).unwrap_or(super::NO_BDA_BUCKET),
             })
             .collect();
+        let mut batched_grouped = BufferBdaSlots::default();
+        let mut ops_scratch = Vec::new();
         batched.apply_changes(&changes);
         batched_raw.apply_bucket_changes(&raw_changes);
+        batched_grouped.apply_bucket_changes_with_scratch(&raw_changes, &mut ops_scratch);
         for &(slot, prev, next) in &changes {
             single.apply_change(slot, prev, next);
         }
 
         let batched_buckets: BTreeSet<u64> = batched.bucket_keys().copied().collect();
         let raw_buckets: BTreeSet<u64> = batched_raw.bucket_keys().copied().collect();
+        let grouped_buckets: BTreeSet<u64> = batched_grouped.bucket_keys().copied().collect();
         let single_buckets: BTreeSet<u64> = single.bucket_keys().copied().collect();
         assert_eq!(batched_buckets, single_buckets);
         assert_eq!(raw_buckets, single_buckets);
+        assert_eq!(grouped_buckets, single_buckets);
         for key in batched_buckets {
             let addr = key << BDA_BUCKET_SHIFT;
             assert_eq!(batched.bucket_slots(addr), single.bucket_slots(addr));
             assert_eq!(batched_raw.bucket_slots(addr), single.bucket_slots(addr));
+            assert_eq!(
+                batched_grouped.bucket_slots(addr),
+                single.bucket_slots(addr)
+            );
         }
 
         let mut expected_by_bucket: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
@@ -3950,6 +4115,115 @@ mod buffer_bda_slots_tests {
                 Some(expected_slots)
             );
         }
+    }
+
+    #[test]
+    fn apply_bucket_changes_with_scratch_handles_duplicates_vacant_removes_and_large_interleaving()
+    {
+        let mut grouped = BufferBdaSlots::default();
+        let mut single = BufferBdaSlots::default();
+        let mut ops = Vec::new();
+        let mut changes = Vec::new();
+        let no = super::NO_BDA_BUCKET;
+
+        // Interleave 20 buckets across >64 entries with duplicate slots, cycles (None->A->None,
+        // A->B->A), remove-only vacant buckets, and an out-of-range slot index.
+        for i in 0..80u32 {
+            let b = 1 + u64::from(i % 20);
+            changes.push(super::BdaBucketChange {
+                slot: i,
+                old_bucket: no,
+                new_bucket: b,
+            });
+        }
+        // Remove-only on vacant bucket 999 must not leave an empty bucket in the map.
+        changes.push(super::BdaBucketChange {
+            slot: 7,
+            old_bucket: 999,
+            new_bucket: no,
+        });
+        // Out-of-range slot insert on vacant bucket 888 must not allocate a bucket.
+        changes.push(super::BdaBucketChange {
+            slot: MAX_DESCRIPTOR_HEAP_DESCRIPTORS,
+            old_bucket: no,
+            new_bucket: 888,
+        });
+        // Cycle slot 5: bucket 6 -> 12 -> 6 -> absent.
+        changes.push(super::BdaBucketChange {
+            slot: 5,
+            old_bucket: 6,
+            new_bucket: 12,
+        });
+        changes.push(super::BdaBucketChange {
+            slot: 5,
+            old_bucket: 12,
+            new_bucket: 6,
+        });
+        changes.push(super::BdaBucketChange {
+            slot: 5,
+            old_bucket: 6,
+            new_bucket: no,
+        });
+        // Cycle slot 200 on vacant bucket 500: None -> 500 -> None (must prune 500).
+        changes.push(super::BdaBucketChange {
+            slot: 200,
+            old_bucket: no,
+            new_bucket: 500,
+        });
+        changes.push(super::BdaBucketChange {
+            slot: 200,
+            old_bucket: 500,
+            new_bucket: no,
+        });
+        // Re-insert slot 1 into bucket 1 after removing it.
+        changes.push(super::BdaBucketChange {
+            slot: 1,
+            old_bucket: 2,
+            new_bucket: 1,
+        });
+
+        grouped.apply_bucket_changes_with_scratch(&changes, &mut ops);
+        for c in &changes {
+            let old_addr = (c.old_bucket != no).then_some(c.old_bucket << BDA_BUCKET_SHIFT);
+            let new_addr = (c.new_bucket != no).then_some(c.new_bucket << BDA_BUCKET_SHIFT);
+            single.apply_change(c.slot, old_addr, new_addr);
+        }
+
+        let g_keys: BTreeSet<u64> = grouped.bucket_keys().copied().collect();
+        let s_keys: BTreeSet<u64> = single.bucket_keys().copied().collect();
+        assert_eq!(g_keys, s_keys);
+        assert!(!g_keys.contains(&999));
+        assert!(!g_keys.contains(&888));
+        assert!(!g_keys.contains(&500));
+        for key in g_keys {
+            let addr = key << BDA_BUCKET_SHIFT;
+            assert_eq!(grouped.bucket_slots(addr), single.bucket_slots(addr));
+        }
+
+        // Exercise `for_each_in_range` and `remove_range` with span == 0, small span, and large span.
+        let mut seen = Vec::new();
+        grouped.for_each_in_range(1 << BDA_BUCKET_SHIFT, 2 << BDA_BUCKET_SHIFT, |s| {
+            seen.push(s)
+        });
+        seen.sort_unstable();
+        assert_eq!(seen, grouped.bucket_slots(1 << BDA_BUCKET_SHIFT).unwrap());
+
+        let mut removed = Vec::new();
+        grouped.remove_range(
+            1 << BDA_BUCKET_SHIFT,
+            2 << BDA_BUCKET_SHIFT,
+            |_| true,
+            &mut removed,
+        );
+        assert!(!grouped.contains_bucket(1 << BDA_BUCKET_SHIFT));
+
+        // Huge span (>> bucket count) exercises the map-scan fallback in both methods.
+        let mut big_seen = Vec::new();
+        grouped.for_each_in_range(0, 10_000 << BDA_BUCKET_SHIFT, |s| big_seen.push(s));
+        assert!(!big_seen.is_empty());
+        let mut big_removed = Vec::new();
+        grouped.remove_range(0, 10_000 << BDA_BUCKET_SHIFT, |_| true, &mut big_removed);
+        assert!(grouped.is_empty());
     }
 
     #[test]

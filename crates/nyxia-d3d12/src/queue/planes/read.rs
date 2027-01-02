@@ -89,15 +89,22 @@ impl Plane {
     }
 }
 
+/// Fixed stack cache size for [`PlaneAccessCache`], covering typical multi-plane pointer origins
+/// (stack, heap, static segment, guest region) across all planes without evicting.
+const HOST_REGION_CACHE_LEN: usize = 4;
+
 /// Per-call access checker for [`read_planes`] that hoists `D3D12RuntimeContext::current()` once
-/// and reuses the last enclosing OS region returned by `range_access_region` so pointers sharing a
-/// stack frame, static segment, or reserved region avoid repeated `VirtualQuery` syscalls.
+/// and caches up to [`HOST_REGION_CACHE_LEN`] enclosing OS regions returned by
+/// `range_access_region` so pointers across distinct segments (for example `pp_resources`,
+/// `p_source_rects`, and `p_destination_rects` in different allocations) avoid thrashing and
+/// repeated `VirtualQuery` syscalls.
 ///
 /// Never persisted across calls, so host unmaps/decommits between `PresentX` calls are always
 /// observed fresh. Tracked guest memory is always queried before consulting the host region cache.
 pub(super) struct PlaneAccessCache {
     query: Option<VirtualAllocationQueryCallback>,
-    last_host_region: Option<RangeAccessRegion>,
+    host_regions: [Option<RangeAccessRegion>; HOST_REGION_CACHE_LEN],
+    next_evict: usize,
 }
 
 impl PlaneAccessCache {
@@ -110,13 +117,21 @@ impl PlaneAccessCache {
     pub(super) fn with_query(query: Option<VirtualAllocationQueryCallback>) -> Self {
         Self {
             query,
-            last_host_region: None,
+            host_regions: [None; HOST_REGION_CACHE_LEN],
+            next_evict: 0,
         }
     }
 
     /// Ask tracked guest memory, or else host mappings, whether `[address, address + len)` may be
     /// read. `None` means this host has no mapping query and the range is not tracked guest memory.
     pub(super) fn access_of(&mut self, address: usize, len: usize) -> Option<bool> {
+        self.access_of_with_probe(address, len, range_access_region)
+    }
+
+    fn access_of_with_probe<F>(&mut self, address: usize, len: usize, probe: F) -> Option<bool>
+    where
+        F: FnOnce(usize, usize, bool) -> Option<RangeAccessRegion>,
+    {
         if let Some(query) = self.query.as_ref()
             && query(address).is_some()
         {
@@ -129,8 +144,8 @@ impl PlaneAccessCache {
         let Some(end) = address.checked_add(len) else {
             return Some(false);
         };
-        if let Some(region) = self.last_host_region {
-            match region {
+        for region in self.host_regions.iter().flatten() {
+            match *region {
                 RangeAccessRegion::Accessible { base, end: r_end }
                     if address >= base && end <= r_end =>
                 {
@@ -144,10 +159,13 @@ impl PlaneAccessCache {
                 _ => {}
             }
         }
-        let region = range_access_region(address, len, false)?;
+        let region = probe(address, len, false)?;
         let accessible = matches!(region, RangeAccessRegion::Accessible { .. });
-        if !matches!(region, RangeAccessRegion::Inaccessible { span: None }) {
-            self.last_host_region = Some(region);
+        if !matches!(region, RangeAccessRegion::Inaccessible { span: None })
+            && !self.host_regions.contains(&Some(region))
+        {
+            self.host_regions[self.next_evict] = Some(region);
+            self.next_evict = (self.next_evict + 1) % HOST_REGION_CACHE_LEN;
         }
         Some(accessible)
     }
@@ -315,5 +333,121 @@ mod tests {
                 "exact USER_SPACE_END is outside user space"
             );
         }
+    }
+
+    #[test]
+    fn plane_access_cache_holds_four_distinct_regions_without_thrashing() {
+        use super::{PlaneAccessCache, RangeAccessRegion};
+        use crate::exports::GuestVirtualAllocation;
+        use std::cell::Cell;
+        use std::sync::Arc;
+
+        let r0 = RangeAccessRegion::Accessible {
+            base: 0x10_0000,
+            end: 0x10_1000,
+        };
+        let r1 = RangeAccessRegion::Accessible {
+            base: 0x20_0000,
+            end: 0x20_1000,
+        };
+        let r2 = RangeAccessRegion::Accessible {
+            base: 0x30_0000,
+            end: 0x30_1000,
+        };
+        let r3 = RangeAccessRegion::Inaccessible {
+            span: Some((0x40_0000, 0x40_1000)),
+        };
+        let r4 = RangeAccessRegion::Accessible {
+            base: 0x50_0000,
+            end: 0x50_1000,
+        };
+        let regions = [r0, r1, r2, r3, r4];
+        let probes = Cell::new(0usize);
+        let probe = |addr: usize, _len: usize, _w: bool| {
+            probes.set(probes.get() + 1);
+            regions.into_iter().find(|r| match *r {
+                RangeAccessRegion::Accessible { base, end } => addr >= base && addr < end,
+                RangeAccessRegion::Inaccessible {
+                    span: Some((base, end)),
+                } => addr >= base && addr < end,
+                RangeAccessRegion::Inaccessible { span: None } => false,
+            })
+        };
+
+        // Tracked guest memory at 0x10_0080 overrides cached accessible host region r0.
+        let query = Arc::new(|addr: usize| {
+            (addr == 0x10_0080).then_some(GuestVirtualAllocation {
+                allocation_base: 0x10_0080,
+                allocation_size: 16,
+                region_base: 0x10_0080,
+                region_size: 16,
+                committed: true,
+                protection: 0x01, // PAGE_NOACCESS
+                is_physical: false,
+            })
+        });
+        let mut cache = PlaneAccessCache::with_query(Some(query));
+
+        // Four rounds alternating across 4 distinct regions must issue exactly 4 probes total.
+        for round in 0..4usize {
+            let off = round * 16;
+            assert_eq!(
+                cache.access_of_with_probe(0x10_0000 + off, 16, probe),
+                Some(true)
+            );
+            assert_eq!(
+                cache.access_of_with_probe(0x20_0000 + off, 16, probe),
+                Some(true)
+            );
+            assert_eq!(
+                cache.access_of_with_probe(0x30_0000 + off, 16, probe),
+                Some(true)
+            );
+            assert_eq!(
+                cache.access_of_with_probe(0x40_0000 + off, 16, probe),
+                Some(false)
+            );
+        }
+        assert_eq!(probes.get(), 4);
+
+        // Tracked guest NOACCESS page inside r0 must still be denied.
+        assert_eq!(
+            cache.access_of_with_probe(0x10_0080, 16, probe),
+            Some(false)
+        );
+        assert_eq!(probes.get(), 4);
+
+        // Uncached `Inaccessible { span: None }` is never inserted into the cache.
+        assert_eq!(
+            cache.access_of_with_probe(0x60_0000, 16, |_, _, _| {
+                probes.set(probes.get() + 1);
+                Some(RangeAccessRegion::Inaccessible { span: None })
+            }),
+            Some(false)
+        );
+        assert_eq!(probes.get(), 5);
+        // Existing 4 cached entries remain intact.
+        assert_eq!(cache.access_of_with_probe(0x10_0000, 16, probe), Some(true));
+        assert_eq!(cache.access_of_with_probe(0x20_0000, 16, probe), Some(true));
+        assert_eq!(cache.access_of_with_probe(0x30_0000, 16, probe), Some(true));
+        assert_eq!(
+            cache.access_of_with_probe(0x40_0000, 16, probe),
+            Some(false)
+        );
+        assert_eq!(probes.get(), 5);
+
+        // Probing a 5th region evicts slot 0 (r0) in round-robin order while keeping r1..r3.
+        assert_eq!(cache.access_of_with_probe(0x50_0000, 16, probe), Some(true));
+        assert_eq!(probes.get(), 6);
+        assert_eq!(cache.access_of_with_probe(0x20_0000, 16, probe), Some(true));
+        assert_eq!(cache.access_of_with_probe(0x30_0000, 16, probe), Some(true));
+        assert_eq!(
+            cache.access_of_with_probe(0x40_0000, 16, probe),
+            Some(false)
+        );
+        assert_eq!(cache.access_of_with_probe(0x50_0000, 16, probe), Some(true));
+        assert_eq!(probes.get(), 6);
+        assert_eq!(cache.access_of_with_probe(0x10_0000, 16, probe), Some(true));
+        assert_eq!(probes.get(), 7);
     }
 }

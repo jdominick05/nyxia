@@ -16,8 +16,8 @@ use crate::frame_cost::DescriptorMirrorCost;
 
 use super::registry::{ClearedTokenCandidate, ResolvedMirrorEntry};
 use super::storage::{
-    BDA_BUCKET_SHIFT, BdaBucketChange, BufferViewMeta, CpuDescriptorSlot, HeapEntry, NO_BDA_BUCKET,
-    SlotMap, UavTextureSubresource,
+    BDA_BUCKET_SHIFT, BdaBucketChange, BdaBucketOp, BufferViewMeta, CpuDescriptorSlot, HeapEntry,
+    NO_BDA_BUCKET, SlotMap, UavTextureSubresource,
 };
 use super::synced_words;
 
@@ -36,6 +36,7 @@ pub(super) struct Committed {
 struct RecordScratch {
     tex_changes: Vec<(u32, Option<TextureViewId>, Option<TextureViewId>)>,
     bda_changes: Vec<BdaBucketChange>,
+    bda_ops: Vec<BdaBucketOp>,
     uav_inserts: Vec<(u32, UavTextureSubresource)>,
     buf_meta_inserts: Vec<(u32, BufferViewMeta)>,
     uav_remove_slots: Vec<u32>,
@@ -151,6 +152,7 @@ impl HostWriteScratch {
         trim(&mut self.accepted_cleared, cap);
         trim(&mut self.record.tex_changes, cap);
         trim(&mut self.record.bda_changes, cap);
+        trim(&mut self.record.bda_ops, cap.saturating_mul(2));
         trim(&mut self.record.uav_inserts, cap);
         trim(&mut self.record.buf_meta_inserts, cap);
         trim(&mut self.record.uav_remove_slots, cap);
@@ -894,7 +896,7 @@ fn record(
             .buffer_bda_slots
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        buffer_bdas.apply_bucket_changes(&scratch.bda_changes);
+        buffer_bdas.apply_bucket_changes_with_scratch(&scratch.bda_changes, &mut scratch.bda_ops);
     }
 
     // Because `SlotOrder` and `slots.write()` are held, acquire each touched side table's write
