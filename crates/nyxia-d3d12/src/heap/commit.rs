@@ -368,8 +368,8 @@ pub(super) fn buffer_view_meta_matches_token(
 /// metadata already match the decoded token or null clear state.
 pub(super) fn retain_untracked_changes(
     slots: &[CpuDescriptorSlot],
-    uavs: &SlotMap<UavTextureSubresource>,
-    buffers: &SlotMap<BufferViewMeta>,
+    uavs: Option<&SlotMap<UavTextureSubresource>>,
+    buffers: Option<&SlotMap<BufferViewMeta>>,
     null: Descriptor,
     resolved: &mut Vec<ResolvedMirrorEntry>,
     cleared: &mut Vec<ClearedTokenCandidate>,
@@ -382,8 +382,8 @@ pub(super) fn retain_untracked_changes(
 
 fn retain_untracked_changes_slices(
     slots: &[CpuDescriptorSlot],
-    uavs: &SlotMap<UavTextureSubresource>,
-    buffers: &SlotMap<BufferViewMeta>,
+    uavs: Option<&SlotMap<UavTextureSubresource>>,
+    buffers: Option<&SlotMap<BufferViewMeta>>,
     null: Descriptor,
     resolved: &mut [ResolvedMirrorEntry],
     cleared: &mut [ClearedTokenCandidate],
@@ -392,9 +392,11 @@ fn retain_untracked_changes_slices(
         let same_descriptor = slots
             .get(item.slot as usize)
             .is_some_and(|current| *current == CpuDescriptorSlot::Shader(item.desc));
-        let same_uav = uavs.get(&item.slot).copied() == item.uav_subresource;
-        let same_buf =
-            buffer_view_meta_matches_token(buffers.get(&item.slot).copied(), item.buffer_view_meta);
+        let same_uav = uavs.and_then(|map| map.get(&item.slot).copied()) == item.uav_subresource;
+        let same_buf = buffer_view_meta_matches_token(
+            buffers.and_then(|map| map.get(&item.slot).copied()),
+            item.buffer_view_meta,
+        );
         !(same_descriptor && same_uav && same_buf)
     });
     let kept_cleared = retain_in_place(cleared, |item| {
@@ -406,16 +408,16 @@ fn retain_untracked_changes_slices(
 #[inline]
 fn slot_already_clear(
     slots: &[CpuDescriptorSlot],
-    uavs: &SlotMap<UavTextureSubresource>,
-    buffers: &SlotMap<BufferViewMeta>,
+    uavs: Option<&SlotMap<UavTextureSubresource>>,
+    buffers: Option<&SlotMap<BufferViewMeta>>,
     null: Descriptor,
     slot: u32,
 ) -> bool {
     slots.get(slot as usize).is_none_or(|current| {
         matches!(current, CpuDescriptorSlot::Empty)
             || (*current == CpuDescriptorSlot::Shader(null)
-                && !uavs.contains_key(&slot)
-                && !buffers.contains_key(&slot))
+                && uavs.is_none_or(|map| !map.contains_key(&slot))
+                && buffers.is_none_or(|map| !map.contains_key(&slot)))
     })
 }
 
@@ -432,16 +434,26 @@ fn choose(
 ) -> (bool, usize, usize) {
     if !uses_last_synced {
         let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
-        let uavs = entry
-            .uav_subresources
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let buffers = entry
-            .buffer_view_meta
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let (kept_resolved, kept_cleared) =
-            retain_untracked_changes_slices(&slots, &uavs, &buffers, null, resolved, cleared);
+        let uavs = entry.has_uav_subresources().then(|| {
+            entry
+                .uav_subresources
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+        });
+        let buffers = entry.has_buffer_view_meta().then(|| {
+            entry
+                .buffer_view_meta
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+        });
+        let (kept_resolved, kept_cleared) = retain_untracked_changes_slices(
+            &slots,
+            uavs.as_deref(),
+            buffers.as_deref(),
+            null,
+            resolved,
+            cleared,
+        );
         return (true, kept_resolved, kept_cleared);
     }
     let mut undisturbed = true;
@@ -473,6 +485,8 @@ fn choose(
     fence(Ordering::Acquire);
     let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
     let null_slot = CpuDescriptorSlot::Shader(null);
+    let has_uavs = entry.has_uav_subresources();
+    let has_buf_meta = entry.has_buffer_view_meta();
     let mut uavs = None;
     let mut buffers = None;
     let mut write_idx = 0;
@@ -486,15 +500,20 @@ fn choose(
             None | Some(CpuDescriptorSlot::Empty) => true,
             Some(current) if *current == null_slot => {
                 // Lock order: `slots` -> `uav_subresources` -> `buffer_view_meta`.
-                let uav_map = uavs.get_or_insert_with(|| {
-                    entry
-                        .uav_subresources
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                });
-                if uav_map.contains_key(&item.slot) {
-                    false
+                let has_uav_entry = if has_uavs {
+                    let uav_map = uavs.get_or_insert_with(|| {
+                        entry
+                            .uav_subresources
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                    });
+                    uav_map.contains_key(&item.slot)
                 } else {
+                    false
+                };
+                if has_uav_entry {
+                    false
+                } else if has_buf_meta {
                     let buf_map = buffers.get_or_insert_with(|| {
                         entry
                             .buffer_view_meta
@@ -502,6 +521,8 @@ fn choose(
                             .unwrap_or_else(|p| p.into_inner())
                     });
                     !buf_map.contains_key(&item.slot)
+                } else {
+                    true
                 }
             }
             Some(_) => false,
@@ -548,11 +569,51 @@ fn record(
     // Under exclusive `slots.write()`, no other thread can mark a slot empty, so if every slot
     // is already marked written we can skip per-slot bitmap checks for the whole piece.
     let written_tracker = entry.written_slots().filter(|t| !t.all_written());
+    let has_uavs = entry.has_uav_subresources();
+    let has_buf_meta = entry.has_buffer_view_meta();
+
+    #[inline]
+    fn note_written_slot(
+        tracker: Option<&crate::heap::WrittenSlotTracker>,
+        run_start: &mut u32,
+        run_len: &mut u32,
+        slot: u32,
+    ) {
+        let Some(tracker) = tracker else {
+            return;
+        };
+        if *run_len == 0 {
+            *run_start = slot;
+            *run_len = 1;
+        } else if run_start.checked_add(*run_len) == Some(slot) {
+            *run_len += 1;
+        } else {
+            tracker.mark_written_range(*run_start, *run_len);
+            *run_start = slot;
+            *run_len = 1;
+        }
+    }
+
+    #[inline]
+    fn flush_written_run(
+        tracker: Option<&crate::heap::WrittenSlotTracker>,
+        run_start: &mut u32,
+        run_len: &mut u32,
+    ) {
+        if *run_len > 0 {
+            if let Some(tracker) = tracker {
+                tracker.mark_written_range(*run_start, *run_len);
+            }
+            *run_len = 0;
+        }
+    }
 
     #[inline]
     fn apply_slot(
         slots: &mut [CpuDescriptorSlot],
         written_tracker: Option<&crate::heap::WrittenSlotTracker>,
+        written_run_start: &mut u32,
+        written_run_len: &mut u32,
         tex_changes: &mut Vec<(u32, Option<TextureViewId>, Option<TextureViewId>)>,
         bda_changes: &mut Vec<(u32, Option<u64>, Option<u64>)>,
         slot: u32,
@@ -564,9 +625,7 @@ fn record(
         let (old_view, new_view) = (slot_texture_view_id(old), slot_texture_view_id(new));
         let (old_bda, new_bda) = (slot_buffer_bda(old), slot_buffer_bda(new));
         *current = new;
-        if let Some(tracker) = written_tracker {
-            tracker.mark_written_slot(slot);
-        }
+        note_written_slot(written_tracker, written_run_start, written_run_len, slot);
         if old_view != new_view {
             tex_changes.push((slot, old_view, new_view));
         }
@@ -576,6 +635,7 @@ fn record(
         Some(old)
     }
 
+    let (mut written_run_start, mut written_run_len) = (0u32, 0u32);
     for (idx, item) in resolved.iter().enumerate() {
         #[cfg(target_arch = "x86_64")]
         if let Some(next) = resolved.get(idx + SLOT_PREFETCH_AHEAD) {
@@ -584,6 +644,8 @@ fn record(
         let Some(old) = apply_slot(
             &mut slots,
             written_tracker,
+            &mut written_run_start,
+            &mut written_run_len,
             &mut scratch.tex_changes,
             &mut scratch.bda_changes,
             item.slot,
@@ -593,15 +655,20 @@ fn record(
         };
         if let Some(subresource) = item.uav_subresource {
             scratch.uav_inserts.push((item.slot, subresource));
-        } else if slot_texture_view_id(old).is_some() {
+        } else if has_uavs && slot_texture_view_id(old).is_some() {
             scratch.uav_remove_slots.push(item.slot);
         }
         if let Some(meta) = item.buffer_view_meta {
             scratch.buf_meta_inserts.push((item.slot, meta));
-        } else if matches!(old, CpuDescriptorSlot::Shader(Descriptor::Buffer(_))) {
+        } else if has_buf_meta && matches!(old, CpuDescriptorSlot::Shader(Descriptor::Buffer(_))) {
             scratch.buf_remove_slots.push(item.slot);
         }
     }
+    flush_written_run(
+        written_tracker,
+        &mut written_run_start,
+        &mut written_run_len,
+    );
     for (idx, item) in cleared.iter().enumerate() {
         #[cfg(target_arch = "x86_64")]
         if let Some(next) = cleared.get(idx + SLOT_PREFETCH_AHEAD) {
@@ -610,6 +677,8 @@ fn record(
         let Some(old) = apply_slot(
             &mut slots,
             written_tracker,
+            &mut written_run_start,
+            &mut written_run_len,
             &mut scratch.tex_changes,
             &mut scratch.bda_changes,
             item.slot,
@@ -619,12 +688,17 @@ fn record(
         };
         // Invariant: side-table entries are paired with matching slot kinds under `SlotOrder`
         // (see `HeapEntry::set_uav_subresource` / `HeapEntry::set_buffer_view_meta`).
-        if slot_texture_view_id(old).is_some() {
+        if has_uavs && slot_texture_view_id(old).is_some() {
             scratch.uav_remove_slots.push(item.slot);
-        } else if matches!(old, CpuDescriptorSlot::Shader(Descriptor::Buffer(_))) {
+        } else if has_buf_meta && matches!(old, CpuDescriptorSlot::Shader(Descriptor::Buffer(_))) {
             scratch.buf_remove_slots.push(item.slot);
         }
     }
+    flush_written_run(
+        written_tracker,
+        &mut written_run_start,
+        &mut written_run_len,
+    );
 
     if !scratch.tex_changes.is_empty() {
         let mut views = entry
@@ -644,10 +718,7 @@ fn record(
     // Because `SlotOrder` and `slots.write()` are held, acquire each touched side table's write
     // lock at most once (avoiding the previous read-probe then write-lock double acquisition).
     if !scratch.uav_inserts.is_empty() {
-        let mut uavs = entry
-            .uav_subresources
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut uavs = entry.uav_subresources.write_tracked();
         let had_existing = !uavs.is_empty();
         for &(slot, subresource) in &scratch.uav_inserts {
             uavs.insert(slot, subresource);
@@ -657,11 +728,8 @@ fn record(
                 uavs.remove(&slot);
             }
         }
-    } else if !scratch.uav_remove_slots.is_empty() {
-        let mut uavs = entry
-            .uav_subresources
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+    } else if !scratch.uav_remove_slots.is_empty() && entry.has_uav_subresources() {
+        let mut uavs = entry.uav_subresources.write_tracked();
         if !uavs.is_empty() {
             for &slot in &scratch.uav_remove_slots {
                 uavs.remove(&slot);
@@ -670,10 +738,7 @@ fn record(
     }
 
     if !scratch.buf_meta_inserts.is_empty() {
-        let mut buffers = entry
-            .buffer_view_meta
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut buffers = entry.buffer_view_meta.write_tracked();
         let had_existing = !buffers.is_empty();
         for &(slot, meta) in &scratch.buf_meta_inserts {
             buffers.insert(slot, meta);
@@ -685,11 +750,8 @@ fn record(
                 buffers.remove(&slot);
             }
         }
-    } else if !scratch.buf_remove_slots.is_empty() {
-        let mut buffers = entry
-            .buffer_view_meta
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+    } else if !scratch.buf_remove_slots.is_empty() && entry.has_buffer_view_meta() {
+        let mut buffers = entry.buffer_view_meta.write_tracked();
         if !buffers.is_empty() {
             for &slot in &scratch.buf_remove_slots {
                 buffers.remove(&slot);
@@ -3161,5 +3223,127 @@ mod tests {
             assert!(host.single_calls.lock().unwrap().is_empty());
             assert_eq!(host.notified.lock().unwrap().len(), run_count);
         }
+    }
+
+    #[test]
+    fn empty_side_table_guards_stay_synchronized_and_batch_written_ranges() {
+        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(MockHost::new());
+        let (entry, _host_heap) = make_test_heap(&host, 128);
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+        let buf = host
+            .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
+            .expect("buf");
+        let bda = host.buffer_address(buf).expect("bda");
+        let buf_desc = Descriptor::Buffer(BufferView::raw(bda, 64));
+        let buf_meta = make_buf_meta(bda, 64, false);
+
+        assert!(!entry.has_uav_subresources());
+        assert!(!entry.has_buffer_view_meta());
+
+        // Populating contiguous buffer descriptors without metadata keeps both side-table flags
+        // false while batch-marking `written_slots`.
+        let mut scratch = RecordScratch::default();
+        let resolved: Vec<ResolvedMirrorEntry> = (0..70u32)
+            .map(|slot| ResolvedMirrorEntry {
+                slot,
+                prev_w1: 0,
+                packed_w1: u64::from(slot + 1),
+                desc: buf_desc,
+                uav_subresource: None,
+                buffer_view_meta: None,
+            })
+            .collect();
+        record(&entry, null, true, &resolved, &[], &mut scratch);
+        assert!(!entry.has_uav_subresources());
+        assert!(!entry.has_buffer_view_meta());
+        assert!(
+            entry
+                .written_slots()
+                .expect("tracker")
+                .range_all_written(0, 70)
+        );
+        assert!(
+            !entry
+                .written_slots()
+                .expect("tracker")
+                .range_all_written(70, 1)
+        );
+
+        // Clearing those slots with empty side tables keeps both flags false.
+        let cleared: Vec<ClearedTokenCandidate> = (0..70u32)
+            .map(|slot| ClearedTokenCandidate {
+                slot,
+                prev_w1: u64::from(slot + 1),
+                judged_w1: 0,
+            })
+            .collect();
+        record(&entry, null, true, &[], &cleared, &mut scratch);
+        assert!(!entry.has_uav_subresources());
+        assert!(!entry.has_buffer_view_meta());
+
+        // `choose` on `uses_last_synced = true` and `false` handles empty side tables accurately.
+        let mut choose_resolved = Vec::new();
+        let mut choose_cleared = vec![ClearedTokenCandidate {
+            slot: 0,
+            prev_w1: 0,
+            judged_w1: 0,
+        }];
+        let (undisturbed, _, kept_cleared) = choose(
+            &entry,
+            null,
+            true,
+            &mut choose_resolved,
+            &mut choose_cleared,
+        );
+        assert!(undisturbed);
+        assert_eq!(kept_cleared, 0);
+        let mut choose_cleared_untracked = vec![ClearedTokenCandidate {
+            slot: 0,
+            prev_w1: 0,
+            judged_w1: 0,
+        }];
+        let (_, _, kept_untracked) = choose(
+            &entry,
+            null,
+            false,
+            &mut choose_resolved,
+            &mut choose_cleared_untracked,
+        );
+        assert_eq!(kept_untracked, 0);
+
+        // Inserting one `BufferViewMeta` flips `has_buffer_view_meta` to true, and clearing it
+        // flips it back to false.
+        record(
+            &entry,
+            null,
+            true,
+            &[ResolvedMirrorEntry {
+                slot: 10,
+                prev_w1: 0,
+                packed_w1: 99,
+                desc: buf_desc,
+                uav_subresource: None,
+                buffer_view_meta: Some(buf_meta),
+            }],
+            &[],
+            &mut scratch,
+        );
+        assert!(entry.has_buffer_view_meta());
+        assert!(!entry.has_uav_subresources());
+
+        record(
+            &entry,
+            null,
+            true,
+            &[],
+            &[ClearedTokenCandidate {
+                slot: 10,
+                prev_w1: 99,
+                judged_w1: 0,
+            }],
+            &mut scratch,
+        );
+        assert!(!entry.has_buffer_view_meta());
+        assert!(!entry.has_uav_subresources());
     }
 }

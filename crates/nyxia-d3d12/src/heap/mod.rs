@@ -64,8 +64,8 @@ pub(crate) use registry::{
 pub(crate) use storage::CpuDescriptorSlotStorage;
 pub use storage::{BufferViewMeta, CpuDescriptorSlot, HeapEntry, UavTextureSubresource};
 pub(crate) use storage::{
-    HeapCpuBacking, OwnedHeapBacking, apply_buffer_bda_slot_change, apply_texture_view_slot_change,
-    slot_buffer_bda, slot_texture_view_id, try_alloc_descriptor_heap_backing_or_release,
+    HeapCpuBacking, OwnedHeapBacking, apply_texture_view_slot_change, slot_buffer_bda,
+    slot_texture_view_id, try_alloc_descriptor_heap_backing_or_release,
     try_alloc_descriptor_heap_last_synced, try_alloc_descriptor_heap_mirror,
     try_alloc_descriptor_heap_storage,
 };
