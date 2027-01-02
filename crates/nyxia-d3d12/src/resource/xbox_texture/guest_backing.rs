@@ -803,24 +803,26 @@ impl XboxTextureGuestBacking {
                     MAX_COMMITTED_RUN_STEPS,
                 )
             {
-                if !self.layout.is_tiled() {
-                    if batched.len() != 1 {
-                        return None;
-                    }
-                    let (sub_addr, sub_bytes, pin) = batched.into_iter().next()?;
-                    if sub_addr != self.base_addr || sub_bytes != self.layout.total_size {
-                        return None;
-                    }
-                    self.note_readable();
-                    return Some((sub_bytes, Some(pin)));
-                }
-                let (sub_addr, sub_bytes, pin) = batched.into_iter().next()?;
-                let clamped = sub_bytes.min(self.layout.total_size);
-                if sub_addr != self.base_addr || clamped == 0 {
+                if batched.is_empty() {
                     return None;
                 }
-                self.note_readable();
-                return Some((clamped, Some(pin)));
+                if !self.layout.is_tiled() {
+                    if batched.len() == 1 {
+                        let (sub_addr, sub_bytes, pin) = batched.into_iter().next()?;
+                        if sub_addr == self.base_addr && sub_bytes == self.layout.total_size {
+                            self.note_readable();
+                            return Some((sub_bytes, Some(pin)));
+                        }
+                    }
+                } else if let Some((sub_addr, sub_bytes, pin)) = batched.into_iter().next() {
+                    let clamped = sub_bytes.min(self.layout.total_size);
+                    if sub_addr == self.base_addr && clamped > 0 {
+                        self.note_readable();
+                        return Some((clamped, Some(pin)));
+                    }
+                }
+                // Non-coalesced, truncated, or leading-hole batched result: drop those pins and
+                // fall through to the query + pin_readable + re-verify path below.
             }
         }
         let initial_len = self.readable_guest_len();

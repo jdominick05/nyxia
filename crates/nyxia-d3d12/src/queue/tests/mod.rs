@@ -5036,7 +5036,7 @@ fn chunked_execute_command_lists_chains_fences_handles_errors_and_drops_cleanly(
         cl
     };
 
-    // 1. Normal batch (`<= SUBMIT_CHUNK_MAX_SEGMENTS` = 16): single-submit fast path, zero chain
+    // 1. Normal batch (`<= SUBMIT_CHUNK_MAX_SEGMENTS` = 64): single-submit fast path, zero chain
     //    fence created.
     {
         let host_impl = Arc::new(ChunkSubmitHost::new());
@@ -5063,7 +5063,7 @@ fn chunked_execute_command_lists_chains_fences_handles_errors_and_drops_cleanly(
         assert!(host_impl.take_waits().is_empty());
     }
 
-    // 2. Oversized non-timeline batch (`17` segments -> chunks of `8, 8, 1`): chained via
+    // 2. Oversized non-timeline batch (`65` segments -> chunks of `32, 32, 1`): chained via
     //    `chunk_chain_fence`, zero CPU `wait_fence` during submit, and `Drop` waits up to
     //    `last_submitted` (3) before destroying `chunk_chain_fence`.
     {
