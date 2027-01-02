@@ -264,6 +264,33 @@ impl DeadBufferRanges {
             .is_some_and(|(_, &end)| addr < end)
     }
 
+    /// Check whether `addr` lies in a dead interval and return `(lo, hi, is_dead)` such that the
+    /// answer is constant over `[lo, hi)`, allowing batch loops to cache both dead intervals and
+    /// live gaps between disjoint dead intervals instead of repeating `BTreeMap` descents per
+    /// address.
+    #[inline]
+    pub(super) fn lookup_address_interval(&self, addr: u64) -> (u64, u64, bool) {
+        if addr == 0 {
+            return (0, 1, false);
+        }
+        if let Some((&start, &end)) = self.intervals.range(..=addr).next_back() {
+            if addr < end {
+                return (start, end, true);
+            }
+            let next_start = addr
+                .checked_add(1)
+                .and_then(|after| self.intervals.range(after..).next().map(|(&s, _)| s))
+                .unwrap_or(u64::MAX);
+            (end, next_start, false)
+        } else {
+            let next_start = self
+                .intervals
+                .first_key_value()
+                .map_or(u64::MAX, |(&s, _)| s);
+            (0, next_start, false)
+        }
+    }
+
     /// Insert `[base, base + size)`, merging any overlapping or adjacent intervals.
     pub(super) fn insert_range(&mut self, base: u64, size: u64) -> bool {
         if base == 0 || size == 0 {
@@ -704,26 +731,26 @@ struct ResolvedPayload {
 const CACHE_CLEARED: usize = usize::MAX;
 
 #[inline]
-fn is_dead_buffer_cached(
-    dead_map: Option<&DeadBufferRanges>,
-    dead_span: Option<(u64, u64)>,
-    last_bda: &mut Option<(u64, bool)>,
+pub(super) fn is_dead_buffer_cached(
+    dead_ctx: Option<(&DeadBufferRanges, u64, u64)>,
+    last_interval: &mut Option<(u64, u64, bool)>,
     bda: u64,
 ) -> bool {
-    let (Some(dead), Some((min_addr, max_end))) = (dead_map, dead_span) else {
+    let Some((dead, min_addr, max_end)) = dead_ctx else {
         return false;
     };
     if bda < min_addr || bda >= max_end {
         return false;
     }
-    if let Some((prev_bda, prev_dead)) = *last_bda
-        && prev_bda == bda
+    if let Some((lo, hi, is_dead)) = *last_interval
+        && bda >= lo
+        && bda < hi
     {
-        return prev_dead;
+        return is_dead;
     }
-    let is_dead = dead.contains_address(bda);
-    *last_bda = Some((bda, is_dead));
-    is_dead
+    let interval = dead.lookup_address_interval(bda);
+    *last_interval = Some(interval);
+    interval.2
 }
 
 #[inline]
@@ -793,6 +820,170 @@ type ReadableSlotRun = (
     u32,
     Option<Box<dyn crate::exports::GuestMemoryPin>>,
 );
+
+/// Inline-first container for readable runs of a placed heap.
+///
+/// The common single-contiguous-range case stores its run inline without allocating or freeing a
+/// `Vec` on every `sync_heap_runs`.
+#[derive(Default)]
+pub(super) enum ReadableSlotRuns {
+    #[default]
+    Empty,
+    One(ReadableSlotRun),
+    Many(Vec<ReadableSlotRun>),
+}
+
+impl ReadableSlotRuns {
+    #[inline]
+    pub(super) fn push(&mut self, run: ReadableSlotRun) {
+        match self {
+            Self::Empty => *self = Self::One(run),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                *self = Self::Many(vec![first, run]);
+            }
+            Self::Many(runs) => runs.push(run),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[ReadableSlotRun] {
+        match self {
+            Self::Empty => &[],
+            Self::One(run) => std::slice::from_ref(run),
+            Self::Many(runs) => runs.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for ReadableSlotRuns {
+    type Target = [ReadableSlotRun];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+pub(super) enum ReadableSlotRunsIter {
+    Empty,
+    One(Option<ReadableSlotRun>),
+    Many(std::vec::IntoIter<ReadableSlotRun>),
+}
+
+impl Iterator for ReadableSlotRunsIter {
+    type Item = ReadableSlotRun;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(slot) => slot.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
+            Self::Many(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl IntoIterator for ReadableSlotRuns {
+    type Item = ReadableSlotRun;
+    type IntoIter = ReadableSlotRunsIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => ReadableSlotRunsIter::Empty,
+            Self::One(run) => ReadableSlotRunsIter::One(Some(run)),
+            Self::Many(runs) => ReadableSlotRunsIter::Many(runs.into_iter()),
+        }
+    }
+}
+
+/// Reusable scratch buffers carried across [`DescriptorRegistry::sync_heap_runs`] calls.
+#[derive(Default)]
+pub(super) struct SyncRunsScratch {
+    pub(super) found: Found,
+    pub(super) resolved: Vec<ResolvedMirrorEntry>,
+}
+
+impl SyncRunsScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.found.changed.clear();
+        self.found.cleared.clear();
+        self.found.changed_blocks = 0;
+        self.resolved.clear();
+    }
+
+    fn trim_to_cap(&mut self, cap: usize) {
+        fn trim<T>(v: &mut Vec<T>, cap: usize) {
+            v.clear();
+            if v.capacity() > cap {
+                v.shrink_to(cap);
+            }
+        }
+        trim(&mut self.found.changed, cap);
+        trim(&mut self.found.cleared, cap);
+        self.found.changed_blocks = 0;
+        trim(&mut self.resolved, cap);
+    }
+}
+
+/// Maximum per-vector capacity retained in the thread-local [`SyncRunsScratch`] between
+/// `sync_heap_runs` calls so bursty heaps never leak unbounded per-thread memory while
+/// steady-state per-submit syncs avoid reallocations and `NtFreeVirtualMemory` churn.
+pub(super) const MAX_RETAINED_SYNC_SCRATCH: usize = 32_768;
+
+thread_local! {
+    static SYNC_RUNS_SCRATCH: std::cell::RefCell<Option<SyncRunsScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Panic-safe and re-entrancy-safe borrow guard over the thread-local [`SyncRunsScratch`].
+pub(super) struct SyncRunsScratchGuard(Option<SyncRunsScratch>);
+
+impl SyncRunsScratchGuard {
+    #[inline]
+    pub(super) fn acquire() -> Self {
+        let mut scratch = SYNC_RUNS_SCRATCH
+            .with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()))
+            .unwrap_or_default();
+        scratch.clear();
+        Self(Some(scratch))
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self) -> &mut SyncRunsScratch {
+        self.0.as_mut().expect("sync runs scratch live until drop")
+    }
+}
+
+impl Drop for SyncRunsScratchGuard {
+    fn drop(&mut self) {
+        let Some(mut scratch) = self.0.take() else {
+            return;
+        };
+        scratch.trim_to_cap(MAX_RETAINED_SYNC_SCRATCH);
+        let _ = SYNC_RUNS_SCRATCH.with(|slot| {
+            if let Ok(mut cached) = slot.try_borrow_mut() {
+                *cached = Some(scratch);
+            }
+        });
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct ResolvedMirrorEntry {
@@ -1259,21 +1450,22 @@ impl DescriptorRegistry {
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
             });
-        let dead_map = dead_bufs.as_deref().filter(|d| !d.is_empty());
-        if retired_set.is_none() && dead_map.is_none() {
+        let dead_ctx = dead_bufs
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .and_then(|d| d.bounding_span().map(|(min, max)| (d, min, max)));
+        if retired_set.is_none() && dead_ctx.is_none() {
             return None;
         }
-        let dead_span = dead_map.and_then(DeadBufferRanges::bounding_span);
         let mut last_tex_view: Option<(TextureViewId, bool)> = None;
-        let mut last_dead_bda: Option<(u64, bool)> = None;
+        let mut last_dead_interval: Option<(u64, u64, bool)> = None;
         let mut mask: Option<Vec<bool>> = None;
         for (i, &slot) in snapshot.iter().enumerate() {
             let is_retired_tex = slot_texture_view_id(slot).is_some_and(|view| {
                 is_retired_texture_cached(retired_set, &mut last_tex_view, view)
             });
-            let is_dead_buf = slot_buffer_bda(slot).is_some_and(|bda| {
-                is_dead_buffer_cached(dead_map, dead_span, &mut last_dead_bda, bda)
-            });
+            let is_dead_buf = slot_buffer_bda(slot)
+                .is_some_and(|bda| is_dead_buffer_cached(dead_ctx, &mut last_dead_interval, bda));
             if is_retired_tex || is_dead_buf {
                 let vec = mask.get_or_insert_with(|| vec![false; snapshot.len()]);
                 vec[i] = true;
@@ -1634,7 +1826,7 @@ impl DescriptorRegistry {
         range_start: usize,
         range_end: usize,
         start_slot: u32,
-    ) -> Vec<ReadableSlotRun> {
+    ) -> ReadableSlotRuns {
         let query = self
             .placed_range_query
             .read()
@@ -1646,7 +1838,7 @@ impl DescriptorRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let range_len = range_end - range_start;
-        let mut readable_runs: Vec<ReadableSlotRun> = Vec::new();
+        let mut readable_runs = ReadableSlotRuns::Empty;
         if let Some(ref query) = query {
             if let Some(ref pinner) = pinner
                 && let Some(batched) = pinner.query_and_pin_readable_runs(
@@ -1878,7 +2070,8 @@ impl DescriptorRegistry {
         }
         let count: u64 = runs.iter().map(|run| u64::from(run.end - run.start)).sum();
         let is_owned = matches!(entry.cpu_backing, HeapCpuBacking::Owned(_));
-        let mut found = Found::default();
+        let mut scratch_guard = SyncRunsScratchGuard::acquire();
+        let scratch = scratch_guard.get_mut();
         let scan_began = scan_elapsed.is_some().then(Instant::now);
         let (uses_last_synced, read_all) = match &entry.cpu_backing {
             HeapCpuBacking::Owned(storage) => {
@@ -1900,7 +2093,7 @@ impl DescriptorRegistry {
                         run.end - run.start,
                         last_synced,
                         is_owned,
-                        &mut found,
+                        &mut scratch.found,
                     );
                 }
                 (!last_synced.is_empty(), read_all)
@@ -1938,7 +2131,7 @@ impl DescriptorRegistry {
                     self.readable_placed_runs(backing.address, range_start, range_end, start_slot);
                 let mut slots_read = 0u64;
                 let last_synced = entry.last_synced.as_slice();
-                for &(sub_addr, sub_slot, sub_count, _) in &readable_runs {
+                for &(sub_addr, sub_slot, sub_count, _) in readable_runs.as_slice() {
                     let sub_end = sub_slot + sub_count;
                     let from = runs.partition_point(|run| run.end <= sub_slot);
                     for run in runs[from..].iter().take_while(|run| run.start < sub_end) {
@@ -1952,7 +2145,7 @@ impl DescriptorRegistry {
                             read,
                             last_synced,
                             false,
-                            &mut found,
+                            &mut scratch.found,
                         );
                         slots_read += u64::from(read);
                     }
@@ -1964,11 +2157,8 @@ impl DescriptorRegistry {
         if let (Some(out), Some(began)) = (scan_elapsed, scan_began) {
             *out = began.elapsed();
         }
-        let Found {
-            changed,
-            mut cleared,
-            ..
-        } = found;
+        let changed = &scratch.found.changed;
+        let cleared = &mut scratch.found.cleared;
         if let Some(found) = differing_slots {
             found.extend(changed.iter().map(|c| c.slot));
             found.extend(cleared.iter().map(|c| c.slot));
@@ -1980,11 +2170,11 @@ impl DescriptorRegistry {
             && let HeapCpuBacking::Placed(backing) = &entry.cpu_backing
             && (self.tracks_writes() || crate::frame_cost::enabled())
         {
-            let slots = changed.iter().map(|c| c.slot);
-            let (pages, first_in_frame) = super::tracked::changed_pages(
+            let (pages, first_in_frame) = super::tracked::changed_pages_pair(
                 entry,
                 backing.address,
-                slots.chain(cleared.iter().map(|c| c.slot)),
+                changed.iter().map(|c| c.slot),
+                cleared.iter().map(|c| c.slot),
                 crate::frame_cost::current_frame(),
             );
             self.note_changed_pages(pages);
@@ -2006,9 +2196,11 @@ impl DescriptorRegistry {
             let _scrub_guard = self.lock_scrub_read();
             cost.lock = spent(locking);
             let resolving = clock();
-            let mut resolved: Vec<ResolvedMirrorEntry> = {
+            let resolved = &mut scratch.resolved;
+            resolved.clear();
+            if !changed.is_empty() {
                 // Preserve strict lock order: `retired_texture_views` -> `dead_buffer_ranges` ->
-                // `tokens`.
+                // `tokens`. Skip acquiring all three locks on clear-only syncs.
                 let retired = self
                     .has_retired_texture_views
                     .load(Ordering::Acquire)
@@ -2027,8 +2219,10 @@ impl DescriptorRegistry {
                     });
                 let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
                 let retired_set = retired.as_deref().filter(|r| !r.is_empty());
-                let dead_map = dead_bufs.as_deref().filter(|d| !d.is_empty());
-                let dead_span = dead_map.and_then(DeadBufferRanges::bounding_span);
+                let dead_ctx = dead_bufs
+                    .as_deref()
+                    .filter(|d| !d.is_empty())
+                    .and_then(|d| d.bounding_span().map(|(min, max)| (d, min, max)));
                 let heap_type = entry.desc.ty;
                 let is_cbv_srv_uav = heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
                 let table_gen = table.generation;
@@ -2036,12 +2230,12 @@ impl DescriptorRegistry {
                 let mut view_formats = None;
                 let mut saw_buffer_desc = false;
                 let mut last_tex_view: Option<(TextureViewId, bool)> = None;
-                let mut last_dead_bda: Option<(u64, bool)> = None;
+                let mut last_dead_interval: Option<(u64, u64, bool)> = None;
                 // Store only `(key, out_idx)` (`CACHE_CLEARED` for cleared outcomes) so cache
                 // misses never copy ~140-byte `DescriptorTokenRecord` payloads on the stack.
                 let mut last_table: Option<(u32, u32, usize)> = None;
                 let mut last_view: Option<([u64; 4], usize)> = None;
-                let mut out: Vec<ResolvedMirrorEntry> = Vec::with_capacity(changed.len());
+                resolved.reserve(changed.len());
                 for (idx, c) in changed.iter().enumerate() {
                     #[cfg(all(target_arch = "x86_64", not(miri)))]
                     {
@@ -2066,8 +2260,8 @@ impl DescriptorRegistry {
                                     judged_w1: c.packed_w1,
                                 });
                             } else {
-                                let prev = &out[cached_idx];
-                                out.push(ResolvedMirrorEntry {
+                                let prev = resolved[cached_idx];
+                                resolved.push(ResolvedMirrorEntry {
                                     slot: c.slot,
                                     prev_w1: c.prev_w1,
                                     packed_w1: c.packed_w1,
@@ -2086,14 +2280,13 @@ impl DescriptorRegistry {
                         ) && !(view.address != 0
                             && view.size != 0
                             && is_dead_buffer_cached(
-                                dead_map,
-                                dead_span,
-                                &mut last_dead_bda,
+                                dead_ctx,
+                                &mut last_dead_interval,
                                 view.address,
                             ))
                         {
-                            let out_idx = out.len();
-                            out.push(ResolvedMirrorEntry {
+                            let out_idx = resolved.len();
+                            resolved.push(ResolvedMirrorEntry {
                                 slot: c.slot,
                                 prev_w1: c.prev_w1,
                                 packed_w1: c.packed_w1,
@@ -2123,8 +2316,8 @@ impl DescriptorRegistry {
                                 judged_w1: c.packed_w1,
                             });
                         } else {
-                            let prev = &out[cached_idx];
-                            out.push(ResolvedMirrorEntry {
+                            let prev = resolved[cached_idx];
+                            resolved.push(ResolvedMirrorEntry {
                                 slot: c.slot,
                                 prev_w1: c.prev_w1,
                                 packed_w1: c.packed_w1,
@@ -2151,9 +2344,8 @@ impl DescriptorRegistry {
                                 let is_dead_buf = !is_retired_tex
                                     && descriptor_buffer_bda(rec.desc).is_some_and(|bda| {
                                         is_dead_buffer_cached(
-                                            dead_map,
-                                            dead_span,
-                                            &mut last_dead_bda,
+                                            dead_ctx,
+                                            &mut last_dead_interval,
                                             bda,
                                         )
                                     });
@@ -2165,8 +2357,8 @@ impl DescriptorRegistry {
                                     });
                                     last_table = Some((c.token_id, c.generation, CACHE_CLEARED));
                                 } else {
-                                    let out_idx = out.len();
-                                    out.push(ResolvedMirrorEntry {
+                                    let out_idx = resolved.len();
+                                    resolved.push(ResolvedMirrorEntry {
                                         slot: c.slot,
                                         prev_w1: c.prev_w1,
                                         packed_w1: c.packed_w1,
@@ -2211,8 +2403,7 @@ impl DescriptorRegistry {
                 if saw_buffer_desc {
                     self.note_buffer_descriptor_present();
                 }
-                out
-            };
+            }
             cost.resolve = spent(resolving);
             if !uses_last_synced {
                 let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
@@ -2233,8 +2424,8 @@ impl DescriptorRegistry {
                     uavs.as_deref(),
                     buffers.as_deref(),
                     null_desc,
-                    &mut resolved,
-                    &mut cleared,
+                    resolved,
+                    cleared,
                 );
             }
             if resolved.is_empty() && cleared.is_empty() {
@@ -3956,6 +4147,7 @@ mod readable_placed_runs_tests {
             runs: vec![(base + 64, 128), (base + 4096, 64)],
         }));
         let runs = reg.readable_placed_runs(base, base, base + 8192, 0);
+        assert!(matches!(runs, ReadableSlotRuns::Many(_)));
         assert_eq!(batched_calls.load(Ordering::Relaxed), 1);
         assert_eq!(query_calls.load(Ordering::Relaxed), 0);
         assert_eq!(pin_calls.load(Ordering::Relaxed), 0);
@@ -3973,6 +4165,7 @@ mod readable_placed_runs_tests {
             dropped: Arc::clone(&fb_dropped),
         }));
         let runs = reg.readable_placed_runs(base, base, base + 8192, 0);
+        assert!(matches!(runs, ReadableSlotRuns::One(_)));
         assert_eq!(query_calls.load(Ordering::Relaxed), 1);
         assert_eq!(fb_pins.load(Ordering::Relaxed), 1);
         assert_eq!(runs.len(), 1);

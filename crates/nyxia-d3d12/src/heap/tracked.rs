@@ -161,8 +161,59 @@ fn visit(up_to_date: bool, left: Vec<u32>) -> HeapVisit {
     }
 }
 
+/// Maximum unique page-index capacity retained in the thread-local scratch buffer for
+/// [`changed_pages`] (16,384 unique 4 KiB pages covers 64 MiB of descriptor memory without
+/// reallocating).
+const MAX_RETAINED_PAGE_SCRATCH: usize = 16_384;
+
+thread_local! {
+    static CHANGED_PAGES_SCRATCH: std::cell::RefCell<Option<Vec<usize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Panic-safe and re-entrancy-safe borrow guard over the thread-local [`changed_pages`] scratch
+/// buffer.
+struct PageScratchGuard(Option<Vec<usize>>);
+
+impl PageScratchGuard {
+    #[inline]
+    fn acquire() -> Self {
+        let mut buf = CHANGED_PAGES_SCRATCH
+            .with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()))
+            .unwrap_or_default();
+        buf.clear();
+        Self(Some(buf))
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut Vec<usize> {
+        self.0.as_mut().expect("page scratch live until drop")
+    }
+}
+
+impl Drop for PageScratchGuard {
+    fn drop(&mut self) {
+        let Some(mut buf) = self.0.take() else {
+            return;
+        };
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_PAGE_SCRATCH {
+            buf.shrink_to(MAX_RETAINED_PAGE_SCRATCH);
+        }
+        let _ = CHANGED_PAGES_SCRATCH.with(|slot| {
+            if let Ok(mut cached) = slot.try_borrow_mut() {
+                *cached = Some(buf);
+            }
+        });
+    }
+}
+
 /// The pages a placed heap's changed slots lie in, counted from its first page: how many this
 /// sync changed, and how many of those no sync of this frame had yet.
+///
+/// Deduplicates consecutive equal page indices inline (collapsing up to 128 consecutive 32-byte
+/// slots on one 4 KiB page to a single entry in O(1)) and skips sorting when the deduplicated
+/// page stream is already strictly ascending.
 pub(super) fn changed_pages(
     entry: &HeapEntry,
     address: usize,
@@ -170,11 +221,26 @@ pub(super) fn changed_pages(
     frame: u64,
 ) -> (u64, u64) {
     const PAGE: usize = 4096;
-    let mut pages: Vec<usize> = slots
-        .map(|slot| (address + slot as usize * DESCRIPTOR_HANDLE_INCREMENT) / PAGE - address / PAGE)
-        .collect();
-    pages.sort_unstable();
-    pages.dedup();
+    let base_page = address / PAGE;
+    let mut scratch = PageScratchGuard::acquire();
+    let pages = scratch.get_mut();
+    let mut last_page = usize::MAX;
+    let mut sorted = true;
+    for slot in slots {
+        let page = (address + slot as usize * DESCRIPTOR_HANDLE_INCREMENT) / PAGE - base_page;
+        if page == last_page {
+            continue;
+        }
+        if !pages.is_empty() && page < last_page {
+            sorted = false;
+        }
+        last_page = page;
+        pages.push(page);
+    }
+    if !sorted {
+        pages.sort_unstable();
+        pages.dedup();
+    }
     let Some(&last) = pages.last() else {
         return (0, 0);
     };
@@ -187,12 +253,39 @@ pub(super) fn changed_pages(
         seen.1.resize(last / 64 + 1, 0);
     }
     let mut first_in_frame = 0;
-    for &page in &pages {
+    for &page in pages.iter() {
         let (word, bit) = (&mut seen.1[page / 64], 1 << (page % 64));
         first_in_frame += u64::from(*word & bit == 0);
         *word |= bit;
     }
     (pages.len() as u64, first_in_frame)
+}
+
+/// Like [`changed_pages`], merging two slot streams (`changed` and `cleared`, normally each
+/// already in ascending slot order) on the fly so overlapping sorted streams stay O(N) without
+/// falling back to `sort_unstable`.
+pub(super) fn changed_pages_pair(
+    entry: &HeapEntry,
+    address: usize,
+    first: impl Iterator<Item = u32>,
+    second: impl Iterator<Item = u32>,
+    frame: u64,
+) -> (u64, u64) {
+    let mut a = first.peekable();
+    let mut b = second.peekable();
+    let merged = std::iter::from_fn(move || match (a.peek().copied(), b.peek().copied()) {
+        (Some(x), Some(y)) => {
+            if x <= y {
+                a.next()
+            } else {
+                b.next()
+            }
+        }
+        (Some(_), None) => a.next(),
+        (None, Some(_)) => b.next(),
+        (None, None) => None,
+    });
+    changed_pages(entry, address, merged, frame)
 }
 
 /// The slots that byte ranges of a heap touch.
