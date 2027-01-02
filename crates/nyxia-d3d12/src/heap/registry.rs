@@ -399,6 +399,28 @@ impl DescriptorTokenTable {
         Some((token_id, self.generation))
     }
 
+    /// Hint the CPU cache for an upcoming token record lookup during batch resolution.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[inline(always)]
+    fn prefetch_record(&self, token_id: u32, generation: u32) {
+        if generation != self.generation || token_id == 0 {
+            return;
+        }
+        let index = (token_id - 1) as usize;
+        if index < self.records.len() {
+            // SAFETY: `index < self.records.len()`, so the element lies inside `self.records`;
+            // `_mm_prefetch` is a cache hint only and does not dereference memory.
+            unsafe {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                let base: *const i8 = self.records.as_ptr().add(index).cast();
+                _mm_prefetch::<_MM_HINT_T0>(base);
+                if size_of::<Option<DescriptorTokenRecord>>() > 64 {
+                    _mm_prefetch::<_MM_HINT_T0>(base.add(64));
+                }
+            }
+        }
+    }
+
     pub(super) fn resolve(
         &self,
         token_id: u32,
@@ -857,15 +879,26 @@ impl DescriptorRegistry {
         u8::try_from(index + 1).ok()
     }
 
-    /// The record of a view that travels in its token.
-    fn view_record(&self, words: [u64; 4], heap_type: u32) -> Option<DescriptorTokenRecord> {
+    /// The record of a view that travels in its token, acquiring `formats_guard` lazily at most
+    /// once across a batch when any formatted view token is encountered.
+    fn view_record_with_formats<'a>(
+        &'a self,
+        words: [u64; 4],
+        heap_type: u32,
+        formats_guard: &mut Option<std::sync::RwLockReadGuard<'a, Vec<Format>>>,
+    ) -> Option<DescriptorTokenRecord> {
         if heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
             return None;
         }
-        // Most views have no format: they take no lock here.
-        let formats = view_token::has_format(words)
-            .then(|| self.view_formats.read().unwrap_or_else(|p| p.into_inner()));
-        let formats = formats.as_deref().map_or(&[][..], Vec::as_slice);
+        // Most views have no format: they take no lock here. When a formatted view token appears,
+        // acquire `view_formats.read()` once for the rest of the batch (leaf lock after `tokens`).
+        let formats = if view_token::has_format(words) {
+            formats_guard
+                .get_or_insert_with(|| self.view_formats.read().unwrap_or_else(|p| p.into_inner()))
+                .as_slice()
+        } else {
+            &[]
+        };
         let (view, buffer_view_meta) = view_token::decode(self.view_generation, words, formats)?;
         if view.address != 0 && view.size != 0 {
             self.note_buffer_descriptor_present();
@@ -1808,10 +1841,24 @@ impl DescriptorRegistry {
                             .unwrap_or_else(|p| p.into_inner())
                     });
                 let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+                let mut view_formats = None;
                 let mut out = Vec::with_capacity(changed.len());
-                for c in changed {
+                for (idx, c) in changed.iter().enumerate() {
+                    #[cfg(all(target_arch = "x86_64", not(miri)))]
+                    {
+                        const PREFETCH_AHEAD: usize = 8;
+                        if let Some(next) = changed.get(idx + PREFETCH_AHEAD)
+                            && next.view.is_none()
+                            && next.token_id > 0
+                        {
+                            table.prefetch_record(next.token_id, next.generation);
+                        }
+                    }
+                    let _ = idx;
                     let found = match c.view {
-                        Some(words) => self.view_record(words, entry.desc.ty),
+                        Some(words) => {
+                            self.view_record_with_formats(words, entry.desc.ty, &mut view_formats)
+                        }
                         None => table.resolve(c.token_id, c.generation, entry.desc.ty),
                     };
                     if let Some(rec) = found {
@@ -1856,6 +1903,7 @@ impl DescriptorRegistry {
                         });
                     }
                 }
+                drop(view_formats);
                 drop(table);
                 drop(dead_bufs);
                 drop(retired);
@@ -2035,26 +2083,27 @@ impl DescriptorRegistry {
                             .read()
                             .unwrap_or_else(|p| p.into_inner())
                             .clone();
-                        let query = self
-                            .placed_range_query
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone();
-                        let check_pin = pinner
-                            .as_ref()
-                            .and_then(|p| p.pin_readable(slot_addr, DESCRIPTOR_HANDLE_INCREMENT));
-                        let readable = check_pin.is_some()
-                            || (pinner.is_none()
-                                && query.as_ref().is_some_and(|q| {
-                                    q(slot_addr).is_some_and(|info| {
-                                        info.committed
-                                            && is_readable_page_protection(info.protection)
-                                            && info.region_base <= slot_addr
-                                            && info.region_base.saturating_add(info.region_size)
-                                                >= slot_addr
-                                                    .saturating_add(DESCRIPTOR_HANDLE_INCREMENT)
-                                    })
-                                }));
+                        let (check_pin, readable) = if let Some(pinner) = pinner.as_ref() {
+                            let pin = pinner.pin_readable(slot_addr, DESCRIPTOR_HANDLE_INCREMENT);
+                            let ok = pin.is_some();
+                            (pin, ok)
+                        } else {
+                            let query = self
+                                .placed_range_query
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            let ok = query.as_ref().is_some_and(|q| {
+                                q(slot_addr).is_some_and(|info| {
+                                    info.committed
+                                        && is_readable_page_protection(info.protection)
+                                        && info.region_base <= slot_addr
+                                        && info.region_base.saturating_add(info.region_size)
+                                            >= slot_addr.saturating_add(DESCRIPTOR_HANDLE_INCREMENT)
+                                })
+                            });
+                            (None, ok)
+                        };
                         if readable {
                             // SAFETY: `slot_addr` is non-null, 8-byte aligned, inside `backing`,
                             // and verified committed/readable (pinned when a pinner is present).
@@ -3322,5 +3371,181 @@ mod readable_placed_runs_tests {
         assert_eq!((runs[0].0, runs[0].1, runs[0].2), (base, 0, 256));
         drop(runs);
         assert_eq!(fb_dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn sync_copy_source_range_skips_placed_query_when_pinner_installed() {
+        use crate::host_handle::{DeferredHostHandleReaper, OwnedDescriptorHeap};
+        use crate::placement::PlacementBacking;
+        use gantry_host_api::HostGpu;
+        use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind};
+        use gantry_host_api::mock::MockHost;
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let host_heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::ShaderResourceView,
+                count: 4,
+                shader_visible: true,
+            })
+            .expect("host heap");
+        #[repr(C, align(32))]
+        struct AlignedSlot([u64; 4]);
+        let backing_buf = [
+            AlignedSlot([0; 4]),
+            AlignedSlot([0; 4]),
+            AlignedSlot([0; 4]),
+            AlignedSlot([0; 4]),
+        ];
+        let base = backing_buf.as_ptr() as usize;
+        assert_eq!(base % DESCRIPTOR_HANDLE_INCREMENT, 0);
+        let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 4,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(OwnedDescriptorHeap::new(
+                Arc::clone(&host),
+                host_heap,
+                Arc::new(DeferredHostHandleReaper::new_detached()),
+            ))),
+            slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
+            texture_view_slots: RwLock::default(),
+            buffer_bda_slots: RwLock::default(),
+            uav_subresources: RwLock::default(),
+            buffer_view_meta: RwLock::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: vec![0u64; 4].into(),
+            cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
+                address: base,
+                byte_len: 4 * DESCRIPTOR_HANDLE_INCREMENT,
+            }),
+            com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
+        });
+
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let query_calls_cb = Arc::clone(&query_calls);
+        let reg = DescriptorRegistry::new();
+        *reg.placed_range_query.write().unwrap() = Some(Arc::new(move |addr| {
+            query_calls_cb.fetch_add(1, Ordering::Relaxed);
+            (addr == base).then_some(GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: 4096,
+                region_base: base,
+                region_size: 4096,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+        }));
+
+        // With `memory_pinner` installed, the 1-slot fast path must never lock or invoke
+        // `placed_range_query`.
+        let pin_calls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        *reg.memory_pinner.write().unwrap() = Some(Arc::new(FallbackPinner {
+            pin_calls: Arc::clone(&pin_calls),
+            dropped: Arc::clone(&dropped),
+        }));
+        assert!(reg.sync_copy_source_range(&*host, &entry, 0, 1));
+        assert_eq!(pin_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+
+        // Without `memory_pinner`, it must fall back to `placed_range_query`.
+        *reg.memory_pinner.write().unwrap() = None;
+        assert!(reg.sync_copy_source_range(&*host, &entry, 0, 1));
+        assert_eq!(query_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn sync_heap_runs_decodes_multiple_formatted_inline_view_tokens() {
+        use crate::host_handle::{DeferredHostHandleReaper, OwnedDescriptorHeap};
+        use gantry_host_api::HostGpu;
+        use gantry_host_api::descriptor::{BufferView, DescriptorHeapDesc, DescriptorKind};
+        use gantry_host_api::mock::MockHost;
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let host_heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::ShaderResourceView,
+                count: 4,
+                shader_visible: true,
+            })
+            .expect("host heap");
+        let (storage, slots) = try_alloc_descriptor_heap_storage(4).expect("storage");
+        let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 4,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(OwnedDescriptorHeap::new(
+                Arc::clone(&host),
+                host_heap,
+                Arc::new(DeferredHostHandleReaper::new_detached()),
+            ))),
+            slots: RwLock::new(slots),
+            texture_view_slots: RwLock::default(),
+            buffer_bda_slots: RwLock::default(),
+            uav_subresources: RwLock::default(),
+            buffer_view_meta: RwLock::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: vec![0u64; 4].into(),
+            cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+            com_ptr: AtomicUsize::new(0),
+            tracking: Default::default(),
+        });
+
+        let reg = DescriptorRegistry::new();
+        let views = [
+            BufferView {
+                address: 0x1000,
+                size: 64,
+                stride: 0,
+                format: Some(Format::R32Float),
+            },
+            BufferView {
+                address: 0x2000,
+                size: 128,
+                stride: 0,
+                format: Some(Format::R16G16Float),
+            },
+            BufferView {
+                address: 0x3000,
+                size: 256,
+                stride: 0,
+                format: Some(Format::R32Float),
+            },
+        ];
+        let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing else {
+            unreachable!();
+        };
+        for (i, view) in views.iter().enumerate() {
+            let tok = reg
+                .intern_xbox_token_with_meta(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    Descriptor::Buffer(*view),
+                    None,
+                    None,
+                )
+                .expect("inline view token");
+            backing.get(i).expect("slot").write_words(tok);
+        }
+        assert!(reg.sync_heap_range(&*host, &entry, 0, 3, "test"));
+        let mirrored = entry.slots.read().unwrap();
+        for (i, expected) in views.iter().enumerate() {
+            assert_eq!(
+                mirrored[i],
+                CpuDescriptorSlot::Shader(Descriptor::Buffer(*expected)),
+                "slot {i}"
+            );
+        }
     }
 }
